@@ -1754,7 +1754,7 @@ local function installHub()
 		return true
 	end
 
-	local streamer = { names = {}, boards = {}, images = {} }
+	local streamer = { names = {}, boards = {}, images = {}, watched = {}, conns = {} }
 	local function maskNames(hide)
 		local aliases = {}
 		if type(LocalPlayer.Name) == "string" and #LocalPlayer.Name >= 4 then
@@ -1828,6 +1828,79 @@ local function installHub()
 				end
 			end
 		end
+		local function watch(root)
+			if typeof(root) ~= "Instance" or streamer.watched[root] then
+				return
+			end
+			streamer.watched[root] = true
+			local conn = root.DescendantAdded:Connect(function(inst)
+				if STATE.streamerMode == true then
+					cover(inst)
+				end
+			end)
+			table.insert(streamer.conns, conn)
+		end
+		local function hold()
+			for inst in pairs(streamer.names) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.names[inst] = nil
+				else
+					local text, changed = hideInText(inst.Text)
+					if changed and inst.Text ~= text then
+						inst.Text = text
+					end
+				end
+			end
+			for inst in pairs(streamer.images) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.images[inst] = nil
+				elseif type(inst.Image) == "string" and isPlayerThumb(inst.Image) then
+					inst.Image = "rbxthumb://type=AvatarHeadShot&id=1&w=420&h=420"
+				end
+			end
+			for board in pairs(streamer.boards) do
+				if typeof(board) ~= "Instance" or board.Parent == nil then
+					streamer.boards[board] = nil
+				elseif board.Enabled then
+					board.Enabled = false
+				end
+			end
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.DisplayDistanceType ~= Enum.HumanoidDisplayDistanceType.None then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			end
+		end
+		local function bindHold()
+			if streamer.step then
+				return
+			end
+			local runService = game:GetService("RunService")
+			local stepName = "ZinoosStreamer" .. tostring(os.clock())
+			streamer.step = stepName
+			runService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function()
+				if not running() or STATE.streamerMode ~= true then
+					pcall(function()
+						runService:UnbindFromRenderStep(stepName)
+					end)
+					if streamer.step == stepName then
+						streamer.step = nil
+					end
+					return
+				end
+				hold()
+			end)
+		end
+		local function unbindHold()
+			if not streamer.step then
+				return
+			end
+			local stepName = streamer.step
+			streamer.step = nil
+			pcall(function()
+				game:GetService("RunService"):UnbindFromRenderStep(stepName)
+			end)
+		end
 		if hide then
 			for inst in pairs(streamer.names) do
 				if typeof(inst) ~= "Instance" or inst.Parent == nil then
@@ -1839,22 +1912,66 @@ local function installHub()
 					streamer.images[inst] = nil
 				end
 			end
-			if type(Window) == "table" then
+			if type(Window) == "table" and streamer.anon ~= true then
 				local user = Window.User
 				if type(user) == "table" and type(user.SetAnonymous) == "function" then
 					pcall(user.SetAnonymous, user, true)
+					streamer.anon = true
 				end
 			end
 			local core = game:GetService("CoreGui")
-			scan(LocalPlayer:FindFirstChild("PlayerGui"))
+			local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+			scan(playerGui)
 			scan(core:FindFirstChild("PlayerList"))
 			scan(core:FindFirstChild("ExperienceChat"))
+			local robloxGui = core:FindFirstChild("RobloxGui")
+			scan(robloxGui and robloxGui:FindFirstChild("WindUI"))
 			scanHubs(core)
 			if typeof(gethui) == "function" then
 				pcall(function()
 					scanHubs(gethui())
 				end)
 			end
+			watch(playerGui)
+			watch(core:FindFirstChild("PlayerList"))
+			watch(robloxGui and robloxGui:FindFirstChild("WindUI"))
+			watch(LocalPlayer.Character)
+			local function pin(label, original)
+				if typeof(label) ~= "Instance" or not (label:IsA("TextLabel") or label:IsA("TextButton") or label:IsA("TextBox")) then
+					return
+				end
+				if streamer.names[label] == nil then
+					streamer.names[label] = original or label.Text
+				end
+				local text, changed = hideInText(label.Text)
+				if changed then
+					label.Text = text
+				end
+			end
+			if robloxGui then
+				local wind = robloxGui:FindFirstChild("WindUI")
+				if wind then
+					pin(wind:FindFirstChild("DisplayName", true), LocalPlayer.DisplayName)
+					pin(wind:FindFirstChild("UserName", true), LocalPlayer.Name)
+				end
+			end
+			local list = core:FindFirstChild("PlayerList")
+			if list then
+				local id = tostring(LocalPlayer.UserId)
+				for _, inst in list:GetDescendants() do
+					if inst:IsA("TextLabel") and string.find(inst:GetFullName(), id, 1, true) then
+						pin(inst, LocalPlayer.DisplayName)
+					end
+				end
+			end
+			if not streamer.charHook then
+				streamer.charHook = LocalPlayer.CharacterAdded:Connect(function(character)
+					if STATE.streamerMode == true then
+						watch(character)
+					end
+				end)
+			end
+			bindHold()
 			local character = LocalPlayer.Character
 			local hum = character and character:FindFirstChildOfClass("Humanoid")
 			if hum then
@@ -1869,6 +1986,21 @@ local function installHub()
 				end
 			end
 		else
+			unbindHold()
+			for _, conn in ipairs(streamer.conns) do
+				pcall(function()
+					conn:Disconnect()
+				end)
+			end
+			table.clear(streamer.conns)
+			table.clear(streamer.watched)
+			if streamer.charHook then
+				pcall(function()
+					streamer.charHook:Disconnect()
+				end)
+				streamer.charHook = nil
+			end
+			streamer.anon = false
 			if type(Window) == "table" then
 				local user = Window.User
 				if type(user) == "table" and type(user.SetAnonymous) == "function" then
