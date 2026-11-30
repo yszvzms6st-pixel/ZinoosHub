@@ -111,6 +111,17 @@ local function hubCleanup(fn)
 end
 
 local function shutdownHub()
+	if STATE.slowByHub then
+		STATE.slowByHub = nil
+		pcall(function()
+			local remotes = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
+			local speed = remotes and remotes:FindFirstChild("Speed")
+			local slow = speed and speed:FindFirstChild("SetSlowMode")
+			if slow then
+				task.spawn(slow.InvokeServer, slow, false)
+			end
+		end)
+	end
 	if genv.ZinoosAnimeGen == token then
 		genv.ZinoosAnimeGen = token + 1
 	end
@@ -975,28 +986,48 @@ local function stepSteal()
 			return false
 		end
 		stopMoving()
-		-- At high speed you slide past the pack: step back inside its reach first.
-		for _ = 1, 3 do
-			task.wait(0.15)
-			local _, rootNow = character()
+		-- At high speed you slide ~15 studs past the pack (steal reach is 10)
+		-- and the hold cancels. Switch on the game's own Slow Mode (walk speed
+		-- 20), stop dead, creep back onto the pack and hold while standing still.
+		local hadSlow = playerData().SlowMode == true
+		if not hadSlow then
+			STATE.slowByHub = true
+			invoke("Speed", "SetSlowMode", true)
+		end
+		local function speedNow()
+			local _, r = character()
+			return r and Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z).Magnitude or 0
+		end
+		local settleEnds = os.clock() + 3
+		while os.clock() < settleEnds and running() do
+			local char, root, hum = character()
 			local spot = promptPosition(prompt)
-			if not rootNow or not spot or (rootNow.Position - spot).Magnitude <= 6 or not prompt.Enabled then
+			if not root or not spot or not prompt.Enabled then
 				break
 			end
-			walkTo(function()
-				return promptPosition(prompt)
-			end, 4, function(root)
-				local at = promptPosition(prompt)
-				return at == nil or (root.Position - at).Magnitude < 3
-			end)
-			stopMoving()
+			local dist = flat(root.Position, spot)
+			if dist <= 3.5 then
+				stopMoving()
+				if speedNow() < 2 then
+					break
+				end
+			else
+				fixWalkSpeed(char, hum)
+				steer(root, hum, spot)
+			end
+			task.wait(0.05)
 		end
+		stopMoving()
 		pcall(prompt.InputHoldBegin, prompt)
 		task.wait(1.7)
 		pcall(prompt.InputHoldEnd, prompt)
 		local waited = os.clock()
 		while not carrying() and os.clock() - waited < 2 and running() do
 			task.wait(0.05)
+		end
+		if not hadSlow then
+			invoke("Speed", "SetSlowMode", false)
+			STATE.slowByHub = nil
 		end
 		if not carrying() then
 			-- Don't keep walking back to the same pack: try a different one.
@@ -3551,7 +3582,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.3"
+STATE.version = "1.3.4"
 
 if running() then
 	elevate()
