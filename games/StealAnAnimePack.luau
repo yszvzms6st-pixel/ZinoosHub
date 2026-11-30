@@ -68,6 +68,7 @@ local STATE = {
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
+	skipDiscover = true,
 	fpsBoost = false,
 	disable3d = false,
 	hideOnStart = false,
@@ -142,6 +143,7 @@ local FLAG_KEYS = {
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
+	SkipDiscover = "skipDiscover",
 	FpsBoost = "fpsBoost",
 	Disable3d = "disable3d",
 	HideOnStart = "hideOnStart",
@@ -2819,6 +2821,7 @@ local function installHub()
 		toggle(clientBox, "Anti AFK", "antiAfk")
 		toggle(clientBox, "Auto Reconnect on Kick", "autoReconnect")
 		toggle(clientBox, "Hide Roblox Pause Popup", "noPausePopup")
+		toggle(clientBox, "Skip New Character Popups", "skipDiscover", "Closes the \"Click Anywhere To Continue\" card for new characters by itself, so it doesn't sit on your screen")
 		toggle(clientBox, "Potato Mode", "fpsBoost", "Lowest graphics: plain materials, no decals, flat water, no shadows, fog, glow, particles or lights. Turn off to get it all back")
 		toggle(clientBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
 
@@ -3022,7 +3025,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.2.2"
+STATE.version = "1.2.3"
 
 if running() then
 	elevate()
@@ -3031,6 +3034,52 @@ if running() then
 		warn("[Zinoos hub] " .. tostring(err))
 	end
 end
+
+-- New character cards ("Click Anywhere To Continue"): the game closes them on
+-- a click, which never comes while you're AFK. Call the game's own click
+-- handler (Discover module) with a pretend click instead of moving your mouse.
+task.spawn(function()
+	elevate()
+	local handler = nil
+	local lastSearch = 0
+	local function findHandler()
+		if handler or os.clock() - lastSearch < 30 or typeof(getgc) ~= "function" then
+			return handler
+		end
+		lastSearch = os.clock()
+		local ok, list = pcall(getgc, false)
+		if not ok or type(list) ~= "table" then
+			return nil
+		end
+		for _, fn in ipairs(list) do
+			if type(fn) == "function" then
+				local okInfo, source, line = pcall(debug.info, fn, "sl")
+				if okInfo and source == "ReplicatedStorage.UI.Modules.Discover" and line == 279 then
+					handler = fn
+					break
+				end
+			end
+		end
+		return handler
+	end
+	while running() do
+		task.wait(1)
+		if STATE.skipDiscover == true then
+			pcall(function()
+				local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+				local message = gui and gui:FindFirstChild("ClickAnywhereMSG", true)
+				local screen = message and message:FindFirstAncestorWhichIsA("ScreenGui")
+				if message and message.Visible and screen and screen.Enabled and message.TextTransparency < 0.5 then
+					local fn = findHandler()
+					if fn then
+						fn({ UserInputType = Enum.UserInputType.MouseButton1, KeyCode = Enum.KeyCode.Unknown })
+					end
+				end
+			end)
+			elevate()
+		end
+	end
+end)
 
 -- Stealing, placing, training and upgrades: one job at a time.
 task.spawn(function()
