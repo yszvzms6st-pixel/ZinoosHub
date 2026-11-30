@@ -69,6 +69,7 @@ local STATE = {
 	autoReconnect = false,
 	noPausePopup = true,
 	skipDiscover = true,
+	blockInvitePad = true,
 	fpsBoost = false,
 	disable3d = false,
 	hideOnStart = false,
@@ -144,6 +145,7 @@ local FLAG_KEYS = {
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
 	SkipDiscover = "skipDiscover",
+	BlockInvitePad = "blockInvitePad",
 	FpsBoost = "fpsBoost",
 	Disable3d = "disable3d",
 	HideOnStart = "hideOnStart",
@@ -557,11 +559,64 @@ end
 
 -- Walks with PathfindingService (no teleports). goal() is read again on every
 -- re-path so moving targets work. Stops when done() says so or after timeout.
+-- True when the straight line from a to b crosses a treadmill (stepping on one
+-- locks you into training). Uses the same boxes the pathfinder avoids.
+local function lineHitsAvoid(a, b)
+	if #avoidParts == 0 then
+		return false
+	end
+	local flatA = Vector3.new(a.X, 0, a.Z)
+	local flatB = Vector3.new(b.X, 0, b.Z)
+	local length = (flatB - flatA).Magnitude
+	local steps = math.max(1, math.ceil(length / 4))
+	for _, part in ipairs(avoidParts) do
+		if part.Parent then
+			local half = part.Size / 2
+			local center = Vector3.new(part.Position.X, 0, part.Position.Z)
+			-- Quick reject: box far from the line's span.
+			local reach = math.max(half.X, half.Z) * 1.5
+			local closestT = length > 0 and math.clamp((center - flatA):Dot(flatB - flatA) / (length * length), 0, 1) or 0
+			if (flatA + (flatB - flatA) * closestT - center).Magnitude <= reach then
+				for i = 0, steps do
+					local point = flatA:Lerp(flatB, i / steps)
+					local inside = part.CFrame:PointToObjectSpace(Vector3.new(point.X, part.Position.Y, point.Z))
+					if math.abs(inside.X) <= half.X and math.abs(inside.Z) <= half.Z then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- Walks like a player (no teleports). Runs straight at the target, like the
+-- run home, which is the fastest way and what the map is built for. It only
+-- falls back to PathfindingService when the straight line crosses a treadmill
+-- or you stop making progress (a wall or prop in the way). goal() is read
+-- every tick so moving targets work. Stops when done() says so or on timeout.
 local function walkTo(goal, timeout, done)
 	refreshAvoid()
 	local started = os.clock()
-	local points, index, pathedAt = {}, 1, 0
+	local points, index = {}, 1
+	local pathUntil = 0
 	local lastPos, stuckSince = nil, os.clock()
+	local function computePath(root, target)
+		points, index = {}, 1
+		pcall(function()
+			local path = PathfindingService:CreatePath({
+				AgentRadius = 2.5,
+				AgentHeight = 5,
+				AgentCanJump = true,
+				WaypointSpacing = 12,
+				Costs = { ZinoosAvoid = math.huge },
+			})
+			path:ComputeAsync(root.Position, target)
+			if path.Status == Enum.PathStatus.Success then
+				points = path:GetWaypoints()
+			end
+		end)
+	end
 	while running() and os.clock() - started < timeout do
 		local char, root, hum = character()
 		if not root then
@@ -579,55 +634,51 @@ local function walkTo(goal, timeout, done)
 		if typeof(target) ~= "Vector3" then
 			return false
 		end
-		if os.clock() - pathedAt > 3 or index > #points + 1 then
-			pathedAt = os.clock()
-			points, index = {}, 1
-			pcall(function()
-				local path = PathfindingService:CreatePath({
-					AgentRadius = 2.5,
-					AgentHeight = 5,
-					AgentCanJump = true,
-					WaypointSpacing = 8,
-					Costs = { ZinoosAvoid = math.huge },
-				})
-				path:ComputeAsync(root.Position, target)
-				if path.Status == Enum.PathStatus.Success then
-					points = path:GetWaypoints()
+		local usePath = os.clock() < pathUntil
+		if not usePath and lineHitsAvoid(root.Position, target) then
+			usePath = true
+			pathUntil = os.clock() + 3
+			computePath(root, target)
+		end
+		if usePath and #points > 0 then
+			-- Aim at the furthest waypoint that's still a straight, safe run,
+			-- so you don't zigzag between close waypoints at high speed.
+			local reachStuds = math.max(3, hum.WalkSpeed * 0.2)
+			while points[index] and flat(root.Position, points[index].Position) < reachStuds do
+				index += 1
+			end
+			local aim = points[index]
+			local look = index + 1
+			while points[look] and look <= index + 6 and not lineHitsAvoid(root.Position, points[look].Position) do
+				aim = points[look]
+				look += 1
+			end
+			if aim then
+				if aim.Action == Enum.PathWaypointAction.Jump then
+					hum.Jump = true
 				end
-			end)
-		end
-		-- At high walk speeds the character covers several studs per tick, so a
-		-- waypoint counts as reached from further away, and any waypoint already
-		-- behind us (the next one is closer) is skipped instead of walked back to.
-		local reachStuds = math.max(3, hum.WalkSpeed * 0.2)
-		while points[index] and points[index + 1]
-			and flat(root.Position, points[index + 1].Position) <= flat(root.Position, points[index].Position) do
-			index += 1
-		end
-		local point = points[index]
-		if not point then
+				steer(root, hum, aim.Position)
+			else
+				steer(root, hum, target)
+			end
+		else
 			steer(root, hum, target)
 			if not done and flat(root.Position, target) < 4 then
 				hum:Move(Vector3.zero, false)
 				return true
 			end
-		elseif flat(root.Position, point.Position) < reachStuds then
-			index += 1
-		else
-			if point.Action == Enum.PathWaypointAction.Jump then
-				hum.Jump = true
-			end
-			steer(root, hum, point.Position)
 		end
 		if lastPos and (root.Position - lastPos).Magnitude > 0.6 then
 			stuckSince = os.clock()
-		elseif os.clock() - stuckSince > 1.2 then
+		elseif os.clock() - stuckSince > 0.8 then
+			-- Blocked: hop, and let the pathfinder route around for a while.
 			hum.Jump = true
-			pathedAt = 0
 			stuckSince = os.clock()
+			pathUntil = os.clock() + 4
+			computePath(root, target)
 		end
 		lastPos = root.Position
-		task.wait(0.1)
+		task.wait(0.05)
 	end
 	stopMoving()
 	local _, rootNow = character()
@@ -2821,6 +2872,7 @@ local function installHub()
 		toggle(clientBox, "Anti AFK", "antiAfk")
 		toggle(clientBox, "Auto Reconnect on Kick", "autoReconnect")
 		toggle(clientBox, "Hide Roblox Pause Popup", "noPausePopup")
+		toggle(clientBox, "No Invite Pad Popup", "blockInvitePad", "Stops the Invite Friends window that opens every time you run over the Friend Boost pad")
 		toggle(clientBox, "Skip New Character Popups", "skipDiscover", "Closes the \"Click Anywhere To Continue\" card for new characters by itself, so it doesn't sit on your screen")
 		toggle(clientBox, "Potato Mode", "fpsBoost", "Lowest graphics: plain materials, no decals, flat water, no shadows, fog, glow, particles or lights. Turn off to get it all back")
 		toggle(clientBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
@@ -3025,7 +3077,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.2.3"
+STATE.version = "1.2.4"
 
 if running() then
 	elevate()
@@ -3080,6 +3132,48 @@ task.spawn(function()
 		end
 	end
 end)
+
+-- The FriendBoost pad (workspace.FriendBoost.Hitbox) opens Roblox's Invite
+-- Friends window whenever you stand on it, and it sits right on the straight
+-- run between your plot and the stages. Walking around it would slow every
+-- trip, so the hub cancels that window only while you're standing on the pad.
+-- Inviting friends from the game's buttons still works.
+do
+	local SocialService = game:GetService("SocialService")
+	local function onInvitePad()
+		local folder = Workspace:FindFirstChild("FriendBoost")
+		local pad = folder and folder:FindFirstChild("Hitbox")
+		local _, root = character()
+		if not pad or not pad:IsA("BasePart") or not root then
+			return false
+		end
+		local inside = pad.CFrame:PointToObjectSpace(root.Position)
+		return math.abs(inside.X) <= pad.Size.X / 2 + 3 and math.abs(inside.Z) <= pad.Size.Z / 2 + 3
+			and inside.Y >= -4 and inside.Y <= 12
+	end
+	if typeof(hookfunction) == "function" and typeof(newcclosure) == "function" then
+		local original
+		local ok = pcall(function()
+			original = hookfunction(SocialService.PromptGameInvite, newcclosure(function(self, ...)
+				if running() and STATE.blockInvitePad == true and onInvitePad() then
+					return nil
+				end
+				return original(self, ...)
+			end))
+		end)
+		if ok and original then
+			hubCleanup(function()
+				pcall(function()
+					if typeof(restorefunction) == "function" then
+						restorefunction(SocialService.PromptGameInvite)
+					else
+						hookfunction(SocialService.PromptGameInvite, original)
+					end
+				end)
+			end)
+		end
+	end
+end
 
 -- Stealing, placing, training and upgrades: one job at a time.
 task.spawn(function()
