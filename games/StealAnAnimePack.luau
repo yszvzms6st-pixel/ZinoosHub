@@ -802,6 +802,12 @@ end
 -- exactly the recommended speed the guard still catches you). Two losses in a
 -- row in a stage park it for 5 minutes.
 local SPEED_MARGIN = 1.5
+-- Stages above your recommended one have tougher guards (Stage 11 has three
+-- that flank you, Stage 12's leaps up to 650 studs), so only one stage above,
+-- only packs very near the exit, and one catch keeps the hub off it 20 min.
+local STAGE_STRETCH = 1
+local STRETCH_REACH = 0.5
+local stretchStages = {}
 local stageLosses = {}
 local function noteStageResult(key, won)
 	local entry = stageLosses[key] or { count = 0, blockedUntil = 0 }
@@ -811,6 +817,12 @@ local function noteStageResult(key, won)
 		return
 	end
 	entry.count += 1
+	if stretchStages[key] then
+		entry.count = 0
+		entry.blockedUntil = os.clock() + 1200
+		noteActivity(key .. " guard caught you, staying on your own stages for 20 min")
+		return
+	end
 	if entry.count >= 2 then
 		entry.count = 0
 		entry.blockedUntil = os.clock() + 300
@@ -954,17 +966,44 @@ local function stepSteal()
 	if not carrying() then
 		local tutorial
 		stageKey, tutorial = targetStage()
-		local prompt = bestPackIn(stageKey, tutorial)
-		if not prompt and not tutorial and STATE.stage == STAGE_BEST then
-			-- Nothing close enough to the exit here: try the stages below.
+		local prompt = nil
+		if not tutorial and STATE.stage == STAGE_BEST then
+			-- A stage's "recommended speed" is only a guide: what matters is
+			-- getting back out before the guard catches you, which bestPackIn
+			-- already checks (distance to the exit vs your speed). So look at
+			-- every stage up to one above the recommended one and take the best
+			-- pack you can safely reach: highest stage first, then the rarest,
+			-- then the one nearest the exit. Stages where the guard caught you
+			-- twice are skipped for 5 minutes (noteStageResult).
 			local top = tonumber(string.match(stageKey, "%d+")) or 1
-			for index = top - 1, 1, -1 do
-				prompt = bestPackIn("Stage" .. index)
-				if prompt then
-					stageKey = "Stage" .. index
-					break
+			local bestScore = -math.huge
+			for index = 1, math.min(14, top + STAGE_STRETCH) do
+				local key = "Stage" .. index
+				local info = stageInfo(key)
+				local entry = stageLosses[key]
+				local blocked = entry and os.clock() < entry.blockedUntil
+				if info and info.RuntimeEnabled ~= false and not blocked then
+					local candidate, dist = bestPackIn(key)
+					local stretch = index > top
+					if candidate and stretch then
+						local reach = walkSpeedFor(speedStat()) * STATE.safeSeconds * STRETCH_REACH
+						if (tonumber(dist) or math.huge) > reach then
+							candidate = nil
+						end
+					end
+					if candidate then
+						-- Higher stages' packs are worth far more than a rarer pack
+						-- lower down, so stage first, then rarity, then nearest.
+						local score = index * 1000 + rarityRank(candidate:GetAttribute("DetailRarity")) * 10 - (tonumber(dist) or 0) / 1000
+						if score > bestScore then
+							bestScore, prompt, stageKey = score, candidate, key
+							stretchStages[key] = stretch or nil
+						end
+					end
 				end
 			end
+		else
+			prompt = bestPackIn(stageKey, tutorial)
 		end
 		if not prompt then
 			STATE.status = "Waiting for a pack near the exit of " .. stageKey
@@ -3295,7 +3334,7 @@ local function installHub()
 	do
 		local stealBox = section(farmTab, "Auto Steal", "package")
 		toggle(stealBox, "Auto Steal", "autoSteal", "Walks to the best pack, steals it and runs it back to your plot. Walked, never teleported")
-		choice(stealBox, "Stage", "Best for my speed = the furthest stage whose recommended speed you have. The tutorial stage always goes first", STAGE_OPTIONS, function()
+		choice(stealBox, "Stage", "Best for my speed = the highest stage with a pack you can safely reach (rarest pack there), plus packs right by the exit one stage above. The tutorial stage always goes first", STAGE_OPTIONS, function()
 			return STATE.stage
 		end, function(option)
 			STATE.stage = option
@@ -3582,7 +3621,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.4"
+STATE.version = "1.3.5"
 
 if running() then
 	elevate()
