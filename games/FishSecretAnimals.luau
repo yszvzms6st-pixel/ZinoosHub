@@ -1475,10 +1475,9 @@ local function raidState(force)
 		return ghost.raidOn
 	end
 	ghost.checkAt = os.clock() + 5
-	local state = call("PirateRaid", "State")
-	if type(state) == "table" then
-		ghost.eight = tonumber(state.Eight) or ghost.eight
-	end
+	-- Gold is the "Eight" attribute. (Asking PirateRaid State for it right
+	-- before a Buy made the server turn the Buy down.)
+	ghost.eight = tonumber(attr("Eight")) or ghost.eight
 	-- State.On is not "a raid is on". The raid's end time is a workspace
 	-- attribute, and the Pirate Galleon (PirateRaidShip) is there while it lasts.
 	local ends = tonumber(Workspace:GetAttribute("PirateRaidEnds")) or 0
@@ -1506,6 +1505,10 @@ end
 
 -- One Ghost Sea cast: full power (x2 luck), wait for the bite, then reel it in
 -- with the taps the catch needs, at a human tapping pace.
+-- The Pirate Shop only sells while a raid is on, and not in the middle of a
+-- Ghost Sea cast, so stepGhost also shops in the gap between casts.
+local stepPirateShop
+
 local function stepGhost()
 	if not aboardGhost() then
 		if os.clock() < ghost.blockedUntil or Cast.busy() or carried() then
@@ -1571,6 +1574,9 @@ local function stepGhost()
 	else
 		noteActivity("Ghost Sea: it got away")
 	end
+	if STATE.pirateShop ~= "Off" and (ghost.eight >= 6000 or STATE.pirateShop ~= "Save for Kaiju") then
+		pcall(stepPirateShop, true)
+	end
 	task.wait(0.4)
 	return true
 end
@@ -1588,8 +1594,8 @@ end
 
 -- Pirate shop. "Save for Kaiju" keeps the gold for Kaiju Potions (x25 cash on a
 -- Sea Beast for good); "Baits & potions" spends it on luck as it comes in.
-local function stepPirateShop()
-	if STATE.pirateShop == "Off" or os.clock() < ghost.shopAt then
+function stepPirateShop(force)
+	if STATE.pirateShop == "Off" or (not force and os.clock() < ghost.shopAt) then
 		return
 	end
 	ghost.shopAt = os.clock() + 30
@@ -3579,7 +3585,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.4"
+STATE.version = "1.5.5"
 
 if running() then
 	elevate()
