@@ -2075,21 +2075,38 @@ local function claim(key, ...)
 	return false, message
 end
 
+-- Prestige makes the codes usable again, so each prestige level keeps its own
+-- list ("CODE@2"; plain "CODE" is from before the first prestige).
+local function codeKey(code)
+	local prestige = tonumber(attr("Prestige")) or 0
+	return prestige > 0 and (code .. "@" .. prestige) or code
+end
+
+local function codesLeft()
+	local left = 0
+	for _, code in ipairs(PUBLIC_CODES) do
+		if not table.find(STATE.redeemed, codeKey(code)) then
+			left += 1
+		end
+	end
+	return left
+end
+
 local function redeemCodes()
 	local done = 0
 	for _, code in ipairs(PUBLIC_CODES) do
-		if not table.find(STATE.redeemed, code) then
+		if not table.find(STATE.redeemed, codeKey(code)) then
 			local ok, message = call("RedeemCode", code)
 			local text = type(message) == "string" and message or ""
 			if ok then
 				done += 1
-				table.insert(STATE.redeemed, code)
+				table.insert(STATE.redeemed, codeKey(code))
 				notify("Code redeemed", code)
 			elseif string.find(string.lower(text), "slow", 1, true) then
 				-- The game rate-limits codes. Try this one again on the next pass.
 				break
 			else
-				table.insert(STATE.redeemed, code)
+				table.insert(STATE.redeemed, codeKey(code))
 				if text ~= "" then
 					noteActivity(code .. ": " .. text)
 				end
@@ -2187,7 +2204,7 @@ local function stepClaims(force)
 			end
 		end
 	end
-	if STATE.autoCodes and #STATE.redeemed < #PUBLIC_CODES then
+	if STATE.autoCodes and codesLeft() > 0 then
 		count += redeemCodes()
 	end
 	return count
@@ -3556,7 +3573,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.2"
+STATE.version = "1.5.3"
 
 if running() then
 	elevate()
