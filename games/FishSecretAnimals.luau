@@ -1755,7 +1755,8 @@ local function stepBait()
 	end
 	fish.nextBait = os.clock() + 5
 	if STATE.autoBuyBait then
-		-- Best cash bait that costs under 1% of your cash, when you have none left.
+		-- Best cash bait that costs under 1% of your cash. Keeps 10+ in stock so a
+		-- cast never goes out on a worse bait while waiting to restock.
 		local best
 		for _, bait in ipairs(Config.Baits) do
 			if (tonumber(bait.Price) or 0) > 0 and (tonumber(bait.Robux) or 0) == 0 and cash() >= bait.Price * 100 then
@@ -1764,7 +1765,7 @@ local function stepBait()
 				end
 			end
 		end
-		if best and baitCount(best.Id) <= 0 and (fish.buyBlock["Bait" .. best.Id] or 0) < os.clock() then
+		if best and baitCount(best.Id) < 10 and (fish.buyBlock["Bait" .. best.Id] or 0) < os.clock() then
 			local ok = call("Buy", "Bait", best.Id)
 			if ok then
 				notify("Bought " .. tostring(best.Name), "x" .. tostring(best.Pack or ""))
@@ -3287,7 +3288,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.1"
+STATE.version = "1.4.2"
 
 if running() then
 	elevate()
