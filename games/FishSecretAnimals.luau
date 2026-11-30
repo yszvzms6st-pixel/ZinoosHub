@@ -1928,11 +1928,6 @@ local function baitScore(bait)
 	if bait.SecretCast == true then
 		return 0
 	end
-	-- Rainbow Worm and Neptune Pearl: their luck can't do more in the nearer
-	-- areas (the odds there are already maxed), so they wait for normal casts.
-	if bait.PerfectCast == true and hunt.target then
-		return 0
-	end
 	local luck = tonumber(bait.Luck) or 1
 	if STATE.useSpecialBait == true then
 		local effect = tostring(bait.Effect or "")
@@ -3488,7 +3483,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.0"
+STATE.version = "1.5.1"
 
 if running() then
 	elevate()
