@@ -61,6 +61,7 @@ local STATE = {
 	autoCodes = true,
 	autoIndex = true,
 	indexHunt = true,
+	jackpotHunt = true,
 	autoAquarium = true,
 	autoHatch = true,
 	autoEquipPets = true,
@@ -153,6 +154,7 @@ local FLAG_KEYS = {
 	AutoCodes = "autoCodes",
 	AutoIndex = "autoIndex",
 	IndexHunt = "indexHunt",
+	JackpotHunt = "jackpotHunt",
 	AutoAquarium = "autoAquarium",
 	AutoHatch = "autoHatch",
 	AutoEquipPets = "autoEquipPets",
@@ -530,6 +532,36 @@ local function castPowerFor(power, distance)
 	return minCast + (distance - bonus - base) / (full - base) * (1 - minCast)
 end
 
+-- A Jackpot Bait's Secret Cast spins its own rarity reel (mostly Rare to
+-- Mythic), lands where Cast Power sends it, and gives a Sea Beast of that
+-- rarity from the area. Same maths as the game's odds page.
+local function jackpotRarityOdds(state, power)
+	local secret = Config.SecretCast
+	if type(secret) ~= "table" or type(Config.SecretReels) ~= "function" then
+		return nil
+	end
+	local ok, odds = pcall(function()
+		local rodLuck = Config.RodLuckFor(state.Rod, state.OwnedRods or {})
+		local tier = 1 + (Config.CastDistance(power) - Config.DistanceBase) / Config.StudsPerDoubling
+		local double = (type(state.Passes) == "table" and state.Passes.DoubleLuck == true) and 2 or 1
+		local luck = (rodLuck / Config.RodLuck(tier) * double) ^ (secret.ReelLuck or 1)
+		local reels = Config.SecretReels(false, false) or {}
+		local list = {}
+		for _, slot in ipairs(reels.Rarity or {}) do
+			if Config.RarityById[slot.Id] then
+				table.insert(list, slot)
+			end
+		end
+		list = Config.HarderReel(list, Config.ReachBiome(power))
+		local out = {}
+		for _, slot in ipairs(Config.ReelChances(list, luck)) do
+			out[slot.Id] = (out[slot.Id] or 0) + (tonumber(slot.p) or 0)
+		end
+		return out
+	end)
+	return ok and type(odds) == "table" and odds or nil
+end
+
 local function pickHuntTarget()
 	if STATE.indexHunt ~= true then
 		hunt.target = nil
@@ -558,6 +590,8 @@ local function pickHuntTarget()
 	local okLuck, rodLuck = pcall(Config.RodLuckFor, state.Rod, state.OwnedRods or {})
 	rodLuck = okLuck and tonumber(rodLuck) or 1
 	local best
+	local jackpots = type(state.Baits) == "table" and tonumber(state.Baits.JackpotBait) or 0
+	local slotOdds = STATE.jackpotHunt == true and jackpots > 0 and jackpotRarityOdds(state, power) or nil
 	for _, span in ipairs(spans) do
 		local center = (span.x0 + span.x1) / 2 - Config.LedgeX
 		local castPower = castPowerFor(power, center)
@@ -568,20 +602,42 @@ local function pickHuntTarget()
 			local okList, list = pcall(Config.SpeciesChances, span.biome, (okDepth and tonumber(depth) or 1) * rodLuck)
 			if okList and type(list) == "table" then
 				local chance = 0
+				local byRarity = {}
 				for _, entry in ipairs(list) do
-					local id = type(entry.beast) == "table" and entry.beast.Id
-					if id and not state.Index[id] then
-						chance += tonumber(entry.p) or 0
+					local beast = entry.beast
+					local id = type(beast) == "table" and beast.Id
+					if id then
+						local rarity = tostring(beast.Rarity)
+						local slot = byRarity[rarity] or { all = 0, missing = 0 }
+						byRarity[rarity] = slot
+						slot.all += 1
+						if not state.Index[id] then
+							chance += tonumber(entry.p) or 0
+							slot.missing += 1
+						end
 					end
 				end
+				local name = tostring(span.biome.Name or span.biome.Id)
 				if chance >= 0.01 and (not best or chance > best.chance) then
-					best = { biome = span.biome, name = tostring(span.biome.Name or span.biome.Id), chance = chance, castPower = castPower }
+					best = { biome = span.biome, name = name, chance = chance, castPower = castPower }
+				end
+				if slotOdds then
+					local jackpot = 0
+					for rarity, odds in pairs(slotOdds) do
+						local slot = byRarity[rarity]
+						if slot and slot.all > 0 then
+							jackpot += odds * slot.missing / slot.all
+						end
+					end
+					if jackpot >= 0.01 and (not best or jackpot > best.chance) then
+						best = { biome = span.biome, name = name, chance = jackpot, castPower = castPower, jackpot = true }
+					end
 				end
 			end
 		end
 	end
-	if best and (not hunt.target or hunt.target.biome ~= best.biome) then
-		noteActivity(string.format("Index hunting in %s (%d%% new per cast)", best.name, math.floor(best.chance * 100 + 0.5)))
+	if best and (not hunt.target or hunt.target.biome ~= best.biome or hunt.target.jackpot ~= best.jackpot) then
+		noteActivity(string.format("Index hunting in %s%s (%d%% new per cast)", best.name, best.jackpot and " with Jackpot Baits" or "", math.floor(best.chance * 100 + 0.5)))
 	end
 	hunt.target = best
 	return best
@@ -995,6 +1051,22 @@ local function stepFish()
 	local okHunt = pcall(pickHuntTarget)
 	if not okHunt then
 		hunt.target = nil
+	end
+	if STATE.autoBestBait then
+		local current = Config.BaitById[tostring(attr("Bait") or "")]
+		local wantJackpot = hunt.target ~= nil and hunt.target.jackpot == true
+		if wantJackpot and attr("Bait") ~= "JackpotBait" then
+			call("Equip", "Bait", "JackpotBait")
+			fish.nextCast = os.clock() + 0.5
+			STATE.detail = "Putting on a Jackpot Bait for the Index"
+			return
+		elseif not wantJackpot and current and current.SecretCast == true then
+			-- Back to the normal best bait (the bait loop picks it).
+			fish.nextBait = 0
+			fish.nextCast = os.clock() + 1
+			STATE.detail = "Swapping bait"
+			return
+		end
 	end
 	local okPower, changed = pcall(huntCastPower)
 	if okPower and changed then
@@ -1922,11 +1994,11 @@ local function baitCount(id)
 end
 
 -- Guaranteed-rarity baits beat luck baits; then the luckiest one wins.
--- Jackpot Bait is left alone: its "Secret Cast" is a slot spin that mostly
--- lands Rare or Epic, worse than a normal cast later in the game.
+-- Jackpot Bait is only used by Index hunting, when its slot spin is the best
+-- chance at a missing Sea Beast; otherwise it's worse than a normal cast.
 local function baitScore(bait)
 	if bait.SecretCast == true then
-		return 0
+		return (bait.Id == "JackpotBait" and hunt.target and hunt.target.jackpot) and 1e9 or 0
 	end
 	local luck = tonumber(bait.Luck) or 1
 	if STATE.useSpecialBait == true then
@@ -3161,6 +3233,7 @@ local function installHub()
 		toggle(castBox, "Auto Fish", "autoFish", "Casts, lands the catch and casts again")
 		toggle(castBox, "Perfect Cast", "perfectCast", "Lets go at the top of the power bar. Since Update 4 the game scores the bar itself, so only Rainbow Worm and Neptune Pearl always get 25")
 		toggle(castBox, "Index Hunting", "indexHunt", "Turns Cast Power down to land in the nearer areas and catch Sea Beasts missing from your Index (Prestige needs them), then puts it back")
+		toggle(castBox, "Jackpot Baits for Index", "jackpotHunt", "Uses a Jackpot Bait when its spin is the better chance at a missing Sea Beast (it's best for the Rare, Epic and Legendary ones)")
 		toggle(castBox, "Block Offer Popups", "blockOffers", "Keeps the game's Robux offers closed. They stop fishing until closed")
 		fishInfo = info(castBox, "Status", "Starting")
 
@@ -3483,7 +3556,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.1"
+STATE.version = "1.5.2"
 
 if running() then
 	elevate()
