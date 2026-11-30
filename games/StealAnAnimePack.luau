@@ -1046,7 +1046,17 @@ local function spotIsFree(pack, point, area)
 			if not footprint then
 				return nil
 			end
-			local cf, size = hatch.GetPlacementBox(footprint, point, CFrame.identity)
+			-- The game turns packs to face the plot's front, so check the box
+			-- the same way (a big pack fits sideways but not straight).
+			local rotation = CFrame.identity
+			local plotUtil = Extra.PlotUtil
+			if plotUtil and type(plotUtil.GetPlotByUserId) == "function" and type(plotUtil.GetFrontRotation) == "function" then
+				local info = plotUtil.GetPlotByUserId(LocalPlayer.UserId)
+				if info and info.Name then
+					rotation = plotUtil.GetFrontRotation(info.Name) or CFrame.identity
+				end
+			end
+			local cf, size = hatch.GetPlacementBox(footprint, point, rotation)
 			if hatch.OverlapsPlacedModels(cf, size, nil) then
 				return false
 			end
@@ -1095,27 +1105,45 @@ local function freeSpot(area, pack)
 end
 
 local placeBlockedUntil = 0
+local placeSkip = {}
 local function stepPlace()
 	if STATE.autoPlace ~= true or os.clock() < placeBlockedUntil then
 		return false
 	end
-	local pack = nil
+	-- Rarest packs first. A pack that doesn't fit right now is skipped
+	-- (for a few minutes) instead of blocking every pack behind it.
+	local candidates = {}
 	for _, entry in ipairs(backpack()) do
-		if type(entry) == "table" and entry.Id and entry.Kind ~= "Character" then
-			pack = entry
-			break
+		if type(entry) == "table" and entry.Id and entry.Kind ~= "Character"
+			and os.clock() >= (placeSkip[entry.Id] or 0) then
+			candidates[#candidates + 1] = entry
 		end
 	end
-	if not pack then
+	if #candidates == 0 then
 		return false
 	end
+	table.sort(candidates, function(a, b)
+		local ra, rb = rarityRank(a.Rarity), rarityRank(b.Rarity)
+		if ra ~= rb then
+			return ra > rb
+		end
+		return (tonumber(a.Weight) or 0) > (tonumber(b.Weight) or 0)
+	end)
 	local plot = myPlot()
 	local area = plot and plot:FindFirstChild("PlotModel") and plot.PlotModel:FindFirstChild("AnimeArea")
 	if not area then
 		return false
 	end
-	local spot = freeSpot(area, pack)
-	if not spot then
+	local pack, spot = nil, nil
+	for _, entry in ipairs(candidates) do
+		spot = freeSpot(area, entry)
+		if spot then
+			pack = entry
+			break
+		end
+		placeSkip[entry.Id] = os.clock() + 180
+	end
+	if not pack then
 		STATE.status = "No room on your plot for more packs"
 		placeBlockedUntil = os.clock() + 20
 		return false
@@ -1560,6 +1588,7 @@ end
 -- Merge: two of the same pack in the Mutate Machine make one heavier pack.
 -- The game nags about it and the server takes it from anywhere.
 local mergeAt = 0
+local MERGE_MAX_KG = 8000
 local function stepMerge()
 	if STATE.autoMerge ~= true or os.clock() - mergeAt < 20 then
 		return
@@ -1575,13 +1604,16 @@ local function stepMerge()
 				groups[key] = group
 			end
 			group.count += 1
+			group.weight = (group.weight or 0) + (tonumber(entry.Weight) or 0)
 			if not group.best or (tonumber(entry.Weight) or 0) > (tonumber(group.best.Weight) or 0) then
 				group.best = entry
 			end
 		end
 	end
 	for _, group in pairs(groups) do
-		if group.count >= 2 then
+		-- Merging adds the weights together and a pack's size grows with its
+		-- weight; past ~8000 kg it no longer fits on a plot, so stop there.
+		if group.count >= 2 and (group.weight or 0) <= MERGE_MAX_KG then
 			local ok, result = invoke("Mutate", "MergeAll", group.best.Id)
 			if succeeded(ok, result) then
 				stats.merged = (stats.merged or 0) + (type(result) == "table" and tonumber(result.Count) or 1)
@@ -2023,7 +2055,17 @@ local function stepMain()
 		return
 	end
 	local trainFor = tonumber(STATE.trainSeconds) or 60
-	local stealDue = STATE.autoSteal == true and (STATE.autoTrain ~= true or os.clock() - lastSteal >= trainFor or tutorialStage() ~= nil)
+	-- Plot full and packs already waiting: more steals would only pile up in
+	-- the backpack, so train (speed unlocks better stages) until there's room.
+	local waiting = 0
+	for _, entry in ipairs(backpack()) do
+		if type(entry) == "table" and entry.Kind ~= "Character" then
+			waiting += 1
+		end
+	end
+	local backlog = waiting >= 6 and STATE.autoTrain == true and tutorialStage() == nil
+	local stealDue = STATE.autoSteal == true and not backlog
+		and (STATE.autoTrain ~= true or os.clock() - lastSteal >= trainFor or tutorialStage() ~= nil)
 	if stealDue then
 		lastSteal = os.clock()
 		stepSteal()
@@ -2037,7 +2079,8 @@ local function stepMain()
 			end
 		else
 			local left = math.max(0, math.ceil(trainFor - (os.clock() - lastSteal)))
-			STATE.status = STATE.autoSteal == true and ("Training · next steal in " .. left .. "s") or "Training on the treadmill"
+			STATE.status = backlog and ("Training · " .. waiting .. " packs waiting for room on your plot")
+				or (STATE.autoSteal == true and ("Training · next steal in " .. left .. "s") or "Training on the treadmill")
 		end
 	elseif STATE.autoSteal ~= true then
 		STATE.status = "Idle"
@@ -3480,7 +3523,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.1"
+STATE.version = "1.3.2"
 
 if running() then
 	elevate()
