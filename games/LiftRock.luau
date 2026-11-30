@@ -890,6 +890,9 @@ end
 if STATE.antiAfk == nil then
 	STATE.antiAfk = true
 end
+if STATE.disable3d == nil then
+	STATE.disable3d = false
+end
 if STATE.streamerMode == nil then
 	STATE.streamerMode = false
 end
@@ -4070,6 +4073,167 @@ local function stepView()
 	end
 end
 
+-- AFK Black Screen (shared Zinoos version).
+-- Black screen: stops drawing the world (GPU rests, PC runs cool) and covers
+-- the game with black and a live summary. It sits just under the hub menu, so
+-- the menu still opens on top. Potato: lowest graphics, plain materials, no
+-- decals, flat water, no shadows, fog, glow, particles or lights; all of it is
+-- remembered and put back when turned off.
+do
+	local perfRun = game:GetService("RunService")
+	local perfLighting = game:GetService("Lighting")
+	local perfWorkspace = game:GetService("Workspace")
+	local perfPlayers = game:GetService("Players")
+	local perfCore = game:GetService("CoreGui")
+	local perfStarted = os.clock()
+	local afkScreen = nil
+
+	local function perfShort(value)
+		if type(value) ~= "number" then
+			return tostring(value)
+		end
+		local suffixes = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td" }
+		local index = 1
+		local number = math.abs(value)
+		while number >= 1000 and index < #suffixes do
+			number /= 1000
+			index += 1
+		end
+		if index == #suffixes and number >= 1000 then
+			return string.format("%.2e", value)
+		end
+		local text = number >= 100 and string.format("%.0f", number) or string.format("%.2f", number):gsub("%.?0+$", "")
+		return (value < 0 and "-" or "") .. text .. suffixes[index]
+	end
+
+	local function perfLines()
+		local status = tostring(STATE.status or "Running")
+		if STATE.detail and tostring(STATE.detail) ~= "" then
+			status ..= "  ·  " .. tostring(STATE.detail)
+		end
+		local stats = {}
+		local board = perfPlayers.LocalPlayer and perfPlayers.LocalPlayer:FindFirstChild("leaderstats")
+		if board then
+			for _, value in ipairs(board:GetChildren()) do
+				if value:IsA("ValueBase") and #stats < 3 then
+					local ok, raw = pcall(function()
+						return value.Value
+					end)
+					if ok then
+						table.insert(stats, value.Name .. " " .. perfShort(tonumber(raw) or raw))
+					end
+				end
+			end
+		end
+		local seconds = math.floor(os.clock() - perfStarted)
+		local uptime = string.format("Running %d:%02d:%02d", seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+		return { status, table.concat(stats, "   ·   "), uptime }
+	end
+
+	local function perfParent()
+		local ok, hidden = pcall(function()
+			return typeof(gethui) == "function" and gethui() or nil
+		end)
+		return ok and hidden or perfCore
+	end
+
+	-- Just under the hub's menu (WindUI), wherever it lives.
+	local function perfOrder(parent)
+		local wind = parent:FindFirstChild("WindUI") or perfCore:FindFirstChild("WindUI", true)
+		if wind and wind:IsA("ScreenGui") then
+			return wind.DisplayOrder - 1
+		end
+		return 0
+	end
+
+	local function destroyScreen()
+		if afkScreen then
+			local gui = afkScreen
+			afkScreen = nil
+			pcall(function()
+				gui:Destroy()
+			end)
+		end
+	end
+
+	local function buildScreen()
+		local parent = perfParent()
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosAfkScreen"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		gui.DisplayOrder = perfOrder(parent)
+		local back = Instance.new("Frame")
+		back.Size = UDim2.fromScale(1, 1)
+		back.BackgroundColor3 = Color3.new(0, 0, 0)
+		back.BorderSizePixel = 0
+		back.Active = true
+		back.Parent = gui
+		local function label(y, size, color, bold)
+			local text = Instance.new("TextLabel")
+			text.BackgroundTransparency = 1
+			text.AnchorPoint = Vector2.new(0.5, 0.5)
+			text.Position = UDim2.fromScale(0.5, y)
+			text.Size = UDim2.new(0.9, 0, 0, size + 8)
+			text.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+			text.TextSize = size
+			text.TextColor3 = color
+			text.TextWrapped = true
+			text.Text = ""
+			text.Parent = back
+			return text
+		end
+		label(0.38, 30, Color3.fromRGB(162, 75, 255), true).Text = "ZINOOS HUB"
+		label(0.43, 13, Color3.fromRGB(150, 150, 160), true).Text = "AFK MODE  ·  THE HUB IS STILL RUNNING"
+		local rows = {
+			label(0.50, 18, Color3.fromRGB(235, 235, 245)),
+			label(0.55, 17, Color3.fromRGB(195, 195, 210)),
+			label(0.60, 15, Color3.fromRGB(150, 150, 165)),
+		}
+		label(0.68, 13, Color3.fromRGB(115, 115, 130)).Text = "Open the hub to turn off AFK Black Screen."
+		gui.Parent = parent
+		afkScreen = gui
+		task.spawn(function()
+			while afkScreen == gui and gui.Parent and running() do
+				local ok, lines = pcall(perfLines)
+				if ok then
+					for index, row in ipairs(rows) do
+						row.Text = lines[index] or ""
+					end
+				end
+				-- The menu may be built after the black screen: stay under it.
+				pcall(function()
+					local order = perfOrder(gui.Parent)
+					if gui.DisplayOrder ~= order then
+						gui.DisplayOrder = order
+					end
+				end)
+				task.wait(1)
+			end
+		end)
+	end
+
+	function STATE.apply3d()
+		local on = STATE.disable3d == true and running()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(not on)
+		end)
+		if on and not (afkScreen and afkScreen.Parent) then
+			pcall(buildScreen)
+		elseif not on then
+			destroyScreen()
+		end
+	end
+
+	hubCleanup(function()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(true)
+		end)
+		destroyScreen()
+	end)
+end
+
 local function applyLowEnd(on)
 	if not featureReady("Low End") then
 		return
@@ -4490,6 +4654,7 @@ local FLAG_KEYS = {
 	LowEnd = "lowEnd",
 	WebhookAlerts = "webhookOn",
 	AntiAfk = "antiAfk",
+	AfkBlackScreen = "disable3d",
 	StreamerMode = "streamerMode",
 	PhoneGames = "phoneGames",
 }
@@ -6698,6 +6863,8 @@ local function installHub()
 			task.defer(pulseAntiAfk)
 		elseif key == "lowEnd" then
 			applyLowEnd(on)
+		elseif key == "disable3d" then
+			STATE.apply3d()
 		elseif key == "autoReload" and STATE.applyAutoReload then
 			STATE.applyAutoReload()
 		elseif key == "invEsp" and not on then
@@ -7184,6 +7351,7 @@ local function installHub()
 	makeSwitch(screenCard, "Egg ESP", "eggEsp", "Steal eggs, and what your plot eggs will hatch into")
 	makeSwitch(screenCard, "Inventory ESP", "invEsp")
 	makeSwitch(screenCard, "Low End", "lowEnd")
+	makeSwitch(screenCard, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
 	makeDropdown(screenCard, "Hub Size", function()
 		return STATE.hubSize or "Compact"
 	end, { "Compact", "Normal", "Large" }, function(option)
@@ -11818,4 +11986,5 @@ function STATE.applyAutoReload()
 end
 pcall(STATE.applyAutoReload)
 
+pcall(STATE.apply3d)
 startupFinished = true

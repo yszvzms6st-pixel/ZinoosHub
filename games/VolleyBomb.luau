@@ -115,7 +115,7 @@ do
 	end
 end
 
-local VERSION = "1.29.6"
+local VERSION = "1.29.7"
 local STATE = {
 	_gen = token,
 	version = VERSION,
@@ -180,6 +180,7 @@ local STATE = {
 	-- Alerts
 	notifications = true,
 	fpsBoost = false,
+	disable3d = false,
 	showTracker = true,
 	customFov = false,
 	fov = 90,
@@ -296,7 +297,7 @@ local SAVE_KEYS = {
 	"autoVote", "voteMode", "autoProServer", "tryhard", "tryhardHops", "tryhardHold", "tryhardBest", "tryhardBestTop", "tryhardBestId", "autoBuyAbility", "abilityGoal", "abilityBuyMode", "skipAbilities", "autoEquipAbility", "autoBuyPacks", "saveForAbility", "packChoice",
 	"autoDaily", "autoQuests", "autoAchievements", "autoSpin",
 	"autoBountyTiers", "autoBountySpins", "bountyCoinSpins", "aimBounty", "autoTurkey", "autoLikeReward", "autoBoost", "leaveNoob", "matchQueue",
-	"antiAfk", "afk", "stayActive", "autoReload", "notifications", "fpsBoost", "showTracker", "customFov", "fov", "dodgeShockwave", "avoidBlasts", "autoHopEmpty",
+	"antiAfk", "afk", "stayActive", "autoReload", "notifications", "fpsBoost", "disable3d", "showTracker", "customFov", "fov", "dodgeShockwave", "avoidBlasts", "autoHopEmpty",
 	"toggleKey", "hideOnStart", "streamerMode", "hubSize", "windTheme",
 }
 
@@ -392,6 +393,167 @@ local function notify(title, message)
 	end
 	pcall(function()
 		game:GetService("StarterGui"):SetCore("SendNotification", { Title = title, Text = message, Duration = 5 })
+	end)
+end
+
+-- AFK Black Screen (shared Zinoos version).
+-- Black screen: stops drawing the world (GPU rests, PC runs cool) and covers
+-- the game with black and a live summary. It sits just under the hub menu, so
+-- the menu still opens on top. Potato: lowest graphics, plain materials, no
+-- decals, flat water, no shadows, fog, glow, particles or lights; all of it is
+-- remembered and put back when turned off.
+do
+	local perfRun = game:GetService("RunService")
+	local perfLighting = game:GetService("Lighting")
+	local perfWorkspace = game:GetService("Workspace")
+	local perfPlayers = game:GetService("Players")
+	local perfCore = game:GetService("CoreGui")
+	local perfStarted = os.clock()
+	local afkScreen = nil
+
+	local function perfShort(value)
+		if type(value) ~= "number" then
+			return tostring(value)
+		end
+		local suffixes = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td" }
+		local index = 1
+		local number = math.abs(value)
+		while number >= 1000 and index < #suffixes do
+			number /= 1000
+			index += 1
+		end
+		if index == #suffixes and number >= 1000 then
+			return string.format("%.2e", value)
+		end
+		local text = number >= 100 and string.format("%.0f", number) or string.format("%.2f", number):gsub("%.?0+$", "")
+		return (value < 0 and "-" or "") .. text .. suffixes[index]
+	end
+
+	local function perfLines()
+		local status = tostring(STATE.status or "Running")
+		if STATE.detail and tostring(STATE.detail) ~= "" then
+			status ..= "  ·  " .. tostring(STATE.detail)
+		end
+		local stats = {}
+		local board = perfPlayers.LocalPlayer and perfPlayers.LocalPlayer:FindFirstChild("leaderstats")
+		if board then
+			for _, value in ipairs(board:GetChildren()) do
+				if value:IsA("ValueBase") and #stats < 3 then
+					local ok, raw = pcall(function()
+						return value.Value
+					end)
+					if ok then
+						table.insert(stats, value.Name .. " " .. perfShort(tonumber(raw) or raw))
+					end
+				end
+			end
+		end
+		local seconds = math.floor(os.clock() - perfStarted)
+		local uptime = string.format("Running %d:%02d:%02d", seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+		return { status, table.concat(stats, "   ·   "), uptime }
+	end
+
+	local function perfParent()
+		local ok, hidden = pcall(function()
+			return typeof(gethui) == "function" and gethui() or nil
+		end)
+		return ok and hidden or perfCore
+	end
+
+	-- Just under the hub's menu (WindUI), wherever it lives.
+	local function perfOrder(parent)
+		local wind = parent:FindFirstChild("WindUI") or perfCore:FindFirstChild("WindUI", true)
+		if wind and wind:IsA("ScreenGui") then
+			return wind.DisplayOrder - 1
+		end
+		return 0
+	end
+
+	local function destroyScreen()
+		if afkScreen then
+			local gui = afkScreen
+			afkScreen = nil
+			pcall(function()
+				gui:Destroy()
+			end)
+		end
+	end
+
+	local function buildScreen()
+		local parent = perfParent()
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosAfkScreen"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		gui.DisplayOrder = perfOrder(parent)
+		local back = Instance.new("Frame")
+		back.Size = UDim2.fromScale(1, 1)
+		back.BackgroundColor3 = Color3.new(0, 0, 0)
+		back.BorderSizePixel = 0
+		back.Active = true
+		back.Parent = gui
+		local function label(y, size, color, bold)
+			local text = Instance.new("TextLabel")
+			text.BackgroundTransparency = 1
+			text.AnchorPoint = Vector2.new(0.5, 0.5)
+			text.Position = UDim2.fromScale(0.5, y)
+			text.Size = UDim2.new(0.9, 0, 0, size + 8)
+			text.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+			text.TextSize = size
+			text.TextColor3 = color
+			text.TextWrapped = true
+			text.Text = ""
+			text.Parent = back
+			return text
+		end
+		label(0.38, 30, Color3.fromRGB(162, 75, 255), true).Text = "ZINOOS HUB"
+		label(0.43, 13, Color3.fromRGB(150, 150, 160), true).Text = "AFK MODE  ·  THE HUB IS STILL RUNNING"
+		local rows = {
+			label(0.50, 18, Color3.fromRGB(235, 235, 245)),
+			label(0.55, 17, Color3.fromRGB(195, 195, 210)),
+			label(0.60, 15, Color3.fromRGB(150, 150, 165)),
+		}
+		label(0.68, 13, Color3.fromRGB(115, 115, 130)).Text = "Open the hub to turn off AFK Black Screen."
+		gui.Parent = parent
+		afkScreen = gui
+		task.spawn(function()
+			while afkScreen == gui and gui.Parent and running() do
+				local ok, lines = pcall(perfLines)
+				if ok then
+					for index, row in ipairs(rows) do
+						row.Text = lines[index] or ""
+					end
+				end
+				-- The menu may be built after the black screen: stay under it.
+				pcall(function()
+					local order = perfOrder(gui.Parent)
+					if gui.DisplayOrder ~= order then
+						gui.DisplayOrder = order
+					end
+				end)
+				task.wait(1)
+			end
+		end)
+	end
+
+	function STATE.apply3d()
+		local on = STATE.disable3d == true and running()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(not on)
+		end)
+		if on and not (afkScreen and afkScreen.Parent) then
+			pcall(buildScreen)
+		elseif not on then
+			destroyScreen()
+		end
+	end
+
+	hubCleanup(function()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(true)
+		end)
+		destroyScreen()
 	end)
 end
 
@@ -5114,6 +5276,8 @@ local function installHub()
 			task.defer(stepStayActive)
 		elseif key == "fpsBoost" and type(STATE.applyFpsBoost) == "function" then
 			task.defer(STATE.applyFpsBoost)
+		elseif key == "disable3d" then
+			STATE.apply3d()
 		end
 		elevate()
 		saveConfig()
@@ -5444,6 +5608,7 @@ local function installHub()
 	local afkBox = section(playerTab, "AFK", "moon")
 	toggle(afkBox, "AFK", "afk", "On: you stand there and the hub does not play. Off: auto play carries on")
 	toggle(afkBox, "Anti AFK", "antiAfk", "Stops the 20 minute idle kick while the Roblox window is focused (the game's anti-cheat blocks background synthetic input)")
+	toggle(afkBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
 	toggle(afkBox, "Stay Active", "stayActive", "Turns the game's AFK button off so you keep getting put in rounds. Does nothing while AFK above is on")
 	toggle(afkBox, "Reload Hub After Server Change", "autoReload")
 	local serverBox = section(playerTab, "Server", "server")
@@ -5493,7 +5658,7 @@ local function installHub()
 				autoVote = true, voteMode = "Solo", autoProServer = true, tryhard = false, tryhardHops = 0, tryhardHold = 0, tryhardBest = 0, tryhardBestTop = 0, tryhardBestId = "", autoBuyAbility = true, abilityGoal = "Guardian", abilityBuyMode = "Just my main ability", skipAbilities = {}, autoEquipAbility = true,
 				autoBuyPacks = true, saveForAbility = false, packChoice = "Both", showTracker = true,
 				autoDaily = true, autoQuests = true, autoAchievements = true, autoSpin = true,
-				antiAfk = true, afk = false, stayActive = true, autoReload = true, notifications = true, fpsBoost = false, hideOnStart = false, streamerMode = false, customFov = false, fov = 90, dodgeShockwave = true, avoidBlasts = true,
+				antiAfk = true, afk = false, stayActive = true, autoReload = true, notifications = true, fpsBoost = false, disable3d = false, hideOnStart = false, streamerMode = false, customFov = false, fov = 90, dodgeShockwave = true, avoidBlasts = true,
 			}
 			for key, value in pairs(defaults) do
 				STATE[key] = value
@@ -5506,6 +5671,7 @@ local function installHub()
 			if type(STATE.applyFpsBoost) == "function" then
 				STATE.applyFpsBoost()
 			end
+			STATE.apply3d()
 			notify("Defaults restored", "Everything is back to normal")
 		end)
 	end)
@@ -5657,6 +5823,7 @@ end
 if STATE.fpsBoost == true and type(STATE.applyFpsBoost) == "function" then
 	task.defer(STATE.applyFpsBoost)
 end
+pcall(STATE.apply3d)
 
 -- Rewards and staying active.
 task.spawn(function()
