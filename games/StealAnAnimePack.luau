@@ -62,6 +62,9 @@ local STATE = {
 	autoTutorial = true,
 	autoRebirth = false,
 	autoClaim = true,
+	autoMerge = true,
+	autoPotions = true,
+	autoCodes = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -133,6 +136,9 @@ local FLAG_KEYS = {
 	AutoTutorial = "autoTutorial",
 	AutoRebirth = "autoRebirth",
 	AutoClaim = "autoClaim",
+	AutoMerge = "autoMerge",
+	AutoPotions = "autoPotions",
+	AutoCodes = "autoCodes",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
@@ -274,6 +280,13 @@ local AurasConfig = gameModule(Shared.Configs.AurasConfig)
 local CoachConfig = gameModule(Shared.Configs.CoachConfig)
 local SpeedConfig = gameModule(Shared.Configs.SpeedConfig)
 local AdminAbuseConfig = gameModule(Shared.Configs.AdminAbuseConfig)
+local Extra = {
+	Hatchery = gameModule(Shared.Utilities.HatcheryUtil),
+	BaseUpgrade = gameModule(Shared.Configs.BaseUpgradeConfig),
+	Items = gameModule(Shared.Configs.ItemConfig),
+	Cosmetic = gameModule(Shared.Utilities.CosmeticUtil),
+	PlotUtil = gameModule(Shared.Utilities.PlotUtil),
+}
 elevate()
 
 -- The game sends your save to the client as JSON; DataReceiver keeps it.
@@ -781,6 +794,18 @@ end
 STATE.exitDistance = exitDistance
 
 -- Best safe pack in a stage: highest rarity, then the one nearest the exit.
+local failedPacks = {}
+local function packKey(prompt)
+	local node = prompt and prompt.Parent
+	while node and node ~= Workspace do
+		local id = node:GetAttribute("PackId")
+		if id then
+			return id
+		end
+		node = node.Parent
+	end
+	return prompt
+end
 local function bestPackIn(stageKey, ignoreSafety)
 	local stage = stageFolder(stageKey)
 	local spawned = stage and stage:FindFirstChild("SpawnedPacks")
@@ -788,7 +813,8 @@ local function bestPackIn(stageKey, ignoreSafety)
 	local best, bestRank, bestDist = nil, -1, math.huge
 	for _, pack in ipairs(spawned and spawned:GetChildren() or {}) do
 		local prompt = pack:FindFirstChild("StealPrompt", true)
-		if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent and prompt.Parent:IsA("Attachment") then
+		if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent and prompt.Parent:IsA("Attachment")
+			and os.clock() >= (failedPacks[packKey(prompt)] or 0) then
 			local dist = exitDistance(stage, prompt.Parent.WorldPosition)
 			if ignoreSafety or dist <= reach then
 				local rank = rarityRank(prompt:GetAttribute("DetailRarity"))
@@ -862,6 +888,22 @@ local function stepSteal()
 			return false
 		end
 		stopMoving()
+		-- At high speed you slide past the pack: step back inside its reach first.
+		for _ = 1, 3 do
+			task.wait(0.15)
+			local _, rootNow = character()
+			local spot = promptPosition(prompt)
+			if not rootNow or not spot or (rootNow.Position - spot).Magnitude <= 6 or not prompt.Enabled then
+				break
+			end
+			walkTo(function()
+				return promptPosition(prompt)
+			end, 4, function(root)
+				local at = promptPosition(prompt)
+				return at == nil or (root.Position - at).Magnitude < 3
+			end)
+			stopMoving()
+		end
 		pcall(prompt.InputHoldBegin, prompt)
 		task.wait(1.7)
 		pcall(prompt.InputHoldEnd, prompt)
@@ -870,7 +912,9 @@ local function stepSteal()
 			task.wait(0.05)
 		end
 		if not carrying() then
-			STATE.status = "Steal didn't go through, trying again"
+			-- Don't keep walking back to the same pack: try a different one.
+			failedPacks[packKey(prompt)] = os.clock() + 180
+			STATE.status = "Steal didn't go through, picking another pack"
 			return false
 		end
 		STATE.status = "Running " .. label .. " home"
@@ -905,7 +949,35 @@ local function stepSteal()
 end
 
 -- Placing, opening, equipping ------------------------------------------------------
-local function freeSpot(area)
+-- The game checks a spot with the pack's footprint box (HatcheryUtil): the
+-- box must sit inside your plot and not touch another growing pack.
+local function spotIsFree(pack, point, area)
+	local hatch = Extra.Hatchery
+	if pack and hatch and type(hatch.GetPlacementFootprint) == "function" then
+		local ok, free = pcall(function()
+			local footprint = hatch.GetPlacementFootprint(pack)
+			if not footprint then
+				return nil
+			end
+			local cf, size = hatch.GetPlacementBox(footprint, point, CFrame.identity)
+			if hatch.OverlapsPlacedModels(cf, size, nil) then
+				return false
+			end
+			if type(PlacementUtil.BoundsFitInArea) == "function" and PlacementUtil.BoundsFitInArea(area, cf, size) == false then
+				return false
+			end
+			return true
+		end)
+		elevate()
+		if ok and free ~= nil then
+			return free
+		end
+	end
+	local ok, overlaps = pcall(PlacementUtil.OverlapsPlacedPack, LocalPlayer, point)
+	return not (ok and overlaps)
+end
+
+local function freeSpot(area, pack)
 	if not PlacementUtil or type(PlacementUtil.RandomPointInArea) ~= "function" then
 		return nil
 	end
@@ -919,11 +991,17 @@ local function freeSpot(area)
 		if ok and typeof(point) == "Vector3" and avoid and attempt <= 45 and flat(point, avoid) < 16 then
 			ok = false
 		end
-		if ok and typeof(point) == "Vector3" then
-			local okOverlap, overlaps = pcall(PlacementUtil.OverlapsPlacedPack, LocalPlayer, point)
-			if okOverlap and not overlaps then
-				return point
+		-- Stay well inside the edges: at high speed you overshoot, and the server
+		-- refuses the place (NOT_IN_PLOT) once you've slid off the plot.
+		if ok and typeof(point) == "Vector3" and attempt <= 50 then
+			local inside = area.CFrame:PointToObjectSpace(point)
+			local margin = math.min(12, area.Size.X / 4, area.Size.Z / 4)
+			if math.abs(inside.X) > area.Size.X / 2 - margin or math.abs(inside.Z) > area.Size.Z / 2 - margin then
+				ok = false
 			end
+		end
+		if ok and typeof(point) == "Vector3" and spotIsFree(pack, point, area) then
+			return point
 		end
 	end
 	return nil
@@ -949,7 +1027,7 @@ local function stepPlace()
 	if not area then
 		return false
 	end
-	local spot = freeSpot(area)
+	local spot = freeSpot(area, pack)
 	if not spot then
 		STATE.status = "No room on your plot for more packs"
 		placeBlockedUntil = os.clock() + 20
@@ -957,6 +1035,18 @@ local function stepPlace()
 	end
 	STATE.status = "Placing " .. tostring(pack.PackName or "a pack")
 	leaveTreadmill()
+	-- Stages are up to ~1,200 studs from home: run back first, with time for it.
+	if not inOwnPlot() then
+		STATE.detail = "Running home to place"
+		runHome(90, function()
+			return inOwnPlot()
+		end)
+		if not inOwnPlot() then
+			STATE.detail = "Couldn't get home to place, trying again"
+			placeBlockedUntil = os.clock() + 5
+			return false
+		end
+	end
 	local reached = walkTo(function()
 		return spot
 	end, 15, function(root)
@@ -983,6 +1073,18 @@ local function stepPlace()
 		fire("Tools", "RequestEquip", { Equipped = true, Tool = tool })
 		task.wait(0.4)
 	end
+	stopMoving()
+	task.wait(0.15)
+	if not inOwnPlot() then
+		STATE.detail = "Stepping back onto your plot"
+		walkTo(function()
+			return spot
+		end, 6, function(root)
+			return inOwnPlot() and flat(root.Position, spot) < 10
+		end)
+		stopMoving()
+		task.wait(0.15)
+	end
 	local ok, result = invoke("Packs", "PlaceOwned", { PackId = pack.Id, Position = spot })
 	if succeeded(ok, result) then
 		stats.placed += 1
@@ -990,8 +1092,10 @@ local function stepPlace()
 		noteActivity("Placed " .. tostring(pack.PackName) .. " (" .. tostring(pack.Rarity) .. ")")
 		return true
 	end
-	STATE.detail = "Place: " .. reasonOf(ok, result)
-	placeBlockedUntil = os.clock() + 15
+	local reason = reasonOf(ok, result)
+	STATE.detail = "Place: " .. reason
+	-- Standing just off the plot edge: retry soon instead of going off to steal.
+	placeBlockedUntil = os.clock() + ((reason == "NOT_IN_PLOT" or reason == "OVERLAPS_PACK") and 1 or 15)
 	return false
 end
 
@@ -1077,9 +1181,15 @@ local function stepUpgrades()
 			end
 		end
 	end
-	if STATE.autoBaseUpgrade == true and os.clock() - upgradeAt.base > 20 then
+	local baseLevel = tonumber(playerData().BaseUpgradeLevel) or 0
+	local basePrice = nil
+	if Extra.BaseUpgrade and type(Extra.BaseUpgrade.GetPriceForNextLevel) == "function" then
+		local okPrice, value = pcall(Extra.BaseUpgrade.GetPriceForNextLevel, baseLevel)
+		basePrice = okPrice and tonumber(value) or nil
+	end
+	if STATE.autoBaseUpgrade == true and os.clock() - upgradeAt.base > 20 and basePrice and cash() >= basePrice then
 		upgradeAt.base = os.clock()
-		local before = tonumber(playerData().BaseUpgradeLevel) or 0
+		local before = baseLevel
 		invoke("BaseUpgrade", "Purchase", {})
 		task.wait(0.3)
 		if (tonumber(playerData().BaseUpgradeLevel) or 0) > before then
@@ -1264,10 +1374,12 @@ local function stepCoach()
 	local owned = type(data) == "table" and type(data.Owned) == "table" and data.Owned or {}
 	local ownedSet = {}
 	for key, value in pairs(owned) do
-		if value == true then
+		if value == true or (type(value) == "number" and value > 0) then
 			ownedSet[key] = true
 		elseif type(value) == "string" then
 			ownedSet[value] = true
+		elseif type(value) == "table" then
+			ownedSet[key] = true
 		end
 	end
 	local list = {}
@@ -1305,6 +1417,114 @@ local function stepCoach()
 	end
 end
 
+-- Merge: two of the same pack in the Mutate Machine make one heavier pack.
+-- The game nags about it and the server takes it from anywhere.
+local mergeAt = 0
+local function stepMerge()
+	if STATE.autoMerge ~= true or os.clock() - mergeAt < 20 then
+		return
+	end
+	mergeAt = os.clock()
+	local groups = {}
+	for _, entry in ipairs(backpack()) do
+		if type(entry) == "table" and entry.Id and entry.Kind ~= "Character" and entry.PackName and entry.CoachId == nil then
+			local key = tostring(entry.PackName) .. "|" .. tostring(entry.Mutation or "")
+			local group = groups[key]
+			if not group then
+				group = { count = 0 }
+				groups[key] = group
+			end
+			group.count += 1
+			if not group.best or (tonumber(entry.Weight) or 0) > (tonumber(group.best.Weight) or 0) then
+				group.best = entry
+			end
+		end
+	end
+	for _, group in pairs(groups) do
+		if group.count >= 2 then
+			local ok, result = invoke("Mutate", "MergeAll", group.best.Id)
+			if succeeded(ok, result) then
+				stats.merged = (stats.merged or 0) + (type(result) == "table" and tonumber(result.Count) or 1)
+				local pack = type(result) == "table" and type(result.Pack) == "table" and result.Pack or group.best
+				noteActivity("Merged " .. tostring(group.best.PackName) .. " packs · " .. tostring(pack.Weight or "?") .. " kg")
+			end
+			task.wait(1.1)
+		end
+	end
+end
+
+-- Potions: drink luck, cash, speed and mutation potions when that boost isn't
+-- already running.
+local potionAt = 0
+local function stepPotions()
+	if STATE.autoPotions ~= true or os.clock() - potionAt < 20 or not Extra.Items or not Extra.Cosmetic then
+		return
+	end
+	potionAt = os.clock()
+	local active = playerData().Potions
+	active = type(active) == "table" and active or {}
+	local now = os.time()
+	local best = {}
+	for _, item in pairs(type(Extra.Items.Items) == "table" and Extra.Items.Items or {}) do
+		local kind = type(item) == "table" and item.Potion
+		if kind and item.Id then
+			local boost = active[kind]
+			local endsAt = type(boost) == "table" and tonumber(boost.EndsAt) or 0
+			if endsAt <= now + 5 then
+				local okCount, count = pcall(function()
+					local cosmetic = Extra.Cosmetic.Get(item.Id)
+					return cosmetic and Extra.Cosmetic.GetPlayerCount(LocalPlayer, cosmetic) or 0
+				end)
+				elevate()
+				if okCount and (tonumber(count) or 0) > 0 then
+					local power = (tonumber(item.Multiplier) or 1) * 1000 + (tonumber(item.Minutes) or 0)
+					if not best[kind] or power > best[kind].power then
+						best[kind] = { item = item, power = power }
+					end
+				end
+			end
+		end
+	end
+	for kind, pick in pairs(best) do
+		local ok, result = invoke("Items", "Use", pick.item.Id)
+		if succeeded(ok, result) then
+			stats.potions = (stats.potions or 0) + 1
+			noteActivity("Used " .. tostring(pick.item.DisplayName or pick.item.Id) .. " (x" .. tostring(pick.item.Multiplier) .. " " .. kind .. ")")
+		end
+		task.wait(0.5)
+	end
+end
+
+-- Codes: each gives a short potion. Tried once per account (the game remembers).
+local CODES = { "KaidoBossBug", "Buubles", "Update3", "ThanksGuys", "FreeAcy", "ThanksFor500K", "BuubWasHere", "StealAnAnimePack", "BestCommunity", "AdminAbuse" }
+local codeTried = {}
+local function stepCodes()
+	if STATE.autoCodes ~= true then
+		return
+	end
+	local redeemed = playerData().RedeemedCodes
+	redeemed = type(redeemed) == "table" and redeemed or {}
+	local done = {}
+	for key, value in pairs(redeemed) do
+		done[string.lower(tostring(type(key) == "string" and key or value))] = true
+	end
+	for _, code in ipairs(CODES) do
+		if not codeTried[code] and not done[string.lower(code)] then
+			local ok, result = invoke("Codes", "Redeem", code)
+			local message = type(result) == "table" and tostring(result.Message or "") or ""
+			if string.find(message, "Wait a moment", 1, true) then
+				task.wait(3)
+				return
+			end
+			codeTried[code] = true
+			if succeeded(ok, result) then
+				noteActivity("Code " .. code .. ": " .. message)
+			end
+			task.wait(3)
+		end
+	end
+end
+
 -- Free rewards ------------------------------------------------------------------------
 local claimAt = 0
 local function stepClaims(force)
@@ -1339,6 +1559,7 @@ end
 local lastSteal = 0
 local function stepMain()
 	stepOpen()
+	stepMerge()
 	if stepPlace() then
 		return
 	end
@@ -1348,6 +1569,7 @@ local function stepMain()
 	end
 	stepAura()
 	stepCoach()
+	stepPotions()
 	stepUpgrades()
 	stepRebirth()
 	local trainFor = tonumber(STATE.trainSeconds) or 60
@@ -2533,6 +2755,7 @@ local function installHub()
 		toggle(plotBox, "Auto Place", "autoPlace", "Places stolen packs on your plot so they grow")
 		toggle(plotBox, "Auto Open", "autoOpen", "Opens packs as soon as they finish growing")
 		toggle(plotBox, "Auto Equip Best", "autoEquipBest", "Keeps your best characters on the plot earning cash")
+		toggle(plotBox, "Auto Merge Packs", "autoMerge", "Merges 2+ of the same pack into one heavier pack (Mutate Machine). Fewer, bigger packs for your plot")
 	end
 
 	local speedInfo
@@ -2559,6 +2782,8 @@ local function installHub()
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
 		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, free gift, offline cash and Index rewards")
+		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Redeems the game's codes once (each gives a short potion)")
+		toggle(claimBox, "Auto Use Potions", "autoPotions", "Drinks your luck, cash, speed and mutation potions when that boost isn't running")
 	end
 
 	do
@@ -2769,7 +2994,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.1.2"
+STATE.version = "1.2.0"
 
 if running() then
 	elevate()
@@ -2801,6 +3026,7 @@ task.spawn(function()
 	task.wait(5)
 	while running() do
 		pcall(stepClaims)
+		pcall(stepCodes)
 		elevate()
 		task.wait(5)
 	end
