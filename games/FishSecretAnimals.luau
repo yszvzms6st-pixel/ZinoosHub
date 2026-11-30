@@ -69,6 +69,11 @@ local STATE = {
 	lairRisk = "Smart",
 	lairTime = "60s",
 	autoDoubloons = true,
+	autoGhostSea = true,
+	pirateShop = "Save for Kaiju",
+	autoPotions = true,
+	autoFuse = true,
+	autoPrestige = false,
 	rodSkin = "Best I own",
 	walkSpeed = false,
 	speed = 32,
@@ -152,6 +157,10 @@ local FLAG_KEYS = {
 	BlockOffers = "blockOffers",
 	AutoLair = "autoLair",
 	AutoDoubloons = "autoDoubloons",
+	AutoGhostSea = "autoGhostSea",
+	AutoPotions = "autoPotions",
+	AutoFuse = "autoFuse",
+	AutoPrestige = "autoPrestige",
 	WalkSpeed = "walkSpeed",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
@@ -178,6 +187,7 @@ local LAIR_SPOT_OPTIONS = { "Hot Spring", "Ice Hole", "Pearl Pool", "Abyss Hole"
 local SKIN_OPTIONS = { "Best I own", "Don't change", "No skin", "Coral Reef", "Frostbite", "Abyssal", "Neptune's Gold", "Sunken Treasure", "Golden Whale" }
 local SPEED_OPTIONS = { "16", "24", "32", "50", "75", "100" }
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
+local PIRATE_SHOP_OPTIONS = { "Save for Kaiju", "Baits & potions", "Off" }
 local CHOICES = {
 	CatchMode = { key = "catchMode", options = CATCH_OPTIONS },
 	KeepRarity = { key = "keepRarity", options = KEEP_OPTIONS },
@@ -186,6 +196,7 @@ local CHOICES = {
 	LairRisk = { key = "lairRisk", options = LAIR_RISK_OPTIONS },
 	LairTime = { key = "lairTime", options = LAIR_TIME_OPTIONS },
 	RodSkin = { key = "rodSkin", options = SKIN_OPTIONS },
+	PirateShop = { key = "pirateShop", options = PIRATE_SHOP_OPTIONS },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	WindTheme = { key = "windTheme" },
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
@@ -257,7 +268,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { casts = 0, kept = 0, sold = 0, soldCash = 0, doubles = 0, bought = 0, claimed = 0, hatched = 0 }
+local stats = { gold = 0, ghostCasts = 0, fused = 0, kaiju = 0, prestiges = 0, casts = 0, kept = 0, sold = 0, soldCash = 0, doubles = 0, bought = 0, claimed = 0, hatched = 0 }
 STATE.stats = stats
 STATE.activity = {}
 local function noteActivity(text)
@@ -861,6 +872,10 @@ hubCleanup(function()
 end)
 
 local function lairOpen()
+	-- Update 4 closed the Sunken Treasury (Config.LairOn = false, no Map.Lair).
+	if Config.LairOn == false then
+		return false
+	end
 	local ok, open = pcall(Config.LairOpen, tonumber(attr("Power")) or 0)
 	elevate()
 	return ok and open == true
@@ -1133,6 +1148,319 @@ local function stepDoubloons()
 	end
 end
 
+-- Update 4 ---------------------------------------------------------------------
+-- Pirate Raids come every so often and last 10 minutes. While one is on, the
+-- Pirate Galleon sails to the Ghost Sea, where every catch is gold, baits,
+-- potions, Pirate Eggs or (rarely) a Ghost Kraken / Leviathan. Gold ("pieces
+-- of eight") buys from the pirates' shop.
+local ghost = { checkAt = 0, raidOn = false, eight = 0, blockedUntil = 0, shopAt = 0, potionAt = 0, fuseAt = 0, prestigeAt = 0, leaveAt = 0 }
+STATE.ghost = ghost
+
+local function raidState(force)
+	if not force and os.clock() < ghost.checkAt then
+		return ghost.raidOn
+	end
+	ghost.checkAt = os.clock() + 10
+	local state = call("PirateRaid", "State")
+	if type(state) == "table" then
+		ghost.raidOn = state.On == true
+		ghost.eight = tonumber(state.Eight) or ghost.eight
+	end
+	return ghost.raidOn
+end
+
+local function ghostCenter()
+	local center = Config.GhostSea and Config.GhostSea.Center
+	return typeof(center) == "Vector3" and center or nil
+end
+
+local function aboardGhost()
+	local _, root = character()
+	local center = ghostCenter()
+	return root ~= nil and center ~= nil and (root.Position - center).Magnitude < 600
+end
+STATE.aboardGhost = aboardGhost
+
+local function ghostCatchName(result)
+	local info = Config.GhostSea and Config.GhostSea.CatchById and Config.GhostSea.CatchById[tostring(result.Id or "")]
+	return tostring(result.Name or (info and info.Name) or result.Id or "a catch")
+end
+
+-- One Ghost Sea cast: full power (x2 luck), wait for the bite, then reel it in
+-- with the taps the catch needs, at a human tapping pace.
+local function stepGhost()
+	if not aboardGhost() then
+		if os.clock() < ghost.blockedUntil or Cast.busy() or carried() then
+			return false
+		end
+		if isTraining() then
+			send("StopTraining")
+			task.wait(0.6)
+		end
+		STATE.status = "Sailing to the Ghost Sea"
+		STATE.detail = "Pirate Raid is on"
+		local ok, message = call("GhostSea", "Board")
+		if ok ~= true then
+			ghost.blockedUntil = os.clock() + 30
+			if type(message) == "string" and message ~= "stopped" then
+				noteActivity("Ghost Sea: " .. message)
+			end
+			return false
+		end
+		local started = os.clock()
+		while running() and not aboardGhost() and os.clock() - started < 8 do
+			task.wait(0.2)
+		end
+		notify("Ghost Sea", "Fishing for gold, baits and legends")
+		return true
+	end
+	STATE.status = "Ghost Sea fishing"
+	local result = call("GhostSea", "Cast", 1)
+	if type(result) ~= "table" or type(result.BiteIn) ~= "number" then
+		STATE.detail = "Cast: " .. tostring(result)
+		task.wait(1.5)
+		return true
+	end
+	local tier = tostring(result.Tier or "Common")
+	STATE.detail = "Waiting for a bite (" .. tier .. ")"
+	task.wait(result.BiteIn + 0.25)
+	local info = Config.GhostSea.Tiers and Config.GhostSea.Tiers[tier]
+	local taps = math.ceil(tonumber(result.Taps) or (info and tonumber(info.Taps)) or 8)
+	STATE.detail = "Reeling (" .. taps .. " taps)"
+	task.wait(math.max(0.7, taps / 9))
+	local reel = call("GhostSea", "Reel", taps + 1)
+	stats.ghostCasts += 1
+	if type(reel) == "table" and reel.Ok then
+		local gold = tonumber(reel.Gold) or 0
+		stats.gold += gold
+		ghost.eight += gold
+		if tier == "Legend" or tier == "Rare" then
+			notify("Ghost Sea", ghostCatchName(reel) .. (gold > 0 and (" +" .. gold .. " gold") or ""))
+		else
+			noteActivity("Ghost Sea: " .. ghostCatchName(reel) .. (gold > 0 and (" +" .. gold .. " gold") or ""))
+		end
+	else
+		noteActivity("Ghost Sea: it got away")
+	end
+	task.wait(0.4)
+	return true
+end
+
+local function leaveGhost()
+	if aboardGhost() and os.clock() >= ghost.leaveAt then
+		ghost.leaveAt = os.clock() + 10
+		STATE.status = "Sailing home"
+		call("GhostSea", "Leave")
+		task.wait(1.5)
+		return true
+	end
+	return false
+end
+
+-- Pirate shop. "Save for Kaiju" keeps the gold for Kaiju Potions (x25 cash on a
+-- Sea Beast for good); "Baits & potions" spends it on luck as it comes in.
+local function stepPirateShop()
+	if STATE.pirateShop == "Off" or os.clock() < ghost.shopAt then
+		return
+	end
+	ghost.shopAt = os.clock() + 30
+	raidState(true)
+	local shop = Config.PirateRaid and Config.PirateRaid.ShopById or {}
+	local order = STATE.pirateShop == "Save for Kaiju" and { "Kaiju" } or { "Kaiju", "TreasureMap", "Worm", "Luck", "KrakenInk" }
+	for _, id in ipairs(order) do
+		local item = shop[id]
+		local price = item and tonumber(item.Price)
+		if price and ghost.eight >= price then
+			local ok, message = call("PirateRaid", "Buy", id)
+			if ok then
+				ghost.eight -= price
+				stats.bought += 1
+				notify("Pirate shop: " .. tostring(item.Name), price .. " gold")
+			elseif type(message) == "string" and message ~= "stopped" then
+				noteActivity("Pirate shop: " .. message)
+				ghost.shopAt = os.clock() + 120
+			end
+			return
+		end
+	end
+end
+
+-- Kept potions sit in the Potions attribute as "Luck=2,Kaiju=1".
+local function keptPotions()
+	local list = {}
+	for entry in string.gmatch(tostring(attr("Potions") or ""), "[^,]+") do
+		local id, count = string.match(entry, "^([%w_]+)=(%d+)$")
+		if id and tonumber(count) and tonumber(count) > 0 then
+			list[id] = tonumber(count)
+		end
+	end
+	return list
+end
+
+-- The Sea Beast a Kaiju Potion helps most: the biggest jump in value.
+local function kaijuTarget()
+	local best, bestGain = nil, 0
+	for _, beast in ipairs(beasts()) do
+		if type(beast) == "table" and (beast.S == "pen" or beast.S == "store") then
+			local okNow, now = pcall(Config.BeastValue, beast.K, beast.M)
+			local okK, after = pcall(Config.BeastValue, beast.K, "Kaiju")
+			local gain = (okK and tonumber(after) or 0) - (okNow and tonumber(now) or 0)
+			if gain > bestGain then
+				best, bestGain = beast, gain
+			end
+		end
+	end
+	return best, bestGain
+end
+
+local function stepPotions()
+	if STATE.autoPotions ~= true or os.clock() < ghost.potionAt or Cast.busy() then
+		return
+	end
+	ghost.potionAt = os.clock() + 20
+	local kept = keptPotions()
+	if (kept.Luck or 0) > 0 and (tonumber(attr("LuckBoostEnds")) or 0) < Workspace:GetServerTimeNow() then
+		local ok, message = call("Lair", "use", "Luck")
+		if ok == true then
+			notify("Luck Potion", "x2 luck for 15 min")
+		elseif type(message) == "string" then
+			noteActivity("Luck Potion: " .. message)
+		end
+	end
+	if (kept.Kaiju or 0) > 0 then
+		local beast = kaijuTarget()
+		if beast then
+			local ok, message = call("Lair", "use", "Kaiju", beast.Id)
+			if ok == true then
+				stats.kaiju += 1
+				notify("Kaiju Potion", beastName(beast) .. " is KAIJU now (x25 cash)")
+			elseif type(message) == "string" then
+				noteActivity("Kaiju Potion: " .. message)
+				ghost.potionAt = os.clock() + 120
+			end
+		end
+	end
+end
+
+-- Fusion Machine: 5 of the same Sea Beast with the same mutation become one
+-- with a better mutation (Golden > Ruby > Diamond > Rainbow > Omnipotent >
+-- Kaiju). Same groups the game's own Fusion menu offers.
+local function fusionGroups()
+	local groups, list = {}, {}
+	local need = tonumber(Config.Fusion and Config.Fusion.Need) or 5
+	for _, beast in ipairs(beasts()) do
+		local info = type(beast) == "table" and Config.BeastById[beast.K]
+		if info and not info.Exclusive and not info.BestTimes and not beast.L and (beast.S == "pen" or beast.S == "store") then
+			local okTraits, traits = pcall(Config.TraitsOf, beast.M or "")
+			traits = okTraits and traits or nil
+			if not traits or not traits.Shiny then
+				local mid = traits and traits.Id or ""
+				local key = beast.K .. "|" .. mid
+				local group = groups[key]
+				if not group then
+					group = { N = 0, K = beast.K, Mid = mid }
+					groups[key] = group
+					table.insert(list, group)
+				end
+				group.N += 1
+			end
+		end
+	end
+	local ready = {}
+	for _, group in ipairs(list) do
+		local okOdds, odds = pcall(Config.FusionOdds, group.Mid)
+		if group.N >= need and okOdds and odds ~= nil then
+			table.insert(ready, group)
+		end
+	end
+	return ready
+end
+STATE.fusionGroups = fusionGroups
+
+local function fusionSpot()
+	local map = Workspace:FindFirstChild("Map")
+	local stands = map and map:FindFirstChild("Stands")
+	local machine = stands and stands:FindFirstChild("FusionMachine")
+	local spot = machine and machine:FindFirstChild("PromptSpot")
+	if spot and spot:IsA("BasePart") then
+		return spot.Position
+	end
+	return machine and machine:GetPivot().Position or nil
+end
+
+local function stepFuse()
+	if STATE.autoFuse ~= true or os.clock() < ghost.fuseAt or Cast.busy() or carried() then
+		return false
+	end
+	ghost.fuseAt = os.clock() + 20
+	local ready = fusionGroups()
+	if #ready == 0 then
+		return false
+	end
+	local spot = fusionSpot()
+	local _, root = character()
+	if not spot or not root then
+		return false
+	end
+	if isTraining() then
+		send("StopTraining")
+		task.wait(0.6)
+	end
+	STATE.status = "Fusing Sea Beasts"
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.CFrame = CFrame.new(spot + Vector3.new(0, 3, 4))
+	task.wait(0.6)
+	local fused = 0
+	for _, group in ipairs(ready) do
+		if not running() then
+			break
+		end
+		local ok, message = call("Fusion", "Fuse", group.K, group.Mid)
+		for _ = 1, 4 do
+			-- The machine takes one fusion at a time; wait for it and try again.
+			if ok or message ~= "One at a time!" or not running() then
+				break
+			end
+			task.wait(2.5)
+			ok, message = call("Fusion", "Fuse", group.K, group.Mid)
+		end
+		if ok then
+			fused += 1
+			stats.fused += 1
+			local okName, name = pcall(Config.BeastName, group.K)
+			noteActivity("Fused 5 " .. (group.Mid ~= "" and (group.Mid .. " ") or "") .. tostring(okName and name or group.K))
+		elseif type(message) == "string" and message ~= "stopped" then
+			noteActivity("Fusion: " .. message)
+			ghost.fuseAt = os.clock() + 120
+			break
+		end
+		task.wait(2.5)
+	end
+	if fused > 0 then
+		notify("Fusion Machine", "Fused " .. fused .. " group" .. (fused == 1 and "" or "s"))
+		send("FillPen")
+	end
+	fish.nextCast = os.clock() + 0.3
+	fish.nextStart = 0
+	return true
+end
+
+-- Prestige (off by default): resets your run for permanent cash, luck and
+-- training boosts and keeps your best Sea Beasts.
+local function stepPrestige()
+	if STATE.autoPrestige ~= true or attr("PrestigeReady") ~= true or os.clock() < ghost.prestigeAt or Cast.busy() then
+		return
+	end
+	ghost.prestigeAt = os.clock() + 60
+	local ok, message = call("Prestige", "go")
+	if ok then
+		stats.prestiges += 1
+		notify("Prestiged", "Level " .. tostring(attr("Prestige") or ""))
+	elseif type(message) == "string" then
+		noteActivity("Prestige: " .. message)
+	end
+end
+
 -- Fishing, training and the Treasury take turns when more than one is on.
 local function phaseList()
 	local list = {}
@@ -1177,6 +1505,26 @@ end
 
 local function stepMain()
 	applyPerfect()
+	-- Pirate Raid: the Ghost Sea comes first while it is on.
+	if STATE.autoGhostSea == true and raidState() and not inLair() then
+		if stepGhost() then
+			return
+		end
+	elseif aboardGhost() and not raidState() then
+		if leaveGhost() then
+			return
+		end
+	end
+	if aboardGhost() then
+		STATE.status = "On the Ghost Sea"
+		STATE.detail = STATE.autoGhostSea == true and "Waiting to board" or "Auto Ghost Sea is off"
+		return
+	end
+	if stepFuse() then
+		return
+	end
+	stepPotions()
+	stepPrestige()
 	local phase = currentPhase()
 	if phase ~= "dive" and stepLeaveLair() then
 		return
@@ -2550,6 +2898,7 @@ local function installHub()
 
 	local fishInfo
 	local lairInfo
+	local pirateInfo
 	do
 		local castBox = section(fishTab, "Casting", "fish")
 		toggle(castBox, "Auto Fish", "autoFish", "Casts, lands the catch and casts again")
@@ -2605,6 +2954,21 @@ local function installHub()
 		end)
 		toggle(lairBox, "Auto Spend Doubloons", "autoDoubloons", "Line Strength, then Luck upgrades, then keeps a Luck Potion going")
 		lairInfo = info(lairBox, "Treasury", "Waiting")
+
+		local pirateBox = section(fishTab, "Pirate Raid & Ghost Sea", "anchor")
+		toggle(pirateBox, "Auto Ghost Sea", "autoGhostSea", "While a Pirate Raid is on, sails to the Ghost Sea and reels in gold, baits, potions, Pirate Eggs and Ghost legends")
+		choice(pirateBox, "Pirate Shop", "Save for Kaiju: keeps your gold for Kaiju Potions (x25 cash on a Sea Beast). Baits & potions: spends it on Treasure Maps, Rainbow Worms and Luck", PIRATE_SHOP_OPTIONS, function()
+			return STATE.pirateShop
+		end, function(option)
+			STATE.pirateShop = option
+			ghost.shopAt = 0
+		end)
+		toggle(pirateBox, "Use Potions", "autoPotions", "Keeps a Luck Potion going and puts Kaiju Potions on the Sea Beast they help most")
+		pirateInfo = info(pirateBox, "Pirates", "Waiting")
+
+		local fuseBox = section(fishTab, "Fusion & Prestige", "combine")
+		toggle(fuseBox, "Auto Fuse", "autoFuse", "Fuses 5 of the same Sea Beast and mutation into one with a better mutation, at the Fusion Machine")
+		toggle(fuseBox, "Auto Prestige", "autoPrestige", "Prestiges when it's ready: restarts your run for permanent cash, luck and training boosts (keeps your best Sea Beasts)")
 	end
 
 	do
@@ -2798,6 +3162,7 @@ local function installHub()
 		))
 		local lines = {
 			string.format("Casts %d  ·  Kept %d  ·  Sold %d ($%s)", stats.casts, stats.kept, stats.sold, shortNumber(stats.soldCash)),
+			string.format("Ghost Sea casts %d (+%d gold)  ·  Fused %d  ·  Kaiju %d", stats.ghostCasts, stats.gold, stats.fused, stats.kaiju),
 			string.format("Double reps %d  ·  Bought %d  ·  Claimed %d", stats.doubles, stats.bought, stats.claimed),
 		}
 		if lair.dives > 0 or lair.snaps > 0 then
@@ -2824,6 +3189,12 @@ local function installHub()
 				shortNumber(attr("Doubloons") or 0), lineSkill, luckSkill, lair.dives, shortNumber(lair.doubloons), lair.deepest, lair.snaps)
 		end
 		setInfo(lairInfo, lairText)
+		setInfo(pirateInfo, string.format("%s\n%s gold  ·  %d fusions ready%s",
+			ghost.raidOn and (aboardGhost() and "Pirate Raid on: fishing the Ghost Sea" or "Pirate Raid on") or "No Pirate Raid right now (they come every so often)",
+			shortNumber(ghost.eight),
+			#fusionGroups(),
+			attr("PrestigeReady") == true and "  ·  Prestige ready" or ""
+		))
 	end
 
 	task.spawn(function()
@@ -2853,7 +3224,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.2"
+STATE.version = "1.4.0"
 
 if running() then
 	elevate()
@@ -2889,6 +3260,7 @@ task.spawn(function()
 		pcall(stepBuy)
 		pcall(stepBait)
 		pcall(stepDoubloons)
+		pcall(stepPirateShop)
 		pcall(stepSkin)
 		pcall(stepClaims)
 		pcall(stepPets)
