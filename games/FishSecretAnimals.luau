@@ -478,7 +478,7 @@ end
 -- sweep at a random point, so the hub watches the bar the game draws
 -- (CastGui.Aim.Body.Marker, Y offset 9 = top, 381 = bottom) every frame and
 -- presses release just before it peaks, like a perfectly timed player.
-local aimWatch = { last = nil, firedAt = nil, misses = 0 }
+local aimWatch = { last = nil, firedAt = nil, misses = 0, rising = 0 }
 STATE.aimWatch = aimWatch
 local function barValue()
 	local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
@@ -508,6 +508,13 @@ trackConnection(RunService.RenderStepped:Connect(function()
 	end
 	local last = aimWatch.last
 	aimWatch.last = value
+	-- Only trust a bar seen rising for a few frames in a row (a fresh bar can
+	-- show the last cast's position for a frame).
+	if last and value > last then
+		aimWatch.rising += 1
+	else
+		aimWatch.rising = 0
+	end
 	-- One press per sweep; if the game didn't take it, try the next peak.
 	if aimWatch.firedAt and os.clock() - aimWatch.firedAt < 0.6 then
 		return
@@ -515,7 +522,7 @@ trackConnection(RunService.RenderStepped:Connect(function()
 	-- The game reads the bar about a frame after the press lands, which adds
 	-- ~0.007 on the way up; 0.978 lands it in the 0.98+ (25 points) window
 	-- (measured 0.980-0.986 sent, 25 every time but one 0.979 at 0.976).
-	if last and value > last and value >= 0.978 then
+	if aimWatch.rising >= 3 and value >= 0.978 then
 		aimWatch.firedAt = os.clock()
 		task.spawn(tap)
 	end
@@ -792,7 +799,8 @@ local function stepFish()
 			-- release it at the bottom.
 			local sinceAim = os.clock() - (fish.lastAim or 0)
 			local sinceStart = os.clock() - (fish.castStartedAt or 0)
-			if os.clock() >= fish.nextTap and sinceStart > 2.5 and sinceAim > 0.8 then
+			local okAim, aimingNow = pcall(Cast.aiming)
+			if os.clock() >= fish.nextTap and sinceStart > 2.5 and sinceAim > 0.8 and not (okAim and aimingNow) then
 				fish.nextTap = os.clock() + 0.7
 				tap()
 			end
@@ -827,7 +835,12 @@ local function stepFish()
 	end
 	if offers.holding() then
 		-- The game will not start a cast while one of its popups is open.
-		offers.close()
+		-- Robux offers get closed; reveals ("click to open!", "tap to
+		-- continue", e.g. after eggs hatch) take Space like a player's tap.
+		if not offers.close() and os.clock() >= fish.nextTap then
+			fish.nextTap = os.clock() + 0.6
+			tap()
+		end
 		fish.nextCast = os.clock() + 0.5
 		STATE.status = "Fishing"
 		STATE.detail = STATE.blockOffers and "Waiting for a game popup to close" or "Close the game's popup to keep fishing"
@@ -3292,7 +3305,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.3"
+STATE.version = "1.4.5"
 
 if running() then
 	elevate()
