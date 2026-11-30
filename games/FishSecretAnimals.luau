@@ -1295,6 +1295,17 @@ local function stepGhost()
 		return true
 	end
 	STATE.status = "Ghost Sea fishing"
+	-- Ghost Sea catches can be Pirate Eggs, which pop up a "click to open!"
+	-- reveal. Open it with Space like a player before the next cast.
+	if offers.holding() then
+		if not offers.close() and os.clock() >= fish.nextTap then
+			fish.nextTap = os.clock() + 0.6
+			tap()
+		end
+		STATE.detail = "Opening a reveal"
+		task.wait(0.3)
+		return true
+	end
 	local result = call("GhostSea", "Cast", 1)
 	if type(result) ~= "table" or type(result.BiteIn) ~= "number" then
 		STATE.detail = "Cast: " .. tostring(result)
@@ -3305,7 +3316,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.5"
+STATE.version = "1.4.6"
 
 if running() then
 	elevate()
