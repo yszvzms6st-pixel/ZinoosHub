@@ -69,6 +69,10 @@ local STATE = {
 	autoGrades = false,
 	gradeTarget = "S",
 	autoTraits = false,
+	autoTowers = false,
+	towerChoice = "Best open",
+	towerMinutes = "5",
+	towerEvery = "30",
 	traitTarget = "Income x2 or better",
 	autoPotions = true,
 	autoCodes = true,
@@ -151,6 +155,7 @@ local FLAG_KEYS = {
 	AutoSpins = "autoSpins",
 	AutoGrades = "autoGrades",
 	AutoTraits = "autoTraits",
+	AutoTowers = "autoTowers",
 	AutoPotions = "autoPotions",
 	AutoCodes = "autoCodes",
 	AntiAfk = "antiAfk",
@@ -172,6 +177,12 @@ end
 local TRAIN_OPTIONS = { "30", "60", "120", "300" }
 local GRADE_OPTIONS = { "A", "A+", "S", "S+", "Z", "Z+", "God", "Infinity", "Omega" }
 local TRAIT_OPTIONS = { "Any income trait", "Income x2 or better", "Blessed (x3)" }
+local TOWER_OPTIONS = { "Best open" }
+for index = 1, 11 do
+	TOWER_OPTIONS[#TOWER_OPTIONS + 1] = "Stage" .. index
+end
+local TOWER_MINUTE_OPTIONS = { "3", "5", "10", "20" }
+local TOWER_EVERY_OPTIONS = { "15", "30", "60", "120" }
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
 local CHOICES = {
 	Stage = { key = "stage", options = STAGE_OPTIONS },
@@ -181,6 +192,9 @@ local CHOICES = {
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
 	GradeTarget = { key = "gradeTarget", options = GRADE_OPTIONS },
 	TraitTarget = { key = "traitTarget", options = TRAIT_OPTIONS },
+	TowerChoice = { key = "towerChoice", options = TOWER_OPTIONS },
+	TowerMinutes = { key = "towerMinutes", options = TOWER_MINUTE_OPTIONS },
+	TowerEvery = { key = "towerEvery", options = TOWER_EVERY_OPTIONS },
 }
 
 local function loadSaved()
@@ -309,6 +323,7 @@ local Extra = {
 	Weapons = gameModule(Shared.Configs.WeaponConfig),
 	Grades = gameModule(Shared.Configs.GradeConfig),
 	Traits = gameModule(Shared.Configs.TraitConfig),
+	Towers = gameModule(Shared.Configs.TowerConfig),
 }
 elevate()
 
@@ -1816,6 +1831,90 @@ local function stepTraits()
 	end
 end
 
+-- Towers: endless floors fought by the game's own auto battle with your best
+-- characters. Every floor can drop Gems, potions, gear, Lucky Spins or units
+-- (rare, ~1% each on the early towers). Runs for a while every so often, then
+-- the hub goes back to stealing and training.
+local tower = { nextAt = os.clock() + 20, floor = 0, name = nil }
+do
+	local remote = RemoteRoot:FindFirstChild("Towers")
+	local event = remote and remote:FindFirstChild("Event")
+	if event and event:IsA("RemoteEvent") then
+		trackConnection(event.OnClientEvent:Connect(function(data)
+			if type(data) == "table" and data.Kind == "Floor" and tonumber(data.Floor) then
+				tower.floor = tonumber(data.Floor)
+				tower.best = math.max(tower.best or 0, tower.floor)
+			end
+		end))
+	end
+end
+local function towerTeam()
+	local size = Extra.Towers and tonumber(Extra.Towers.TeamSize) or 4
+	local ids, names = {}, {}
+	for _, entry in ipairs(bestPlacedCharacters()) do
+		if #ids >= size then
+			break
+		end
+		ids[#ids + 1] = entry.Id
+		names[#names + 1] = tostring(entry.CharacterName)
+	end
+	return ids, names
+end
+local function stepTower()
+	if STATE.autoTowers ~= true or os.clock() < tower.nextAt or carrying() then
+		return false
+	end
+	tower.nextAt = os.clock() + 120
+	local ids, names = towerTeam()
+	if #ids == 0 then
+		return false
+	end
+	local list = {}
+	if STATE.towerChoice == "Best open" then
+		local top = tonumber(string.match(bestStage(), "%d+")) or 1
+		for index = math.min(top, 11), 1, -1 do
+			list[#list + 1] = "Stage" .. index
+		end
+	else
+		list[1] = STATE.towerChoice
+	end
+	leaveTreadmill()
+	local started = nil
+	for _, name in ipairs(list) do
+		local ok, result = invoke("Towers", "Start", { Tower = name, Ids = ids, Auto = true })
+		if ok and type(result) == "table" and result.Success then
+			started = name
+			break
+		end
+		local reason = type(result) == "table" and tostring(result.Reason or result.Message or "") or ""
+		if reason == "Busy" then
+			started = name
+			break
+		end
+		task.wait(0.7)
+	end
+	if not started then
+		STATE.detail = "No tower open right now"
+		return false
+	end
+	tower.name, tower.floor = started, 0
+	local minutes = tonumber(STATE.towerMinutes) or 5
+	local gemsBefore = tonumber(playerData().Gems) or 0
+	noteActivity("Tower " .. started .. " with " .. table.concat(names, ", "))
+	local ends = os.clock() + minutes * 60
+	while running() and STATE.autoTowers == true and os.clock() < ends do
+		STATE.status = string.format("In the %s tower · floor %d · %ds left", started, tower.floor, math.ceil(ends - os.clock()))
+		task.wait(1)
+	end
+	fire("Towers", "Exit")
+	task.wait(2)
+	local gems = (tonumber(playerData().Gems) or 0) - gemsBefore
+	noteActivity(string.format("Tower %s: reached floor %d%s", started, tower.floor, gems > 0 and (" · +" .. gems .. " Gems") or ""))
+	tower.nextAt = os.clock() + (tonumber(STATE.towerEvery) or 30) * 60
+	tower.name = nil
+	return true
+end
+
 -- Codes: each gives a short potion. Tried once per account (the game remembers).
 local CODES = { "KaidoBossBug", "Buubles", "Update3", "ThanksGuys", "FreeAcy", "ThanksFor500K", "BuubWasHere", "StealAnAnimePack", "BestCommunity", "AdminAbuse" }
 local codeTried = {}
@@ -1920,6 +2019,9 @@ local function stepMain()
 	stepTraits()
 	stepUpgrades()
 	stepRebirth()
+	if stepTower() then
+		return
+	end
 	local trainFor = tonumber(STATE.trainSeconds) or 60
 	local stealDue = STATE.autoSteal == true and (STATE.autoTrain ~= true or os.clock() - lastSteal >= trainFor or tutorialStage() ~= nil)
 	if stealDue then
@@ -3115,6 +3217,23 @@ local function installHub()
 		end, function(option)
 			STATE.gradeTarget = option
 		end)
+		local towerBox = section(farmTab, "Towers", "castle")
+		toggle(towerBox, "Auto Towers", "autoTowers", "Every so often, fights a tower with your best 4 characters using the game's auto battle. Floors can drop Gems, potions, gear, Lucky Spins and units (rare, about 1% each on early towers)")
+		choice(towerBox, "Tower", "Best open = the highest stage tower you can enter", TOWER_OPTIONS, function()
+			return STATE.towerChoice
+		end, function(option)
+			STATE.towerChoice = option
+		end)
+		choice(towerBox, "Tower Minutes", "How long each tower run lasts", TOWER_MINUTE_OPTIONS, function()
+			return STATE.towerMinutes
+		end, function(option)
+			STATE.towerMinutes = option
+		end)
+		choice(towerBox, "Tower Every (min)", "How often to go fight a tower", TOWER_EVERY_OPTIONS, function()
+			return STATE.towerEvery
+		end, function(option)
+			STATE.towerEvery = option
+		end)
 		toggle(charBox, "Auto Traits", "autoTraits", "Spends Trait Rerolls on your best plot characters until they have an income trait")
 		choice(charBox, "Trait Target", "Income traits: Nature x1.2, Tough x1.25, Income x2, Evolved x2, Blessed x3", TRAIT_OPTIONS, function()
 			return STATE.traitTarget
@@ -3361,7 +3480,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.0"
+STATE.version = "1.3.1"
 
 if running() then
 	elevate()
