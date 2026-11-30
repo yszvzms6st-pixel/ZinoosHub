@@ -55,7 +55,7 @@ local STATE = {
 	trainSeconds = "60",
 	autoTreadmillUpgrade = true,
 	autoBaseUpgrade = true,
-	autoLuckUpgrade = false,
+	autoLuckUpgrade = true,
 	autoAura = true,
 	autoTap = true,
 	autoCoach = true,
@@ -1331,18 +1331,46 @@ local function stepUpgrades()
 			notify("Base upgraded", "Level " .. tostring(playerData().BaseUpgradeLevel))
 		end
 	end
-	if STATE.autoLuckUpgrade == true and os.clock() - upgradeAt.luck > 10 then
+	-- Hatch Luck: your opening luck multiplier = your Luck Machine level. The
+	-- machine takes "One" or "Max" (up to 1000 levels). Uses the game's own
+	-- price and keeps most of your cash for speed upgrades: "Max" only when
+	-- 1000 levels cost at most 20% of your cash, single levels while one costs
+	-- at most 1%.
+	if STATE.autoLuckUpgrade == true and os.clock() - upgradeAt.luck > 10 and LuckMachineConfig
+		and type(LuckMachineConfig.GetPrice) == "function" then
 		upgradeAt.luck = os.clock()
 		local before = tonumber(playerData().HatchLuckLevel) or 0
-		local price = LuckMachineConfig and LuckMachineConfig.Price
-		local estimate = type(price) == "table" and (tonumber(price.Base) or 500) * (tonumber(price.Growth) or 1.015) ^ before or 500
-		if cash() >= estimate then
-			invoke("LuckMachine", "Upgrade", 1)
-			task.wait(0.3)
-			if (tonumber(playerData().HatchLuckLevel) or 0) > before then
-				stats.upgrades += 1
-				noteActivity("Hatch Luck " .. tostring(playerData().HatchLuckLevel))
+		local wallet = cash()
+		local okPrice, price = pcall(LuckMachineConfig.GetPrice, before)
+		price = okPrice and tonumber(price) or nil
+		if price and price * 1000 <= wallet * 0.2 then
+			local total = 0
+			for step = 0, 999 do
+				local okStep, value = pcall(LuckMachineConfig.GetPrice, before + step)
+				total += okStep and tonumber(value) or math.huge
 			end
+			if total <= wallet * 0.2 then
+				invoke("LuckMachine", "Upgrade", "Max")
+			end
+		elseif price and price <= wallet * 0.01 then
+			for _ = 1, 25 do
+				local level = tonumber(playerData().HatchLuckLevel) or 0
+				local okNext, nextPrice = pcall(LuckMachineConfig.GetPrice, level)
+				if not okNext or not tonumber(nextPrice) or nextPrice > cash() * 0.01 then
+					break
+				end
+				local ok, result = invoke("LuckMachine", "Upgrade", "One")
+				if not (ok and type(result) == "table" and result.Success) then
+					break
+				end
+				task.wait(0.15)
+			end
+		end
+		task.wait(0.4)
+		local after = tonumber(playerData().HatchLuckLevel) or 0
+		if after > before then
+			stats.upgrades += 1
+			noteActivity("Hatch Luck " .. before .. " → " .. after .. " (x" .. (after + 1) .. " opening luck)")
 		end
 	end
 end
@@ -3302,7 +3330,7 @@ local function installHub()
 		toggle(upgradeBox, "Auto Buy Auras", "autoAura", "Buys the best aura you can afford and wears your strongest one. Auras multiply your training speed")
 		toggle(upgradeBox, "Auto Treadmill Upgrade", "autoTreadmillUpgrade", "Upgrades your treadmill (more speed per second) while it trains")
 		toggle(upgradeBox, "Auto Base Upgrade", "autoBaseUpgrade", "Upgrades your base when you can afford it")
-		toggle(upgradeBox, "Auto Hatch Luck", "autoLuckUpgrade", "Buys Hatch Luck levels in the Luck Machine")
+		toggle(upgradeBox, "Auto Hatch Luck", "autoLuckUpgrade", "Buys Luck Machine levels (your opening luck = your level). Spends at most 20% of your cash at a time so speed upgrades still get bought")
 		toggle(upgradeBox, "Auto Rebirth", "autoRebirth", "Rebirths when you have the speed for it. Rebirth resets your cash for a cash and luck boost")
 	end
 
@@ -3523,7 +3551,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.2"
+STATE.version = "1.3.3"
 
 if running() then
 	elevate()
