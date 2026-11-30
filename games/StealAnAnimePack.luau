@@ -1406,13 +1406,47 @@ end
 do
 	local boost = remote("Treadmill", "Boost")
 	if boost and boost:IsA("RemoteEvent") then
+		-- Press the game's own TAP button handler (TreadmillBoostPopup's
+		-- Detector.Activated), found once with getgc. It sends the same token
+		-- AND tells the button it was hit; sending the token alone kept the
+		-- combo on the server but the button still showed "COMBO LOST".
+		local tapHandler, tapSearched = nil, 0
+		local function findTapHandler()
+			if tapHandler or os.clock() - tapSearched < 60 or typeof(getgc) ~= "function" then
+				return tapHandler
+			end
+			tapSearched = os.clock()
+			local ok, list = pcall(getgc, false)
+			if ok and type(list) == "table" then
+				for _, fn in ipairs(list) do
+					if type(fn) == "function" then
+						local okInfo, source, line = pcall(debug.info, fn, "sl")
+						if okInfo and source == "ReplicatedStorage.UI.Modules.TreadmillBoostPopup" and line == 294 then
+							tapHandler = fn
+							break
+						end
+					end
+				end
+			end
+			return tapHandler
+		end
 		trackConnection(boost.OnClientEvent:Connect(function(tokenValue)
 			if STATE.autoTap ~= true or not running() or not training() then
 				return
 			end
 			task.delay(0.15 + math.random() * 0.3, function()
 				if running() and training() then
-					pcall(boost.FireServer, boost, tokenValue)
+					-- Only press the button while the game is actually showing it
+					-- (it skips showing it while the shop is open); otherwise just
+					-- send the token so the combo still counts.
+					local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+					local button = playerGui and playerGui:FindFirstChild("TAPTreadmillBoost", true)
+					local screen = button and button:FindFirstAncestorWhichIsA("ScreenGui")
+					local handler = screen and screen.Enabled and findTapHandler() or nil
+					local pressed = handler ~= nil and pcall(handler)
+					if not pressed then
+						pcall(boost.FireServer, boost, tokenValue)
+					end
 					stats.taps += 1
 				end
 			end)
@@ -3077,7 +3111,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.2.4"
+STATE.version = "1.2.5"
 
 if running() then
 	elevate()
