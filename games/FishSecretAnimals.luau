@@ -453,6 +453,13 @@ hubCleanup(function()
 	end
 end)
 
+-- v1.4.1 wrapped Net.invoke to send a top-of-bar value; the server scores the
+-- cast by its own timing, so that did nothing. Put the game's own back.
+if type(genv.ZinoosFishInvoke) == "function" then
+	Net.invoke = genv.ZinoosFishInvoke
+	genv.ZinoosFishInvoke = nil
+end
+
 -- The power bar and the catch card both take Space, a click or a tap.
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local function tap()
@@ -465,6 +472,54 @@ local function tap()
 		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
 	end)
 end
+
+-- Perfect Cast (Update 4): the power bar sweeps up and down every 2.2 s and only
+-- the very top (0.98+, about 0.04 s) scores 25 = PERFECT. Each cast starts the
+-- sweep at a random point, so the hub watches the bar the game draws
+-- (CastGui.Aim.Body.Marker, Y offset 9 = top, 381 = bottom) every frame and
+-- presses release just before it peaks, like a perfectly timed player.
+local aimWatch = { last = nil, firedAt = nil, misses = 0 }
+STATE.aimWatch = aimWatch
+local function barValue()
+	local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local castGui = gui and gui:FindFirstChild("CastGui")
+	local aim = castGui and castGui:FindFirstChild("Aim")
+	local body = aim and aim:FindFirstChild("Body")
+	local marker = body and body:FindFirstChild("Marker")
+	if not marker or not marker:IsA("GuiObject") then
+		return nil
+	end
+	return 1 - (marker.Position.Y.Offset - 9) / 372
+end
+trackConnection(RunService.RenderStepped:Connect(function()
+	if not running() or STATE.autoFish ~= true or STATE.perfectCast ~= true then
+		aimWatch.last = nil
+		return
+	end
+	local okAim, aiming = pcall(Cast.aiming)
+	if not okAim or not aiming then
+		aimWatch.last = nil
+		aimWatch.firedAt = nil
+		return
+	end
+	local value = barValue()
+	if not value then
+		return
+	end
+	local last = aimWatch.last
+	aimWatch.last = value
+	-- One press per sweep; if the game didn't take it, try the next peak.
+	if aimWatch.firedAt and os.clock() - aimWatch.firedAt < 0.6 then
+		return
+	end
+	-- The game reads the bar about a frame after the press lands, which adds
+	-- ~0.007 on the way up; 0.978 lands it in the 0.98+ (25 points) window
+	-- (measured 0.980-0.986 sent, 25 every time but one 0.979 at 0.976).
+	if last and value > last and value >= 0.978 then
+		aimWatch.firedAt = os.clock()
+		task.spawn(tap)
+	end
+end))
 
 -- The game's Robux offer popups (pen full, cash packs, Legend Lure...) stop the
 -- next cast until someone closes them, so a full pen froze Auto Fish after one
@@ -720,7 +775,10 @@ local function stepFish()
 		fish.wasBusy = true
 		if Cast.aiming() then
 			fish.aimSince = fish.aimSince or os.clock()
-			local wait = STATE.perfectCast and 0.25 or fish.aimDelay
+			fish.lastAim = os.clock()
+			-- With Perfect Cast the bar watcher presses release at the top; this is
+			-- only a fallback if the bar can't be read.
+			local wait = STATE.perfectCast and 8 or fish.aimDelay
 			if os.clock() - fish.aimSince >= wait and os.clock() >= fish.nextTap then
 				fish.nextTap = os.clock() + 0.5
 				tap()
@@ -729,8 +787,12 @@ local function stepFish()
 			STATE.detail = STATE.perfectCast and "Locking a perfect cast" or "Aiming"
 		else
 			fish.aimSince = nil
-			-- Skips the catch card the same way a tap would.
-			if os.clock() >= fish.nextTap then
+			-- Skips the catch card the same way a tap would. Not in the first
+			-- moments of a cast: the power bar opens then, and a press would
+			-- release it at the bottom.
+			local sinceAim = os.clock() - (fish.lastAim or 0)
+			local sinceStart = os.clock() - (fish.castStartedAt or 0)
+			if os.clock() >= fish.nextTap and sinceStart > 2.5 and sinceAim > 0.8 then
 				fish.nextTap = os.clock() + 0.7
 				tap()
 			end
@@ -774,6 +836,7 @@ local function stepFish()
 	local ok, started = pcall(Cast.goFish)
 	elevate()
 	if ok and started then
+		fish.castStartedAt = os.clock()
 		fish.aimDelay = 0.6 + math.random() * 0.9
 		STATE.status = "Fishing"
 		STATE.detail = "Casting"
@@ -3224,7 +3287,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.0"
+STATE.version = "1.4.1"
 
 if running() then
 	elevate()
