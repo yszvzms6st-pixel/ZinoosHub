@@ -1127,7 +1127,12 @@ local function stepEquipBest()
 		return
 	end
 	equipAt = os.clock()
-	invoke("Packs", "EquipBest")
+	-- The game's own button sends an empty table; with no argument the server
+	-- silently does nothing (your best characters stayed in the backpack).
+	local ok, result = invoke("Packs", "EquipBest", {})
+	if ok and type(result) == "table" and result.Success and (tonumber(result.Changed) or 0) > 0 then
+		noteActivity("Equipped your best characters (" .. tostring(result.Changed) .. " swapped)")
+	end
 end
 
 -- Speed: training and upgrades ------------------------------------------------------
@@ -3017,7 +3022,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.2.1"
+STATE.version = "1.2.2"
 
 if running() then
 	elevate()
