@@ -1223,12 +1223,16 @@ local function raidState(force)
 	if not force and os.clock() < ghost.checkAt then
 		return ghost.raidOn
 	end
-	ghost.checkAt = os.clock() + 10
+	ghost.checkAt = os.clock() + 5
 	local state = call("PirateRaid", "State")
 	if type(state) == "table" then
-		ghost.raidOn = state.On == true
 		ghost.eight = tonumber(state.Eight) or ghost.eight
 	end
+	-- State.On is not "a raid is on". The raid's end time is a workspace
+	-- attribute, and the Pirate Galleon (PirateRaidShip) is there while it lasts.
+	local ends = tonumber(Workspace:GetAttribute("PirateRaidEnds")) or 0
+	local ship = Workspace:FindFirstChild("PirateRaidShip", true)
+	ghost.raidOn = ends > Workspace:GetServerTimeNow() + 5 or (ship ~= nil and ends == 0)
 	return ghost.raidOn
 end
 
@@ -3288,7 +3292,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.2"
+STATE.version = "1.4.3"
 
 if running() then
 	elevate()
