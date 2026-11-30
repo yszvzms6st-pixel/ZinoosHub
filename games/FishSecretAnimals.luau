@@ -2404,44 +2404,162 @@ pcall(function()
 	end))
 end)
 
-function STATE.apply3d()
-	pcall(function()
-		RunService:Set3dRenderingEnabled(STATE.disable3d ~= true)
+-- AFK Black Screen: stops drawing the world (the GPU rests) and covers the
+-- screen in black with a small live summary, so the game's own buttons and
+-- popups are hidden too. The hub menu stays on top (it lives above the
+-- game's GUIs), so it can always be opened with the toggle key.
+local afkScreen = nil
+local function afkLines()
+	local lines = {}
+	lines[1] = tostring(STATE.status or "Running") .. (STATE.detail and STATE.detail ~= "" and ("  ·  " .. tostring(STATE.detail)) or "")
+	local okCash, cashText = pcall(function()
+		return "$" .. shortNumber(tonumber(attr("Cash")) or 0) .. "   ·   " .. shortNumber(tonumber(attr("Power")) or 0) .. " Power   ·   $" .. shortNumber(tonumber(attr("Income")) or 0) .. "/s"
 	end)
+	lines[2] = okCash and cashText or ""
+	local hunt = STATE.hunt
+	lines[3] = type(hunt) == "table" and hunt.indexCount and ("Index " .. tostring(hunt.indexCount) .. "   ·   Prestige " .. tostring(attr("Prestige") or 0)) or ("Prestige " .. tostring(attr("Prestige") or 0))
+	return lines
+end
+
+function STATE.apply3d()
+	local on = STATE.disable3d == true and running()
+	pcall(function()
+		RunService:Set3dRenderingEnabled(not on)
+	end)
+	if on and not afkScreen then
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosAFK"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		gui.DisplayOrder = 2147483000
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		local back = Instance.new("Frame")
+		back.Size = UDim2.fromScale(1, 1)
+		back.BackgroundColor3 = Color3.new(0, 0, 0)
+		back.BorderSizePixel = 0
+		back.Active = true
+		back.Parent = gui
+		local function label(y, size, color, font)
+			local text = Instance.new("TextLabel")
+			text.BackgroundTransparency = 1
+			text.AnchorPoint = Vector2.new(0.5, 0.5)
+			text.Position = UDim2.fromScale(0.5, y)
+			text.Size = UDim2.new(0.9, 0, 0, size + 8)
+			text.Font = font or Enum.Font.GothamMedium
+			text.TextSize = size
+			text.TextColor3 = color
+			text.Text = ""
+			text.Parent = back
+			return text
+		end
+		local title = label(0.40, 30, Color3.fromRGB(162, 75, 255), Enum.Font.GothamBold)
+		title.Text = "Zinoos Hub  ·  AFK"
+		local rows = { label(0.47, 18, Color3.fromRGB(230, 230, 240)), label(0.52, 18, Color3.fromRGB(190, 190, 205)), label(0.57, 18, Color3.fromRGB(190, 190, 205)) }
+		local hint = label(0.66, 14, Color3.fromRGB(120, 120, 135))
+		hint.Text = "Still farming. Press " .. tostring(STATE.toggleKey or "RightControl") .. " for the hub, turn off AFK Black Screen to see the game."
+		local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		gui.Parent = playerGui
+		afkScreen = gui
+		task.spawn(function()
+			while afkScreen == gui and gui.Parent do
+				local ok, lines = pcall(afkLines)
+				if ok then
+					for index, row in ipairs(rows) do
+						row.Text = lines[index] or ""
+					end
+				end
+				task.wait(1)
+			end
+		end)
+	elseif not on and afkScreen then
+		local gui = afkScreen
+		afkScreen = nil
+		pcall(function()
+			gui:Destroy()
+		end)
+	end
 end
 hubCleanup(function()
 	pcall(function()
 		RunService:Set3dRenderingEnabled(true)
 	end)
+	if afkScreen then
+		pcall(function()
+			afkScreen:Destroy()
+		end)
+		afkScreen = nil
+	end
 end)
 
--- Potato Mode turns off effects only; the world and the hub stay visible.
-local POTATO_CLASSES = {
+-- Potato Mode: lowest graphics, plain materials, no decals, flat water, no
+-- shadows, lighting effects, particles, trails or lights. Everything it
+-- changes is remembered and put back when it's turned off.
+local POTATO_EFFECTS = {
 	ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true, Sparkles = true,
 	PointLight = true, SpotLight = true, SurfaceLight = true,
-	BloomEffect = true, BlurEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true,
+	BloomEffect = true, BlurEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true, ColorCorrectionEffect = true,
 }
 local potato = nil
-local function potatoOff(profile, instance)
-	if potato ~= profile or not POTATO_CLASSES[instance.ClassName] then
+local function potatoOne(profile, instance)
+	if potato ~= profile then
 		return
 	end
-	local ok, enabled = pcall(function()
-		return instance.Enabled
-	end)
-	if ok and enabled then
-		profile.items[instance] = true
-		pcall(function()
-			instance.Enabled = false
+	local class = instance.ClassName
+	if POTATO_EFFECTS[class] then
+		local ok, enabled = pcall(function()
+			return instance.Enabled
 		end)
+		if ok and enabled then
+			profile.enabled[instance] = true
+			pcall(function()
+				instance.Enabled = false
+			end)
+		end
+	elseif instance:IsA("BasePart") then
+		if profile.parts[instance] == nil then
+			local ok, saved = pcall(function()
+				return { instance.Material, instance.Reflectance, instance.CastShadow }
+			end)
+			if ok then
+				profile.parts[instance] = saved
+				pcall(function()
+					instance.Material = Enum.Material.SmoothPlastic
+					instance.Reflectance = 0
+					instance.CastShadow = false
+				end)
+			end
+		end
+	elseif class == "Decal" or class == "Texture" then
+		if profile.decals[instance] == nil then
+			profile.decals[instance] = instance.Transparency
+			pcall(function()
+				instance.Transparency = 1
+			end)
+		end
+	elseif class == "Atmosphere" then
+		if profile.atmosphere[instance] == nil then
+			profile.atmosphere[instance] = { instance.Density, instance.Haze, instance.Glare }
+			pcall(function()
+				instance.Density = 0
+				instance.Haze = 0
+				instance.Glare = 0
+			end)
+		end
 	end
 end
+
 function STATE.applyFpsBoost()
 	if STATE.fpsBoost == true and running() then
 		if potato then
 			return
 		end
-		local profile = { items = setmetatable({}, { __mode = "k" }), connections = {} }
+		local profile = {
+			enabled = setmetatable({}, { __mode = "k" }),
+			parts = setmetatable({}, { __mode = "k" }),
+			decals = setmetatable({}, { __mode = "k" }),
+			atmosphere = setmetatable({}, { __mode = "k" }),
+			connections = {},
+		}
 		potato = profile
 		pcall(function()
 			profile.quality = settings().Rendering.QualityLevel
@@ -2451,26 +2569,33 @@ function STATE.applyFpsBoost()
 			profile.shadows = Lighting.GlobalShadows
 			Lighting.GlobalShadows = false
 		end)
-		table.insert(profile.connections, Workspace.DescendantAdded:Connect(function(instance)
-			if POTATO_CLASSES[instance.ClassName] then
-				task.defer(potatoOff, profile, instance)
-			end
-		end))
+		pcall(function()
+			local terrain = Workspace.Terrain
+			profile.water = { terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance }
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+		end)
+		for _, root in ipairs({ Workspace, Lighting }) do
+			table.insert(profile.connections, root.DescendantAdded:Connect(function(instance)
+				task.defer(potatoOne, profile, instance)
+			end))
+		end
 		task.spawn(function()
 			local stack = { Workspace, Lighting }
-			local scanned = 0
+			local done = 0
 			while #stack > 0 and potato == profile do
 				local current = table.remove(stack)
 				local ok, children = pcall(current.GetChildren, current)
 				if ok then
 					for _, child in ipairs(children) do
 						stack[#stack + 1] = child
-						potatoOff(profile, child)
+						potatoOne(profile, child)
+						done += 1
+						if done % 400 == 0 then
+							RunService.Heartbeat:Wait()
+						end
 					end
-				end
-				scanned += 1
-				if scanned % 80 == 0 then
-					RunService.Heartbeat:Wait()
 				end
 			end
 		end)
@@ -2482,17 +2607,54 @@ function STATE.applyFpsBoost()
 				connection:Disconnect()
 			end)
 		end
-		for instance in pairs(profile.items) do
-			pcall(function()
-				instance.Enabled = true
-			end)
-		end
+		task.spawn(function()
+			local done = 0
+			local function step()
+				done += 1
+				if done % 400 == 0 then
+					RunService.Heartbeat:Wait()
+				end
+			end
+			for instance in pairs(profile.enabled) do
+				pcall(function()
+					instance.Enabled = true
+				end)
+				step()
+			end
+			for part, saved in pairs(profile.parts) do
+				pcall(function()
+					part.Material = saved[1]
+					part.Reflectance = saved[2]
+					part.CastShadow = saved[3]
+				end)
+				step()
+			end
+			for decal, transparency in pairs(profile.decals) do
+				pcall(function()
+					decal.Transparency = transparency
+				end)
+				step()
+			end
+			for atmosphere, saved in pairs(profile.atmosphere) do
+				pcall(function()
+					atmosphere.Density = saved[1]
+					atmosphere.Haze = saved[2]
+					atmosphere.Glare = saved[3]
+				end)
+			end
+		end)
 		pcall(function()
 			if profile.quality then
 				settings().Rendering.QualityLevel = profile.quality
 			end
 			if profile.shadows ~= nil then
 				Lighting.GlobalShadows = profile.shadows
+			end
+			if profile.water then
+				local terrain = Workspace.Terrain
+				terrain.WaterWaveSize = profile.water[1]
+				terrain.WaterWaveSpeed = profile.water[2]
+				terrain.WaterReflectance = profile.water[3]
 			end
 		end)
 	end
@@ -3384,8 +3546,8 @@ local function installHub()
 		toggle(clientBox, "Anti AFK", "antiAfk")
 		toggle(clientBox, "Auto Reconnect on Kick", "autoReconnect")
 		toggle(clientBox, "Hide Roblox Pause Popup", "noPausePopup")
-		toggle(clientBox, "Potato Mode", "fpsBoost", "Turns off particles, trails, lights and shadows")
-		toggle(clientBox, "AFK Black Screen", "disable3d", "Stops drawing the world")
+		toggle(clientBox, "Potato Mode", "fpsBoost", "Lowest graphics: plain materials, no decals, flat water, no shadows, lighting effects, particles or lights. Turn off to get it all back")
+		toggle(clientBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
 
 		local serverBox = section(playerTab, "Server", "server")
 		info(serverBox, "This Server", "Job " .. string.sub(game.JobId, 1, 8) .. "... · Place " .. tostring(game.PlaceId))
@@ -3585,7 +3747,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.5"
+STATE.version = "1.5.6"
 
 if running() then
 	elevate()
