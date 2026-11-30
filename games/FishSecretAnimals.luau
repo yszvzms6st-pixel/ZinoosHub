@@ -595,9 +595,15 @@ local function pickHuntTarget()
 	for _, span in ipairs(spans) do
 		local center = (span.x0 + span.x1) / 2 - Config.LedgeX
 		local castPower = castPowerFor(power, center)
-		-- Areas a full-power cast reaches anyway are left to normal casts.
-		if castPower and castPower <= 0.97 then
-			castPower = math.max(castPower, Config.MinCastPower)
+		if castPower and castPower > 1 then
+			-- Past the end of the slider: a full-power cast still lands here if
+			-- it reaches (casts stop at the end of the lane).
+			local laneEnd = spans[#spans].x1
+			local reach = Config.LedgeX + math.min(Config.CastDistanceFor(power, 1, Config.PowerBarMax or 25), laneEnd - Config.LedgeX - 8)
+			castPower = reach >= span.x0 + 6 and 1 or nil
+		end
+		if castPower then
+			castPower = math.clamp(castPower, Config.MinCastPower, 1)
 			local okDepth, depth = pcall(Config.DepthLuck, center)
 			local okList, list = pcall(Config.SpeciesChances, span.biome, (okDepth and tonumber(depth) or 1) * rodLuck)
 			if okList and type(list) == "table" then
@@ -3573,7 +3579,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.3"
+STATE.version = "1.5.4"
 
 if running() then
 	elevate()
