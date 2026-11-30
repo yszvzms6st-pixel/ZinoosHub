@@ -60,6 +60,7 @@ local STATE = {
 	autoClaim = true,
 	autoCodes = true,
 	autoIndex = true,
+	indexHunt = true,
 	autoAquarium = true,
 	autoHatch = true,
 	autoEquipPets = true,
@@ -151,6 +152,7 @@ local FLAG_KEYS = {
 	AutoClaim = "autoClaim",
 	AutoCodes = "autoCodes",
 	AutoIndex = "autoIndex",
+	IndexHunt = "indexHunt",
 	AutoAquarium = "autoAquarium",
 	AutoHatch = "autoHatch",
 	AutoEquipPets = "autoEquipPets",
@@ -473,6 +475,150 @@ local function tap()
 	end)
 end
 
+-- Index Hunting: Prestige needs a number of Sea Beasts in your Index, and most
+-- of the missing ones live in the nearer areas that a full-power cast flies
+-- right over. The game's Cast Power setting (10-100%, Settings) sets how far a
+-- cast goes, and the rarity odds are the same wherever you land, so the hub
+-- turns Cast Power down to land in the area with the best chance of a Sea Beast
+-- you don't have yet, and puts it back once nothing new is likely.
+local hunt = { target = nil, pickAt = 0, casts = 0, found = 0, indexCount = nil, userPower = nil }
+STATE.hunt = hunt
+
+local function indexCount(state)
+	local count = 0
+	if type(state.Index) == "table" then
+		for _, got in pairs(state.Index) do
+			if got then
+				count += 1
+			end
+		end
+	end
+	return count
+end
+
+local function biomeSpans()
+	local map = Workspace:FindFirstChild("Map")
+	local areas = map and map:FindFirstChild("Areas")
+	if not areas or type(Config.Biomes) ~= "table" then
+		return nil
+	end
+	local spans = {}
+	for _, biome in ipairs(Config.Biomes) do
+		local area = areas:FindFirstChild(tostring(biome.Area or ""))
+		local x0 = area and tonumber(area:GetAttribute("WaterX0"))
+		local x1 = area and tonumber(area:GetAttribute("WaterX1"))
+		if x0 and x1 then
+			table.insert(spans, { biome = biome, x0 = x0, x1 = x1 })
+		end
+	end
+	table.sort(spans, function(a, b)
+		return a.x0 < b.x0
+	end)
+	return spans
+end
+
+-- The Cast Power (0.1..1) that lands a perfect cast this far from the ledge
+-- (a perfect bar adds a little distance on top).
+local function castPowerFor(power, distance)
+	local full = Config.CastDistance(power)
+	local base = Config.DistanceBase
+	local minCast = Config.MinCastPower
+	if full <= base then
+		return nil
+	end
+	local bonus = Config.StudsPerDoubling * math.log(1 + (Config.PowerBarMax or 25) / 100, 2)
+	return minCast + (distance - bonus - base) / (full - base) * (1 - minCast)
+end
+
+local function pickHuntTarget()
+	if STATE.indexHunt ~= true then
+		hunt.target = nil
+		return nil
+	end
+	if os.clock() < hunt.pickAt then
+		return hunt.target
+	end
+	hunt.pickAt = os.clock() + 4
+	local state = gameState()
+	if type(state.Index) ~= "table" or type(Config.SpeciesChances) ~= "function" then
+		hunt.target = nil
+		return nil
+	end
+	local count = indexCount(state)
+	if hunt.indexCount and count > hunt.indexCount then
+		hunt.found += count - hunt.indexCount
+	end
+	hunt.indexCount = count
+	local spans = biomeSpans()
+	if not spans then
+		hunt.target = nil
+		return nil
+	end
+	local power = tonumber(attr("Power")) or Config.StartPower
+	local okLuck, rodLuck = pcall(Config.RodLuckFor, state.Rod, state.OwnedRods or {})
+	rodLuck = okLuck and tonumber(rodLuck) or 1
+	local best
+	for _, span in ipairs(spans) do
+		local center = (span.x0 + span.x1) / 2 - Config.LedgeX
+		local castPower = castPowerFor(power, center)
+		-- Areas a full-power cast reaches anyway are left to normal casts.
+		if castPower and castPower <= 0.97 then
+			castPower = math.max(castPower, Config.MinCastPower)
+			local okDepth, depth = pcall(Config.DepthLuck, center)
+			local okList, list = pcall(Config.SpeciesChances, span.biome, (okDepth and tonumber(depth) or 1) * rodLuck)
+			if okList and type(list) == "table" then
+				local chance = 0
+				for _, entry in ipairs(list) do
+					local id = type(entry.beast) == "table" and entry.beast.Id
+					if id and not state.Index[id] then
+						chance += tonumber(entry.p) or 0
+					end
+				end
+				if chance >= 0.01 and (not best or chance > best.chance) then
+					best = { biome = span.biome, name = tostring(span.biome.Name or span.biome.Id), chance = chance, castPower = castPower }
+				end
+			end
+		end
+	end
+	if best and (not hunt.target or hunt.target.biome ~= best.biome) then
+		noteActivity(string.format("Index hunting in %s (%d%% new per cast)", best.name, math.floor(best.chance * 100 + 0.5)))
+	end
+	hunt.target = best
+	return best
+end
+STATE.pickHuntTarget = pickHuntTarget
+
+-- Sets the game's Cast Power for the next cast. Returns true when it changed
+-- (the server needs a moment before the cast uses it).
+local function setCastPower(value)
+	local current = tonumber(attr("CastPower")) or 1
+	if math.abs(current - value) < 0.002 then
+		return false
+	end
+	send("SetSetting", "CastPower", value)
+	return true
+end
+
+local function huntCastPower()
+	local target = hunt.target
+	-- Back to 100% (full distance) when done. The game saves Cast Power, so
+	-- this also fixes it if a hunt was cut off by leaving the game.
+	if target then
+		hunt.userPower = 1
+		return setCastPower(target.castPower)
+	elseif hunt.userPower ~= nil or (tonumber(attr("CastPower")) or 1) < 0.999 and STATE.indexHunt == true then
+		hunt.userPower = nil
+		return setCastPower(1)
+	end
+	return false
+end
+hubCleanup(function()
+	if hunt.userPower ~= nil then
+		pcall(send, "SetSetting", "CastPower", hunt.userPower)
+		hunt.userPower = nil
+	end
+end)
+
 -- Perfect Cast (Update 4): the power bar sweeps up and down every 2.2 s and only
 -- the very top (0.98+, about 0.04 s) scores 25 = PERFECT. Each cast starts the
 -- sweep at a random point, so the hub watches the bar the game draws
@@ -791,7 +937,7 @@ local function stepFish()
 				tap()
 			end
 			STATE.status = "Fishing"
-			STATE.detail = STATE.perfectCast and "Locking a perfect cast" or "Aiming"
+			STATE.detail = (STATE.perfectCast and "Locking a perfect cast" or "Aiming") .. (hunt.target and (" · Index hunting in " .. hunt.target.name) or "")
 		else
 			fish.aimSince = nil
 			-- Skips the catch card the same way a tap would. Not in the first
@@ -846,9 +992,23 @@ local function stepFish()
 		STATE.detail = STATE.blockOffers and "Waiting for a game popup to close" or "Close the game's popup to keep fishing"
 		return
 	end
+	local okHunt = pcall(pickHuntTarget)
+	if not okHunt then
+		hunt.target = nil
+	end
+	local okPower, changed = pcall(huntCastPower)
+	if okPower and changed then
+		fish.nextCast = os.clock() + 0.5
+		STATE.status = "Fishing"
+		STATE.detail = hunt.target and ("Aiming at " .. hunt.target.name .. " for the Index") or "Cast Power back to normal"
+		return
+	end
 	local ok, started = pcall(Cast.goFish)
 	elevate()
 	if ok and started then
+		if hunt.target then
+			hunt.casts += 1
+		end
 		fish.castStartedAt = os.clock()
 		fish.aimDelay = 0.6 + math.random() * 0.9
 		STATE.status = "Fishing"
@@ -1543,6 +1703,11 @@ local function stepPrestige()
 		return
 	end
 	ghost.prestigeAt = os.clock() + 60
+	-- The game won't prestige mid-training ("Busy: training").
+	if isTraining() then
+		send("StopTraining")
+		task.wait(0.8)
+	end
 	local ok, message = call("Prestige", "go")
 	if ok then
 		stats.prestiges += 1
@@ -1763,6 +1928,11 @@ local function baitScore(bait)
 	if bait.SecretCast == true then
 		return 0
 	end
+	-- Rainbow Worm and Neptune Pearl: their luck can't do more in the nearer
+	-- areas (the odds there are already maxed), so they wait for normal casts.
+	if bait.PerfectCast == true and hunt.target then
+		return 0
+	end
 	local luck = tonumber(bait.Luck) or 1
 	if STATE.useSpecialBait == true then
 		local effect = tostring(bait.Effect or "")
@@ -1891,7 +2061,7 @@ local function stepClaims(force)
 				end
 			end
 		end
-		if attr("GroupMember") == true and state.GroupClaimed ~= true and claim("Group", "Group") then
+		if (attr("GroupMember") == true or state.GroupMember == true) and state.GroupClaimed ~= true and claim("Group", "Group") then
 			count += 1
 		end
 		if state.FavoriteClaimed ~= true and not fish.favoriteTried then
@@ -2994,7 +3164,8 @@ local function installHub()
 	do
 		local castBox = section(fishTab, "Casting", "fish")
 		toggle(castBox, "Auto Fish", "autoFish", "Casts, lands the catch and casts again")
-		toggle(castBox, "Perfect Cast", "perfectCast", "Locks the power bar at the top every time")
+		toggle(castBox, "Perfect Cast", "perfectCast", "Lets go at the top of the power bar. Since Update 4 the game scores the bar itself, so only Rainbow Worm and Neptune Pearl always get 25")
+		toggle(castBox, "Index Hunting", "indexHunt", "Turns Cast Power down to land in the nearer areas and catch Sea Beasts missing from your Index (Prestige needs them), then puts it back")
 		toggle(castBox, "Block Offer Popups", "blockOffers", "Keeps the game's Robux offers closed. They stop fishing until closed")
 		fishInfo = info(castBox, "Status", "Starting")
 
@@ -3255,6 +3426,7 @@ local function installHub()
 		local lines = {
 			string.format("Casts %d  ·  Kept %d  ·  Sold %d ($%s)", stats.casts, stats.kept, stats.sold, shortNumber(stats.soldCash)),
 			string.format("Ghost Sea casts %d (+%d gold)  ·  Fused %d  ·  Kaiju %d", stats.ghostCasts, stats.gold, stats.fused, stats.kaiju),
+			string.format("Index %d/%d  ·  %s", hunt.indexCount or 0, type(Config.Beasts) == "table" and #Config.Beasts or 0, hunt.target and string.format("hunting in %s (%d new so far)", hunt.target.name, hunt.found) or "not hunting"),
 			string.format("Double reps %d  ·  Bought %d  ·  Claimed %d", stats.doubles, stats.bought, stats.claimed),
 		}
 		if lair.dives > 0 or lair.snaps > 0 then
@@ -3316,7 +3488,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.6"
+STATE.version = "1.5.0"
 
 if running() then
 	elevate()
