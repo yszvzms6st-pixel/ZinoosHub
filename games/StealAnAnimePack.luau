@@ -63,6 +63,13 @@ local STATE = {
 	autoRebirth = false,
 	autoClaim = true,
 	autoMerge = true,
+	autoWeapon = true,
+	autoGear = true,
+	autoSpins = true,
+	autoGrades = false,
+	gradeTarget = "S",
+	autoTraits = false,
+	traitTarget = "Income x2 or better",
 	autoPotions = true,
 	autoCodes = true,
 	antiAfk = true,
@@ -139,6 +146,11 @@ local FLAG_KEYS = {
 	AutoRebirth = "autoRebirth",
 	AutoClaim = "autoClaim",
 	AutoMerge = "autoMerge",
+	AutoWeapon = "autoWeapon",
+	AutoGear = "autoGear",
+	AutoSpins = "autoSpins",
+	AutoGrades = "autoGrades",
+	AutoTraits = "autoTraits",
 	AutoPotions = "autoPotions",
 	AutoCodes = "autoCodes",
 	AntiAfk = "antiAfk",
@@ -158,6 +170,8 @@ for index = 1, 14 do
 	STAGE_OPTIONS[#STAGE_OPTIONS + 1] = "Stage " .. index
 end
 local TRAIN_OPTIONS = { "30", "60", "120", "300" }
+local GRADE_OPTIONS = { "A", "A+", "S", "S+", "Z", "Z+", "God", "Infinity", "Omega" }
+local TRAIT_OPTIONS = { "Any income trait", "Income x2 or better", "Blessed (x3)" }
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
 local CHOICES = {
 	Stage = { key = "stage", options = STAGE_OPTIONS },
@@ -165,6 +179,8 @@ local CHOICES = {
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	WindTheme = { key = "windTheme" },
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
+	GradeTarget = { key = "gradeTarget", options = GRADE_OPTIONS },
+	TraitTarget = { key = "traitTarget", options = TRAIT_OPTIONS },
 }
 
 local function loadSaved()
@@ -290,6 +306,9 @@ local Extra = {
 	Items = gameModule(Shared.Configs.ItemConfig),
 	Cosmetic = gameModule(Shared.Utilities.CosmeticUtil),
 	PlotUtil = gameModule(Shared.Utilities.PlotUtil),
+	Weapons = gameModule(Shared.Configs.WeaponConfig),
+	Grades = gameModule(Shared.Configs.GradeConfig),
+	Traits = gameModule(Shared.Configs.TraitConfig),
 }
 elevate()
 
@@ -1158,9 +1177,23 @@ local function stepOpen()
 	end
 	local now = os.time()
 	local opened = 0
+	local ready = {}
 	for _, entry in ipairs(placedList()) do
 		if type(entry) == "table" and entry.Id and entry.Kind ~= "Character" and not entry.OpenedAt
 			and (tonumber(entry.GrowthEndsAt) or math.huge) <= now then
+			ready[#ready + 1] = entry
+		end
+	end
+	table.sort(ready, function(a, b)
+		return rarityRank(a.Rarity) > rarityRank(b.Rarity)
+	end)
+	-- A Lucky Spin boosts the luck of your next pack open: spend it on the
+	-- rarest pack that's ready.
+	if STATE.autoSpins == true and ready[1] and STATE.useLuckySpin then
+		pcall(STATE.useLuckySpin, ready[1])
+	end
+	for _, entry in ipairs(ready) do
+		do
 			local ok, result = invoke("Packs", "OpenOwned", entry.Id)
 			if succeeded(ok, result) then
 				opened += 1
@@ -1587,6 +1620,202 @@ local function stepPotions()
 	end
 end
 
+-- Owned count of a backpack item (potions, spins, gear are all "cosmetics").
+local function itemCount(id)
+	if not Extra.Cosmetic then
+		return 0
+	end
+	local ok, count = pcall(function()
+		local cosmetic = Extra.Cosmetic.Get(id)
+		return cosmetic and Extra.Cosmetic.GetPlayerCount(LocalPlayer, cosmetic) or 0
+	end)
+	elevate()
+	return ok and tonumber(count) or 0
+end
+
+-- Lucky Spins (dungeon drops): x100 / x250 / x500 luck on the next pack open.
+function STATE.useLuckySpin(pack)
+	local best = nil
+	for _, item in pairs(Extra.Items and type(Extra.Items.Items) == "table" and Extra.Items.Items or {}) do
+		if type(item) == "table" and type(item.Id) == "string" and string.find(item.Id, "^LuckySpin")
+			and itemCount(item.Id) > 0 and (not best or (tonumber(item.Luck) or 0) > (tonumber(best.Luck) or 0)) then
+			best = item
+		end
+	end
+	if not best then
+		return false
+	end
+	local ok, result = invoke("Items", "Use", best.Id)
+	if succeeded(ok, result) then
+		stats.spins = (stats.spins or 0) + 1
+		noteActivity("Used " .. tostring(best.DisplayName or "Lucky Spin") .. " (x" .. tostring(best.ShownLuck or "?") .. " luck) on " .. tostring(pack and pack.PackName or "a pack"))
+		task.wait(0.4)
+		return true
+	end
+	return false
+end
+
+-- Gear (dungeon drops) gives speed, luck and damage: wear the best.
+local gearAt = 0
+local function stepGear()
+	if STATE.autoGear ~= true or os.clock() - gearAt < 120 then
+		return
+	end
+	gearAt = os.clock()
+	local ok, result = invoke("Items", "EquipBest")
+	if ok and type(result) == "table" and result.Success == true and (tonumber(result.Changed) or 1) > 0 then
+		noteActivity("Equipped your best gear")
+	end
+end
+
+-- Weapons unlock as you progress: hold the strongest one you've unlocked.
+local weaponAt = 0
+local weaponLocked = {}
+local function stepWeapon()
+	local config = Extra.Weapons
+	if STATE.autoWeapon ~= true or os.clock() - weaponAt < 300 or not config or type(config.GetAll) ~= "function" then
+		return
+	end
+	weaponAt = os.clock()
+	local okList, list = pcall(config.GetAll)
+	if not okList or type(list) ~= "table" then
+		return
+	end
+	local index = playerData().Index
+	local current = type(index) == "table" and index.EquippedWeapon or nil
+	local currentPower = 0
+	for _, weapon in ipairs(list) do
+		if weapon.Id == current then
+			currentPower = tonumber(weapon.Power) or 0
+		end
+	end
+	table.sort(list, function(a, b)
+		return (tonumber(a.Power) or 0) > (tonumber(b.Power) or 0)
+	end)
+	for _, weapon in ipairs(list) do
+		local power = tonumber(weapon.Power) or 0
+		if power <= currentPower then
+			break
+		end
+		if os.clock() >= (weaponLocked[weapon.Id] or 0) then
+			local ok, result = invoke("Tools", "EquipWeapon", weapon.Id)
+			local reason = type(result) == "table" and result.Reason or nil
+			if reason == "Cooldown" then
+				task.wait(1.6)
+				ok, result = invoke("Tools", "EquipWeapon", weapon.Id)
+				reason = type(result) == "table" and result.Reason or nil
+			end
+			if ok and type(result) == "table" and result.Success then
+				noteActivity("Equipped " .. tostring(result.DisplayName or weapon.Id) .. " (power " .. tostring(power) .. ")")
+				return
+			end
+			if reason == "Locked" then
+				weaponLocked[weapon.Id] = os.clock() + 1800
+			end
+			task.wait(1.6)
+		end
+	end
+end
+
+-- The characters earning on your plot, best first (rarity, then weight).
+local function bestPlacedCharacters()
+	local list = {}
+	for _, entry in pairs(placedList()) do
+		if type(entry) == "table" and entry.Id and entry.Kind == "Character" then
+			list[#list + 1] = entry
+		end
+	end
+	table.sort(list, function(a, b)
+		local ra, rb = rarityRank(a.Rarity), rarityRank(b.Rarity)
+		if ra ~= rb then
+			return ra > rb
+		end
+		return (tonumber(a.Weight) or 0) > (tonumber(b.Weight) or 0)
+	end)
+	return list
+end
+
+-- Grades multiply a character's income (Gems from the Dungeons, 100 a roll).
+-- A roll REPLACES the grade, so like the game's own auto roll it only rolls a
+-- character until it reaches your target grade, best characters first.
+local gradesAt = 0
+local function stepGrades()
+	local config = Extra.Grades
+	if STATE.autoGrades ~= true or os.clock() - gradesAt < 5 or not config then
+		return
+	end
+	gradesAt = os.clock()
+	local order = type(config.Order) == "table" and config.Order or {}
+	local targetRank = table.find(order, STATE.gradeTarget) or 99
+	local cost = tonumber(config.RollCost) or 100
+	for _ = 1, 20 do
+		if not running() or STATE.autoGrades ~= true or (tonumber(playerData().Gems) or 0) < cost then
+			return
+		end
+		local pick = nil
+		for _, entry in ipairs(bestPlacedCharacters()) do
+			if (table.find(order, entry.Grade) or 0) < targetRank then
+				pick = entry
+				break
+			end
+		end
+		if not pick then
+			return
+		end
+		local ok, result = invoke("Grades", "Roll", pick.Id)
+		if not (ok and type(result) == "table" and result.Success) then
+			return
+		end
+		stats.grades = (stats.grades or 0) + 1
+		local got = tostring(result.Grade)
+		if (table.find(order, got) or 0) >= targetRank then
+			noteActivity(tostring(pick.CharacterName) .. " got grade " .. got .. "!")
+			notify("Grade " .. got, tostring(pick.CharacterName) .. " reached your target")
+		end
+		task.wait(0.4)
+	end
+end
+
+-- Traits (Trait Rerolls, one per roll): income traits for your best characters.
+local TRAIT_TARGET_INCOME = { ["Any income trait"] = 1.01, ["Income x2 or better"] = 2, ["Blessed (x3)"] = 3 }
+local traitsAt = 0
+local function stepTraits()
+	local config = Extra.Traits
+	if STATE.autoTraits ~= true or os.clock() - traitsAt < 5 or not config or type(config.Traits) ~= "table" then
+		return
+	end
+	traitsAt = os.clock()
+	local wanted = TRAIT_TARGET_INCOME[STATE.traitTarget] or 2
+	local function income(trait)
+		local info = trait and config.Traits[trait]
+		return type(info) == "table" and tonumber(info.Income) or 1
+	end
+	for _ = 1, 20 do
+		if not running() or STATE.autoTraits ~= true or (tonumber(playerData().TraitRerolls) or 0) < (tonumber(config.RollCost) or 1) then
+			return
+		end
+		local pick = nil
+		for _, entry in ipairs(bestPlacedCharacters()) do
+			if income(entry.Trait) < wanted then
+				pick = entry
+				break
+			end
+		end
+		if not pick then
+			return
+		end
+		local ok, result = invoke("Traits", "Roll", pick.Id)
+		if not (ok and type(result) == "table" and result.Success) then
+			return
+		end
+		stats.traits = (stats.traits or 0) + 1
+		if income(result.Trait) >= wanted then
+			noteActivity(tostring(pick.CharacterName) .. " got the " .. tostring(result.Trait) .. " trait!")
+		end
+		task.wait(0.4)
+	end
+end
+
 -- Codes: each gives a short potion. Tried once per account (the game remembers).
 local CODES = { "KaidoBossBug", "Buubles", "Update3", "ThanksGuys", "FreeAcy", "ThanksFor500K", "BuubWasHere", "StealAnAnimePack", "BestCommunity", "AdminAbuse" }
 local codeTried = {}
@@ -1685,6 +1914,10 @@ local function stepMain()
 	stepAura()
 	stepCoach()
 	stepPotions()
+	stepGear()
+	stepWeapon()
+	stepGrades()
+	stepTraits()
 	stepUpgrades()
 	stepRebirth()
 	local trainFor = tonumber(STATE.trainSeconds) or 60
@@ -2871,6 +3104,23 @@ local function installHub()
 		toggle(plotBox, "Auto Open", "autoOpen", "Opens packs as soon as they finish growing")
 		toggle(plotBox, "Auto Equip Best", "autoEquipBest", "Keeps your best characters on the plot earning cash")
 		toggle(plotBox, "Auto Merge Packs", "autoMerge", "Merges 2+ of the same pack into one heavier pack (Mutate Machine). Fewer, bigger packs for your plot")
+		toggle(plotBox, "Auto Lucky Spins", "autoSpins", "Uses your Lucky Spins (dungeon drops) right before opening your rarest ready pack")
+
+		local charBox = section(farmTab, "Characters & Gear", "sparkles")
+		toggle(charBox, "Auto Equip Best Weapon", "autoWeapon", "Holds the strongest weapon you've unlocked")
+		toggle(charBox, "Auto Equip Best Gear", "autoGear", "Wears your best gear (dungeon drops: speed, luck and damage)")
+		toggle(charBox, "Auto Grades", "autoGrades", "Spends Gems (100 a roll) rolling grades on your best plot characters until they reach the target. A roll replaces the grade, so it stops at the target")
+		choice(charBox, "Grade Target", "Stop rolling a character once it has this grade or better", GRADE_OPTIONS, function()
+			return STATE.gradeTarget
+		end, function(option)
+			STATE.gradeTarget = option
+		end)
+		toggle(charBox, "Auto Traits", "autoTraits", "Spends Trait Rerolls on your best plot characters until they have an income trait")
+		choice(charBox, "Trait Target", "Income traits: Nature x1.2, Tough x1.25, Income x2, Evolved x2, Blessed x3", TRAIT_OPTIONS, function()
+			return STATE.traitTarget
+		end, function(option)
+			STATE.traitTarget = option
+		end)
 	end
 
 	local speedInfo
@@ -3111,7 +3361,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.2.5"
+STATE.version = "1.3.0"
 
 if running() then
 	elevate()
