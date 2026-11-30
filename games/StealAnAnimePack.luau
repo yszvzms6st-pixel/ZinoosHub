@@ -1537,13 +1537,36 @@ local function stepClaims(force)
 		{ "Daily", "Claim" },
 		{ "FreeGift", "Claim" },
 		{ "Offline", "Claim" },
-		{ "Index", "ClaimReward" },
 	}) do
 		local ok, result = invoke(call[1], call[2])
 		if succeeded(ok, result) then
 			count += 1
 		end
 		task.wait(0.3)
+	end
+	-- Index rewards are claimed per tab: normal, then each mutation tab
+	-- (Gold, Diamond, ...). The game's Claim All sends (nil, nil, mutation).
+	local tabs = { false }
+	local okMutations, MutationConfig = pcall(require, Shared.Configs.MutationConfig)
+	elevate()
+	local names = okMutations and type(MutationConfig) == "table" and MutationConfig.Mutations
+	for name in pairs(type(names) == "table" and names or {}) do
+		if type(name) == "string" then
+			tabs[#tabs + 1] = name
+		end
+	end
+	if #tabs == 1 then
+		for _, name in ipairs({ "Gold", "Emerald", "Diamond", "Cursed", "Transcendent", "Glitched", "Mystic", "Demonic" }) do
+			tabs[#tabs + 1] = name
+		end
+	end
+	for _, tab in ipairs(tabs) do
+		local ok, claimed = invoke("Index", "ClaimReward", nil, nil, tab or nil)
+		if ok and claimed == true then
+			count += 1
+			noteActivity("Claimed Index rewards" .. (tab and (" (" .. tab .. ")") or ""))
+		end
+		task.wait(0.4)
 	end
 	stats.claimed += count
 	if count > 0 then
@@ -2994,7 +3017,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.2.0"
+STATE.version = "1.2.1"
 
 if running() then
 	elevate()
