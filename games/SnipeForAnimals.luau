@@ -50,6 +50,9 @@ local STATE = {
 	trainMinutes = 4,
 	autoTutorial = true,
 	shotAnimation = true,
+	autoQuests = true,
+	completeIndex = true,
+	autoTrails = true,
 	huntWeather = true,
 	autoEquip = true,
 	autoSell = true,
@@ -126,6 +129,9 @@ local FLAG_KEYS = {
 	TrainBoost = "trainBoost",
 	AutoTutorial = "autoTutorial",
 	ShotAnimation = "shotAnimation",
+	AutoQuests = "autoQuests",
+	CompleteIndex = "completeIndex",
+	AutoTrails = "autoTrails",
 	HuntWeather = "huntWeather",
 	AutoEquip = "autoEquip",
 	AutoSell = "autoSell",
@@ -212,7 +218,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { shots = 0, kills = 0, mutated = 0, sold = 0, bought = 0, claimed = 0 }
+local stats = { shots = 0, kills = 0, mutated = 0, sold = 0, bought = 0, claimed = 0, quests = 0, indexed = 0, trails = 0 }
 STATE.stats = stats
 STATE.activity = {}
 local function noteActivity(text)
@@ -303,6 +309,7 @@ local ScopeCtl = ClientScripts and gameModule(ClientScripts, "Scope")
 local Inventory = ClientScripts and gameModule(ClientScripts, "Inventory")
 local ShotCutscene = ClientScripts and gameModule(ClientScripts, "ShotCutscene")
 local Weather = gameModule(Shared, "Weather")
+local AnimalIndex = gameModule(Shared, "AnimalIndex")
 local GunVisuals = gameModule(Shared, "GunVisuals")
 local Takeover = ClientScripts and gameModule(ClientScripts, "Takeover")
 local Travel = ClientScripts and gameModule(ClientScripts, "Travel")
@@ -601,9 +608,169 @@ local function animalValue(name)
 	end
 	return 0
 end
+-- Bounty Hunter daily quests: catch 6 of one animal, catch N different kinds,
+-- shots while training. Rewards: 10 minutes of money, 10 minutes of training
+-- boost, an egg. Claiming works from anywhere.
+local quests = { claimAt = 0 }
+local function questData()
+	local raw = attr("DailyQuests")
+	if type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+	return ok and type(data) == "table" and data or nil
+end
+local function stageNumber(name)
+	if AnimalIndex and type(AnimalIndex.stages) == "function" then
+		local ok, list = pcall(AnimalIndex.stages)
+		if ok and type(list) == "table" then
+			for index, stage in ipairs(list) do
+				if stage.Name == name then
+					return tonumber(stage.Order) or index
+				end
+			end
+		end
+	end
+	return nil
+end
+local function animalStage(name)
+	if Eggs and type(Eggs.stageOf) == "function" then
+		local ok, number = pcall(Eggs.stageOf, name)
+		if ok then
+			return tonumber(number)
+		end
+	end
+	return nil
+end
+-- Animals the quests want right now: name -> true.
+local function questWants()
+	local wants, kinds = {}, nil
+	local data = STATE.autoQuests == true and questData()
+	for _, slot in ipairs(data and data.Slots or {}) do
+		if type(slot) == "table" and (tonumber(slot.Got) or 0) < (tonumber(slot.Goal) or 0) then
+			if slot.Id == "Target" and slot.Animal then
+				wants[slot.Animal] = true
+			elseif slot.Id == "Kinds" then
+				local seen = {}
+				for _, name in ipairs(type(slot.Seen) == "table" and slot.Seen or {}) do
+					seen[name] = true
+				end
+				kinds = { from = stageNumber(slot.Stage) or 1, seen = seen }
+			end
+		end
+	end
+	return wants, kinds
+end
+local function stepQuests()
+	if STATE.autoQuests ~= true or os.clock() - quests.claimAt < 5 then
+		return
+	end
+	quests.claimAt = os.clock()
+	local data = questData()
+	if not data then
+		return
+	end
+	local done = 0
+	for _, slot in ipairs(type(data.Slots) == "table" and data.Slots or {}) do
+		if type(slot) == "table" and (tonumber(slot.Got) or 0) >= (tonumber(slot.Goal) or 1) then
+			done += 1
+		end
+	end
+	local claimed = tonumber(data.Claimed) or 0
+	if done > claimed then
+		fire("Bounty", "Reward", claimed + 1)
+		stats.quests += 1
+		local names = { "10 minutes of money", "10 minutes of training boost", "a free egg" }
+		noteActivity("Quest reward: " .. tostring(names[claimed + 1] or ("reward " .. (claimed + 1))))
+	end
+end
+STATE.questText = function()
+	local data = questData()
+	if not data then
+		return "No quests yet (unlock at the Desert)"
+	end
+	local parts = {}
+	for _, slot in ipairs(type(data.Slots) == "table" and data.Slots or {}) do
+		local what = slot.Id == "Target" and ("Catch " .. tostring(slot.Animal)) or slot.Id == "Kinds" and ("Different kinds from " .. tostring(slot.Stage)) or slot.Id == "Train" and "Training shots" or tostring(slot.Id)
+		parts[#parts + 1] = string.format("%s %s/%s", what, shortNumber(slot.Got or 0), shortNumber(slot.Goal or 0))
+	end
+	return table.concat(parts, "\n") .. string.format("\nRewards claimed %s/3", tostring(data.Claimed or 0))
+end
+
+-- Animal Index: catching every animal in a stage unlocks its trail, a
+-- permanent +2% to +10% cash or scope boost (they all stack).
+local index = { at = 0, missing = {} }
+local function refreshIndex()
+	if os.clock() - index.at < 5 then
+		return index.missing
+	end
+	index.at = os.clock()
+	local have = {}
+	for name in string.gmatch(tostring(attr("UnlockedAnimals") or ""), "[^,]+") do
+		have[name] = true
+	end
+	local missing = {}
+	local ok, list = pcall(AnimalIndex and AnimalIndex.stages or function() return {} end)
+	for _, stage in ipairs(ok and type(list) == "table" and list or {}) do
+		for _, animal in ipairs(type(stage.Animals) == "table" and stage.Animals or {}) do
+			if type(animal) == "table" and animal.name and not have[animal.name] then
+				missing[animal.name] = stage.Name
+			end
+		end
+	end
+	index.missing = missing
+	return missing
+end
+STATE.indexMissing = function()
+	local count = 0
+	for _ in pairs(refreshIndex()) do
+		count += 1
+	end
+	return count
+end
+local trails = { at = 0 }
+local function stepTrails()
+	if STATE.autoTrails ~= true or not AnimalIndex or os.clock() - trails.at < 10 then
+		return
+	end
+	trails.at = os.clock()
+	local ok, claimable = pcall(AnimalIndex.claimable, LocalPlayer)
+	elevate()
+	for stage, can in pairs(ok and type(claimable) == "table" and claimable or {}) do
+		if can then
+			fire("ClaimTrail", stage)
+			stats.trails += 1
+			noteActivity("Claimed the " .. tostring(AnimalIndex.Trails and AnimalIndex.Trails[stage] or stage) .. " (" .. tostring(stage) .. " Index)")
+			task.wait(0.5)
+		end
+	end
+	-- Wear the best trail if you aren't wearing one (the boosts count either way).
+	if tostring(attr("EquippedTrail") or "") == "" then
+		local okClaimed, claimed = pcall(AnimalIndex.claimed, LocalPlayer)
+		local best, bestPercent = nil, -1
+		local okStages, list = pcall(AnimalIndex.stages)
+		for _, stage in ipairs(okStages and list or {}) do
+			if okClaimed and type(claimed) == "table" and claimed[stage.Name] then
+				local okReward, reward = pcall(AnimalIndex.reward, stage)
+				local percent = okReward and type(reward) == "table" and tonumber(reward.Percent) or 0
+				if percent > bestPercent then
+					best, bestPercent = stage.Name, percent
+				end
+			end
+		end
+		if best then
+			fire("EquipTrail", best)
+		end
+	end
+end
+
+-- Target order: a quest animal, then a new kind for the kinds quest, then an
+-- animal your Index is missing (one catch each), then the most valuable.
 local function bestTarget()
 	local view = Workspace:FindFirstChild("HerdView")
-	local best, bestValue = nil, -1
+	local wants, kinds = questWants()
+	local missing = STATE.completeIndex == true and refreshIndex() or {}
+	local best, bestScore, bestValue, bestWhy = nil, -1, 0, nil
 	for _, model in ipairs(view and view:GetChildren() or {}) do
 		local id = model:GetAttribute("HerdId")
 		if id and model:IsA("Model") then
@@ -611,15 +778,29 @@ local function bestTarget()
 			if okPivot then
 				local okShoot, can = pcall(ScopeReach.canShoot, LocalPlayer, pivot.Position.Z)
 				if okShoot and can then
-					local value = animalValue(model.Name)
-					if value > bestValue then
-						best, bestValue = model, value
+					local name = model.Name
+					local value = animalValue(name)
+					local rank, why = 0, nil
+					if wants[name] then
+						rank, why = 3, "quest"
+					elseif kinds and not kinds.seen[name] and (animalStage(name) or 0) >= kinds.from then
+						rank, why = 2, "quest"
+					elseif missing[name] then
+						rank, why = 1, "index"
+					end
+					local score = rank * 1e300 + value
+					if rank == 0 then
+						score = value
+					end
+					if score > bestScore then
+						best, bestScore, bestValue, bestWhy = model, score, value, why
 					end
 				end
 			end
 		end
 	end
 	elevate()
+	hunt.why = bestWhy
 	return best, bestValue
 end
 do
@@ -635,6 +816,11 @@ do
 				return
 			end
 			playShot(id, name, scale, mutation, { ... })
+			if index.missing[name] then
+				stats.indexed += 1
+				noteActivity("New in your Index: " .. tostring(name) .. " (" .. tostring(index.missing[name]) .. ")")
+				index.missing[name] = nil
+			end
 			stats.kills += 1
 			hunt.lockUntil = os.clock() + ((Herd and tonumber(Herd.KillLock)) or 4)
 			local text = tostring(name)
@@ -699,7 +885,8 @@ local function stepHunt()
 	fire("HerdShoot", id)
 	stats.shots += 1
 	hunt.target = target.Name
-	STATE.status = string.format("Hunting · %s ($%s/s) · Stage %s", target.Name, shortNumber(value), tostring(reachStage()))
+	local reason = hunt.why == "quest" and " · for your quest" or hunt.why == "index" and " · new for your Index" or ""
+	STATE.status = string.format("Hunting · %s ($%s/s)%s · Stage %s", target.Name, shortNumber(value), reason, tostring(reachStage()))
 end
 
 -- Training (AFK station) ----------------------------------------------------------
@@ -2339,14 +2526,18 @@ local function installHub()
 	end)
 	local activityInfo = info(homeTab, "Activity", "Waiting for the next thing the hub does.")
 
-	local huntInfo
+	local huntInfo, questInfo
 	do
 		local huntBox = section(huntTab, "Hunting", "crosshair")
 		toggle(huntBox, "Auto Hunt", "autoHunt", "Walks onto the shooting line and shoots the most valuable animal in your range, using all the zoom you've got")
 		toggle(huntBox, "Show Shot Animation", "shotAnimation", "Plays the game's kill animation on every catch, like shooting by hand. Off = no animation and quicker catches")
 		toggle(huntBox, "Hunt During Weather", "huntWeather", "Hunts nonstop while a weather is on (Golden Sun = half of all catches at least Gold) instead of training")
+		toggle(huntBox, "Auto Quests", "autoQuests", "Hunts what your Bounty Hunter quests ask for first (catch 6 of an animal, different kinds) and claims the rewards: 10 min of money, 10 min of training boost, an egg")
+		toggle(huntBox, "Complete Index", "completeIndex", "Catches each animal your Index is missing once when it's in range. A full stage gives a permanent trail boost")
+		toggle(huntBox, "Auto Claim Trails", "autoTrails", "Claims the trail of every stage you complete (+2% to +10% cash or scope each, they all stack) and wears your best one")
 		toggle(huntBox, "Auto Tutorial", "autoTutorial", "New account? Does the game's tutorial for you (hunt, place, dummy, train, gun)")
 		huntInfo = info(huntBox, "Status", "Starting")
+		questInfo = info(huntBox, "Quests & Index", "Loading")
 
 		local trainBox = section(huntTab, "Training", "target")
 		toggle(trainBox, "Auto Train", "autoTrain", "Stands on your training dummy's circle so it shoots for you. Every shot is scope points = more range = way more money an animal")
@@ -2551,6 +2742,7 @@ local function installHub()
 		local lines = {
 			string.format("Shots %d  ·  Caught %d (%d mutated)", stats.shots, stats.kills, stats.mutated),
 			string.format("Sold %d  ·  Bought %d  ·  Claimed %d", stats.sold, stats.bought, stats.claimed),
+			string.format("Quest rewards %d  ·  New Index animals %d  ·  Trails %d", stats.quests, stats.indexed, stats.trails),
 		}
 		local step = STATE.tutorialStep()
 		if step then
@@ -2571,6 +2763,7 @@ local function installHub()
 			left = string.format("\n%s for %d:%02d more", mode == "hunt" and "Hunting" or "Training", remain // 60, remain % 60)
 		end
 		setInfo(huntInfo, tostring(STATE.status or "Waiting") .. left)
+		setInfo(questInfo, STATE.questText() .. string.format("\nIndex: %d animals still to catch", STATE.indexMissing()))
 		setInfo(petInfo, string.format("%d pets (backpack holds 60)  ·  %d in your pen\nPen earns $%s/s", #list, out, shortNumber(income)))
 		setInfo(shopInfo, "The hub buys the cheapest upgrade it can afford first.\n" .. tostring(STATE.shopText or ""))
 	end
@@ -2602,7 +2795,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.1.0"
+STATE.version = "1.2.0"
 
 if running() then
 	elevate()
@@ -2639,6 +2832,8 @@ task.spawn(function()
 		pcall(stepShop)
 		STATE.shopText = shop.lastText
 		pcall(stepClaims)
+		pcall(stepQuests)
+		pcall(stepTrails)
 		elevate()
 		task.wait(1)
 	end
