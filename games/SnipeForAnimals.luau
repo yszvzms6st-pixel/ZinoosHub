@@ -49,6 +49,8 @@ local STATE = {
 	huntMinutes = 4,
 	trainMinutes = 4,
 	autoTutorial = true,
+	shotAnimation = true,
+	huntWeather = true,
 	autoEquip = true,
 	autoSell = true,
 	sellAt = 45,
@@ -123,6 +125,8 @@ local FLAG_KEYS = {
 	AutoTrain = "autoTrain",
 	TrainBoost = "trainBoost",
 	AutoTutorial = "autoTutorial",
+	ShotAnimation = "shotAnimation",
+	HuntWeather = "huntWeather",
 	AutoEquip = "autoEquip",
 	AutoSell = "autoSell",
 	KeepMutated = "keepMutated",
@@ -297,6 +301,12 @@ local TutorialConfig = gameModule(Shared, "Tutorial")
 local ClientScripts = LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Client", 30)
 local ScopeCtl = ClientScripts and gameModule(ClientScripts, "Scope")
 local Inventory = ClientScripts and gameModule(ClientScripts, "Inventory")
+local ShotCutscene = ClientScripts and gameModule(ClientScripts, "ShotCutscene")
+local Weather = gameModule(Shared, "Weather")
+local GunVisuals = gameModule(Shared, "GunVisuals")
+local Takeover = ClientScripts and gameModule(ClientScripts, "Takeover")
+local Travel = ClientScripts and gameModule(ClientScripts, "Travel")
+local ScreenFade = ClientScripts and gameModule(ClientScripts, "ScreenFade")
 elevate()
 
 local function fire(name, ...)
@@ -324,16 +334,21 @@ local function flat(a, b)
 	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
 end
 
--- Walks (no teleports) with PathfindingService, straight at the goal when the
--- path can't be planned. Stops early when done() says so or after `timeout`.
+-- Walks (no teleports) at your normal speed with PathfindingService, straight
+-- at the goal when the path can't be planned. It aims a few path points ahead
+-- and skips any point it can already walk straight to, so it never stops at
+-- each point (that made it walk step by step). Stops early when done() says so
+-- or after `timeout`.
+local walkParams = RaycastParams.new()
+walkParams.FilterType = Enum.RaycastFilterType.Exclude
 local function walkTo(goal, timeout, done)
-	local _, root, hum = character()
+	local char, root, hum = character()
 	if not root then
 		return false
 	end
 	local points = {}
 	pcall(function()
-		local path = game:GetService("PathfindingService"):CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+		local path = game:GetService("PathfindingService"):CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 6 })
 		path:ComputeAsync(root.Position, goal)
 		if path.Status == Enum.PathStatus.Success then
 			for _, point in ipairs(path:GetWaypoints()) do
@@ -341,32 +356,65 @@ local function walkTo(goal, timeout, done)
 			end
 		end
 	end)
+	walkParams.FilterDescendantsInstances = { char, Workspace:FindFirstChild("HerdView") }
+	local function clear(from, to)
+		local delta = Vector3.new(to.X - from.X, 0, to.Z - from.Z)
+		if delta.Magnitude < 0.5 then
+			return true
+		end
+		local hit = Workspace:Raycast(from, delta, walkParams)
+		return hit == nil
+	end
 	local started = os.clock()
 	local index = 1
+	local lastAim, lastAimAt = nil, 0
 	while running() and os.clock() - started < timeout do
-		_, root, hum = character()
+		char, root, hum = character()
 		if not root then
 			return false
 		end
 		if done(root) then
 			return true
 		end
-		local point = points[index]
-		if not point then
-			hum:MoveTo(goal)
-		elseif flat(root.Position, point.Position) < 2 then
-			index += 1
-		else
-			if point.Action == Enum.PathWaypointAction.Jump then
-				hum.Jump = true
+		local aim = goal
+		if #points > 0 then
+			-- Drop the points already reached.
+			while points[index] and flat(root.Position, points[index].Position) < 4 do
+				index += 1
 			end
-			hum:MoveTo(point.Position)
+			-- Look ahead: the furthest of the next few points with nothing in the way.
+			local pick = index
+			for ahead = index + 1, math.min(index + 4, #points) do
+				local point = points[ahead]
+				if point.Action == Enum.PathWaypointAction.Jump then
+					break
+				end
+				if clear(root.Position, point.Position) then
+					pick = ahead
+				else
+					break
+				end
+			end
+			local point = points[pick]
+			if point then
+				aim = point.Position
+				if points[index] and points[index].Action == Enum.PathWaypointAction.Jump and flat(root.Position, points[index].Position) < 6 then
+					hum.Jump = true
+				end
+			end
 		end
-		task.wait(0.1)
+		-- Only re-issue the move when the aim really changed (or every second, as
+		-- MoveTo gives up after 8s), so the walk stays smooth.
+		if not lastAim or (lastAim - aim).Magnitude > 1 or os.clock() - lastAimAt > 1 then
+			hum:MoveTo(aim)
+			lastAim, lastAimAt = aim, os.clock()
+		end
+		task.wait()
 	end
 	local _, rootNow = character()
 	return rootNow ~= nil and done(rootNow)
 end
+STATE.walkTo = walkTo
 
 -- Scope -------------------------------------------------------------------------
 -- Shooting happens from the scope: walk into the shooting line (the ScopeZone
@@ -417,6 +465,46 @@ local function enterScope()
 	if not line or not root then
 		return false
 	end
+	-- The game only scopes you in when you step onto the line. After a shot
+	-- animation you're still standing on it, so scope back in the same way the
+	-- game does when you step on (same fade, same intro, same angle).
+	if attr("OnScopeLine") == true and Takeover and Travel and ScopeCtl and ShotCutscene and ScreenFade then
+		STATE.status = "Scoping back in"
+		local zone = GunVisuals and GunVisuals.Scope and GunVisuals.Scope.Zone or {}
+		local offset = line.CFrame:PointToObjectSpace(root.Position)
+		local pos = (line.CFrame * CFrame.new(math.clamp(offset.X, -line.Size.X / 2 + 3, line.Size.X / 2 - 3), line.Size.Y / 2, 0)).Position
+		local facing = line:GetAttribute("ScopeFacing")
+		if typeof(facing) ~= "Vector3" then
+			facing = line.CFrame.LookVector
+		end
+		local flatFacing = Vector3.new(facing.X, 0, facing.Z)
+		local unit = flatFacing.Magnitude > 0.001 and flatFacing.Unit or Vector3.new(0, 0, 1)
+		pcall(Takeover.run, "ScopeLine", { byPlayer = true, timeout = 60 }, function()
+			pcall(ScreenFade.toBlack, tonumber(zone.FadeIn) or 0.25)
+			if Travel.stand(CFrame.lookAt(pos, pos + unit)) then
+				pcall(ShotCutscene.intro, unit)
+				pcall(ScopeCtl.enter, {
+					yaw = math.atan2(-unit.X, -unit.Z),
+					pitch = math.rad(tonumber(zone.PitchDegrees) or 0),
+					introDelay = (tonumber(zone.Hold) or 0.5) + (tonumber(zone.FadeOut) or 0.3),
+				})
+			end
+			task.wait(tonumber(zone.Hold) or 0.5)
+		end)
+		pcall(ScreenFade.clear, tonumber(zone.FadeOut) or 0.3)
+		elevate()
+		local started = os.clock()
+		while not scoped() and os.clock() - started < 4 and running() do
+			task.wait(0.2)
+		end
+		if scoped() then
+			return true
+		end
+		_, root = character()
+		if not root then
+			return false
+		end
+	end
 	-- Stand on the line, a little off its middle (other players use it too).
 	local spot = line.Position + Vector3.new(math.random(-20, 20), 0, 0)
 	STATE.status = "Walking to the shooting line"
@@ -454,8 +542,56 @@ end
 STATE.reachStage = reachStage
 
 -- Hunting -----------------------------------------------------------------------
-local hunt = { lastShot = 0, lockUntil = 0 }
+local hunt = { lastShot = 0, lockUntil = 0, shots = {} }
 STATE.hunt = hunt
+local function cutscenePlaying()
+	if not ShotCutscene or type(ShotCutscene.isPlaying) ~= "function" then
+		return false
+	end
+	local ok, playing = pcall(ShotCutscene.isPlaying)
+	elevate()
+	return ok and playing == true
+end
+STATE.cutscenePlaying = cutscenePlaying
+-- The game's own kill animation (the bullet flying in and the catch), the same
+-- one you get when you shoot by hand.
+local function playShot(id, name, scale, mutation, extra)
+	local shot = hunt.shots[id]
+	hunt.shots[id] = nil
+	if not shot or STATE.shotAnimation ~= true or not ShotCutscene or cutscenePlaying() then
+		if shot and shot.model then
+			shot.model:Destroy()
+		end
+		return
+	end
+	local info = {
+		tiers = 1,
+		part = "shot",
+		model = shot.model,
+		hit = shot.hit,
+		animal = name,
+		mutation = type(mutation) == "string" and mutation or nil,
+		mystery = extra[1] == true,
+		faces = type(extra[3]) == "table" and extra[3] or nil,
+		snipe = extra[4] == true,
+		seen = extra[5] == true,
+	}
+	for index, tier in pairs(type(ShotCutscene.TIERS) == "table" and ShotCutscene.TIERS or {}) do
+		if type(tier) == "table" and tonumber(tier.scale) and tier.scale <= (tonumber(scale) or 1) + 0.001 then
+			info.tiers = index
+		end
+	end
+	task.spawn(function()
+		elevate()
+		if scoped() and ScopeCtl and type(ScopeCtl.exit) == "function" then
+			pcall(ScopeCtl.exit)
+		end
+		local ok, err = pcall(ShotCutscene.play, info)
+		if not ok then
+			warn("[Zinoos hub] shot animation: " .. tostring(err))
+		end
+	end)
+end
 local function animalValue(name)
 	if Eggs and type(Eggs.petCash) == "function" then
 		local ok, value = pcall(Eggs.petCash, name)
@@ -489,10 +625,16 @@ end
 do
 	local kill = Remotes:FindFirstChild("HerdKill")
 	if kill then
-		trackConnection(kill.OnClientEvent:Connect(function(_, userId, name, scale, mutation)
+		trackConnection(kill.OnClientEvent:Connect(function(id, userId, name, scale, mutation, ...)
 			if userId ~= LocalPlayer.UserId then
+				local other = hunt.shots[id]
+				hunt.shots[id] = nil
+				if other and other.model then
+					other.model:Destroy()
+				end
 				return
 			end
+			playShot(id, name, scale, mutation, { ... })
 			stats.kills += 1
 			hunt.lockUntil = os.clock() + ((Herd and tonumber(Herd.KillLock)) or 4)
 			local text = tostring(name)
@@ -513,6 +655,10 @@ local function stepHunt()
 		return
 	end
 	stepZoom()
+	if cutscenePlaying() then
+		STATE.status = "Hunting · watching the shot"
+		return
+	end
 	if os.clock() < hunt.lockUntil then
 		STATE.status = "Hunting · catching the " .. tostring(hunt.target or "animal")
 		return
@@ -527,11 +673,30 @@ local function stepHunt()
 		return
 	end
 	hunt.lastShot = os.clock()
+	local id = target:GetAttribute("HerdId")
 	local okPivot, pivot = pcall(target.GetPivot, target)
 	if okPivot then
 		fire("ShotFx", pivot.Position)
 	end
-	fire("HerdShoot", target:GetAttribute("HerdId"))
+	-- Keep a copy of the animal for the shot animation (like the game does).
+	for oldId, old in pairs(hunt.shots) do
+		if os.clock() - old.time > 3 then
+			if old.model then
+				old.model:Destroy()
+			end
+			hunt.shots[oldId] = nil
+		end
+	end
+	if STATE.shotAnimation == true and okPivot then
+		local okClone, copy = pcall(target.Clone, target)
+		if okClone and copy then
+			if hunt.shots[id] and hunt.shots[id].model then
+				hunt.shots[id].model:Destroy()
+			end
+			hunt.shots[id] = { model = copy, hit = pivot.Position, time = os.clock() }
+		end
+	end
+	fire("HerdShoot", id)
 	stats.shots += 1
 	hunt.target = target.Name
 	STATE.status = string.format("Hunting · %s ($%s/s) · Stage %s", target.Name, shortNumber(value), tostring(reachStage()))
@@ -900,7 +1065,72 @@ end
 -- Main loop: hunt and train in turns (both need you standing somewhere).
 local cycle = { mode = "hunt", since = os.clock() }
 STATE.cycle = cycle
+-- Weather: every 30 minutes the game runs a weather for 5 minutes (Golden Sun:
+-- half of all catches are at least Gold). Hunting nonstop through it is worth
+-- far more than training then.
+local weather = { last = nil }
+local function weatherNow()
+	if not Weather or type(Weather.current) ~= "function" then
+		return nil
+	end
+	local ok, current = pcall(Weather.current)
+	elevate()
+	if ok and type(current) == "table" and current.Name then
+		local untilAt = tonumber(current.Until)
+		if not untilAt or untilAt > Workspace:GetServerTimeNow() then
+			return current
+		end
+	end
+	return nil
+end
+local function weatherText()
+	local current = weatherNow()
+	local now = Workspace:GetServerTimeNow()
+	if current then
+		local left = math.max(0, math.floor((tonumber(current.Until) or now) - now))
+		return string.format("%s now (%s) · %d:%02d left", tostring(current.Name), tostring(current.Says or current.Tip or ""), left // 60, left % 60)
+	end
+	if Weather and type(Weather.nextStart) == "function" then
+		local okNext, nextAt = pcall(Weather.nextStart)
+		if okNext and tonumber(nextAt) then
+			local wait = math.max(0, math.floor(nextAt - now))
+			return string.format("Next weather in %d:%02d", wait // 60, wait % 60)
+		end
+	end
+	return "No weather right now"
+end
+STATE.weatherNow = weatherNow
+STATE.weatherText = weatherText
+
+local cutscene = { since = nil, promptAt = nil }
+local function stepCutscene()
+	if not cutscenePlaying() then
+		cutscene.since, cutscene.promptAt = nil, nil
+		return false
+	end
+	cutscene.since = cutscene.since or os.clock()
+	STATE.status = "Hunting · watching the shot"
+	-- The game waits for a click on "TO CONTINUE" at the end; the hub gives you
+	-- a moment to see the catch, then continues for you.
+	local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local holder = gui and gui:FindFirstChild("ShotCutscene")
+	local prompt = holder and holder:FindFirstChild("PressLine", true)
+	if prompt and not cutscene.promptAt then
+		cutscene.promptAt = os.clock()
+	end
+	if (cutscene.promptAt and os.clock() - cutscene.promptAt > 1.2) or os.clock() - cutscene.since > 25 then
+		pcall(ShotCutscene.cancel)
+		elevate()
+		cutscene.since, cutscene.promptAt = nil, nil
+		task.wait(0.5)
+	end
+	return true
+end
+
 local function stepMain()
+	if stepCutscene() then
+		return
+	end
 	if stepTutorial() then
 		return
 	end
@@ -909,7 +1139,18 @@ local function stepMain()
 	local trainMinutes = tonumber(STATE.trainMinutes) or 4
 	local wantHunt = STATE.autoHunt == true
 	local wantTrain = STATE.autoTrain == true
-	if wantHunt and wantTrain then
+	local current = weatherNow()
+	local name = current and tostring(current.Name) or nil
+	if name ~= weather.last then
+		weather.last = name
+		if name then
+			noteActivity("Weather: " .. name .. " (" .. tostring(current.Says or "") .. ")")
+		end
+	end
+	if current and wantHunt and STATE.huntWeather == true then
+		cycle.mode = "hunt"
+		cycle.since = os.clock()
+	elseif wantHunt and wantTrain then
 		local limit = (cycle.mode == "hunt" and huntMinutes or trainMinutes) * 60
 		if os.clock() - cycle.since > limit then
 			cycle.mode = cycle.mode == "hunt" and "train" or "hunt"
@@ -2102,6 +2343,8 @@ local function installHub()
 	do
 		local huntBox = section(huntTab, "Hunting", "crosshair")
 		toggle(huntBox, "Auto Hunt", "autoHunt", "Walks onto the shooting line and shoots the most valuable animal in your range, using all the zoom you've got")
+		toggle(huntBox, "Show Shot Animation", "shotAnimation", "Plays the game's kill animation on every catch, like shooting by hand. Off = no animation and quicker catches")
+		toggle(huntBox, "Hunt During Weather", "huntWeather", "Hunts nonstop while a weather is on (Golden Sun = half of all catches at least Gold) instead of training")
 		toggle(huntBox, "Auto Tutorial", "autoTutorial", "New account? Does the game's tutorial for you (hunt, place, dummy, train, gun)")
 		huntInfo = info(huntBox, "Status", "Starting")
 
@@ -2294,7 +2537,7 @@ local function installHub()
 			end
 		end
 		setInfo(overview, string.format(
-			"%s\n$%s  ·  $%s/s from %d pets\nRange Stage %s  ·  Zoom x%.2f  ·  %s scope points\nSession %s",
+			"%s\n$%s  ·  $%s/s from %d pets\nRange Stage %s  ·  Zoom x%.2f  ·  %s scope points\n%s\nSession %s",
 			tostring(STATE.status or "Waiting"),
 			shortNumber(cash()),
 			shortNumber(income),
@@ -2302,6 +2545,7 @@ local function installHub()
 			tostring(STATE.reachStage()),
 			tonumber(attr("ScopeZoom")) or 1,
 			shortNumber(attr("ScopePoints") or 0),
+			STATE.weatherText(),
 			clock
 		))
 		local lines = {
@@ -2358,7 +2602,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.0.0"
+STATE.version = "1.1.0"
 
 if running() then
 	elevate()
@@ -2424,6 +2668,9 @@ end)
 hubCleanup(function()
 	task.spawn(function()
 		elevate()
+		if STATE.cutscenePlaying() then
+			pcall(ShotCutscene.cancel)
+		end
 		pcall(leaveTraining)
 	end)
 end)
