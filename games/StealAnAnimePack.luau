@@ -1090,7 +1090,7 @@ local function stepSteal()
 		if stageKey then
 			noteStageResult(stageKey, true)
 		end
-		STATE.safeSeconds = math.min(1.6, STATE.safeSeconds + 0.05)
+		STATE.safeSeconds = math.min(1.6, STATE.safeSeconds + 0.1)
 		stats.steals += 1
 		notify("Stole a pack", tostring(STATE.detail))
 		return true
@@ -1099,7 +1099,12 @@ local function stepSteal()
 	if stageKey then
 		noteStageResult(stageKey, false)
 	end
-	STATE.safeSeconds = math.max(0.4, STATE.safeSeconds - 0.15)
+	-- A catch on a stage above your level is handled by blocking that stage;
+	-- it shouldn't make the hub timid on your normal stages. Never drop so low
+	-- that only junk right by the exit is left (it stalled at 0.45 before).
+	if not (stageKey and stretchStages[stageKey]) then
+		STATE.safeSeconds = math.max(0.8, STATE.safeSeconds - 0.1)
+	end
 	STATE.status = "Lost the pack on the way home"
 	noteActivity("Lost a pack (the guard got you)")
 	return false
@@ -3621,7 +3626,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.5"
+STATE.version = "1.3.6"
 
 if running() then
 	elevate()
