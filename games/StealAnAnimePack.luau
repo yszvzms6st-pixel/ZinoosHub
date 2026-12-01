@@ -50,6 +50,7 @@ local STATE = {
 	autoRecover = true,
 	autoDefend = true,
 	showFps = true,
+	hidePopups = true,
 	dodgeTraps = true,
 	autoTraps = true,
 	stage = STAGE_BEST,
@@ -192,6 +193,7 @@ local FLAG_KEYS = {
 	Disable3d = "disable3d",
 	HideOnStart = "hideOnStart",
 	ShowFps = "showFps",
+	HidePopups = "hidePopups",
 	StreamerMode = "streamerMode",
 	Notifications = "notifications",
 }
@@ -4748,6 +4750,7 @@ local function installHub()
 		end)
 		toggle(lookBox, "Start Hidden", "hideOnStart", "Opens with the key or the Zinoos button")
 		toggle(lookBox, "Show FPS", "showFps", "A small FPS and ping counter at the top of your screen")
+		toggle(lookBox, "Hide Popups & Effects", "hidePopups", "No message pop-ups (Hatch Luck upgraded, pack spawned, potion used...) and no fireworks, money bursts, camera zooms or highlights. Less lag. Turn off to get them back")
 		toggle(lookBox, "Streamer Mode", "streamerMode", "Hides your username and display name on the hub, the player list and your nametag")
 		toggle(lookBox, "Hub Notifications", "notifications")
 
@@ -4882,7 +4885,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.3"
+STATE.version = "1.6.4"
 
 if running() then
 	elevate()
@@ -4891,6 +4894,61 @@ if running() then
 		warn("[Zinoos hub] " .. tostring(err))
 	end
 end
+
+-- Hide Popups & Effects: the game's message pop-ups (Notification /
+-- GlobalMessage) and its server-sent effects (fireworks, money bursts,
+-- camera zooms, highlights...) pile up and cost frames. Their handlers are
+-- switched off (Disable) and back on when the setting is turned off.
+task.spawn(function()
+	elevate()
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	if not remotes or typeof(getconnections) ~= "function" then
+		return
+	end
+	local targets = {
+		{ "Notification", "Notification" },
+		{ "GlobalMessage", "Show" },
+		{ "FX", "Firework" },
+		{ "FX", "MoneyGained" },
+		{ "FX", "PurchaseBurst" },
+		{ "FX", "PackGrab" },
+		{ "FX", "OfflineCash" },
+		{ "FX", "CameraFOV" },
+		{ "FX", "Highlight" },
+		{ "FX", "GuardImpact" },
+	}
+	local function setAll(off)
+		for _, target in ipairs(targets) do
+			local folder = remotes:FindFirstChild(target[1])
+			local remote = folder and folder:FindFirstChild(target[2])
+			if remote and (remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent")) then
+				local ok, connections = pcall(getconnections, remote.OnClientEvent)
+				for _, connection in ipairs(ok and connections or {}) do
+					pcall(function()
+						if off and connection.Enabled ~= false then
+							connection:Disable()
+						elseif not off and connection.Enabled == false then
+							connection:Enable()
+						end
+					end)
+				end
+			end
+		end
+	end
+	hubCleanup(function()
+		setAll(false)
+	end)
+	local wasOn = nil
+	while running() do
+		local on = STATE.hidePopups == true
+		if on or wasOn then
+			-- Re-scan every few seconds: the game can add new handlers.
+			setAll(on)
+		end
+		wasOn = on
+		task.wait(5)
+	end
+end)
 
 -- FPS counter: a small "60 FPS · 45 ms" label at the top of the screen,
 -- next to the Zinoos button (Settings > Show FPS).
