@@ -1145,7 +1145,7 @@ local function stepShop()
 	if STATE.autoDummy == true then
 		local price, name = nextDummy()
 		if price then
-			options[#options + 1] = { price = price, label = "dummy " .. tostring(name), buy = function()
+			options[#options + 1] = { price = price, weight = 0.5, label = "dummy " .. tostring(name), buy = function()
 				fire("AfkUpgrade")
 				return true
 			end }
@@ -1168,8 +1168,10 @@ local function stepShop()
 			end }
 		end
 	end
+	-- Cheapest first, except a dummy counts as half price: each dummy roughly
+	-- doubles your training (range), and range is what unlocks the better stages.
 	table.sort(options, function(a, b)
-		return a.price < b.price
+		return a.price * (a.weight or 1) < b.price * (b.weight or 1)
 	end)
 	local cheapest = options[1]
 	shop.lastText = cheapest and string.format("Next: %s for $%s", cheapest.label, shortNumber(cheapest.price)) or "Everything bought"
@@ -2966,7 +2968,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.2"
+STATE.version = "1.3.3"
 
 if running() then
 	elevate()
