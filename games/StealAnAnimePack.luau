@@ -767,7 +767,32 @@ local function invitePadDetour(from, target)
 	return Vector3.new(point.X, target.Y, point.Z)
 end
 
+-- The plots sit in a column and the stages in a line along one road. Rock
+-- walls stand between the top/bottom plots and the stages, so going straight
+-- from a corner plot runs into a wall. Every trip between the plots and the
+-- stages (both ways) goes through the road entrance in front of Stage 1.
+local stageArea
+local function roadGate()
+	local packs = Workspace:FindFirstChild("Game") and Workspace.Game:FindFirstChild("Packs")
+	local first = packs and packs:FindFirstChild("Stage1")
+	local area = first and stageArea and stageArea(first)
+	if not area then
+		return nil
+	end
+	local center = area.cf.Position
+	return Vector3.new(center.X - area.size.X / 2 - 20, center.Y, center.Z)
+end
+STATE.roadGate = roadGate
 local function steer(root, hum, target)
+	local gate = roadGate()
+	if gate then
+		local fromSide = root.Position.X - gate.X
+		local toSide = target.X - gate.X
+		-- On opposite sides of the entrance and not at it yet: go to it first.
+		if fromSide * toSide < 0 and math.abs(fromSide) > 8 and flat(root.Position, gate) > 10 then
+			target = Vector3.new(gate.X, target.Y, gate.Z)
+		end
+	end
 	target = invitePadDetour(root.Position, target)
 	local offset = Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z)
 	if offset.Magnitude < 0.5 then
@@ -778,6 +803,7 @@ local function steer(root, hum, target)
 		drive.untilT = os.clock() + 0.5
 	end
 end
+
 local function stopMoving()
 	drive.direction = nil
 	local _, _, hum = character()
@@ -1082,17 +1108,90 @@ local function stageFolder(stageKey)
 	local packs = Workspace:FindFirstChild("Game") and Workspace.Game:FindFirstChild("Packs")
 	return packs and packs:FindFirstChild(stageKey) or nil
 end
--- Distance from a pack to the stage's exit (the edge nearest your base).
-local function exitDistance(stage, spot)
-	local area = stage and stage:FindFirstChild("Area")
-	local home = homePoint()
-	if not area or not area:IsA("BasePart") or not home then
-		return 0
+-- The game only loads the map near you: from your plot, stages 7+ have no
+-- Area part, and without it a pack's distance to the exit is unknown. Each
+-- stage's Area is remembered the first time it loads (saved to a file, the
+-- stages never move), the game is asked to load ones not seen yet, and until
+-- then that stage is skipped instead of guessed (it used to count as 0 studs,
+-- so every pack on a far stage looked safe).
+do
+local STAGE_FILE = "ZinoosHub/AnimeStages.json"
+local stageAreas = {}
+pcall(function()
+	if typeof(readfile) == "function" and typeof(isfile) == "function" and isfile(STAGE_FILE) then
+		for key, saved in pairs(HttpService:JSONDecode(readfile(STAGE_FILE))) do
+			if type(saved) == "table" and type(saved.cf) == "table" and #saved.cf == 12 and type(saved.size) == "table" then
+				stageAreas[key] = {
+					cf = CFrame.new(table.unpack(saved.cf)),
+					size = Vector3.new(saved.size[1], saved.size[2], saved.size[3]),
+				}
+			end
+		end
 	end
-	local localHome = area.CFrame:PointToObjectSpace(home)
-	local half = area.Size / 2
+end)
+local function saveStageAreas()
+	if typeof(writefile) ~= "function" then
+		return
+	end
+	local out = {}
+	for key, known in pairs(stageAreas) do
+		out[key] = { cf = { known.cf:GetComponents() }, size = { known.size.X, known.size.Y, known.size.Z } }
+	end
+	pcall(function()
+		if typeof(makefolder) == "function" then
+			pcall(makefolder, "ZinoosHub")
+		end
+		writefile(STAGE_FILE, HttpService:JSONEncode(out))
+	end)
+end
+local streamAsked = {}
+function stageArea(stage)
+	if not stage then
+		return nil
+	end
+	local area = stage:FindFirstChild("Area")
+	if area and area:IsA("BasePart") then
+		local known = stageAreas[stage.Name]
+		if not known or (known.cf.Position - area.Position).Magnitude > 1 or (known.size - area.Size).Magnitude > 1 then
+			stageAreas[stage.Name] = { cf = area.CFrame, size = area.Size }
+			saveStageAreas()
+		end
+		return stageAreas[stage.Name]
+	end
+	if stageAreas[stage.Name] then
+		return stageAreas[stage.Name]
+	end
+	if os.clock() - (streamAsked[stage.Name] or 0) > 30 then
+		streamAsked[stage.Name] = os.clock()
+		local spawned = stage:FindFirstChild("SpawnedPacks")
+		local any = spawned and spawned:FindFirstChildWhichIsA("Model")
+		if any then
+			local okPivot, pivot = pcall(any.GetPivot, any)
+			if okPivot then
+				task.spawn(function()
+					pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, pivot.Position, 10)
+					stageArea(stage)
+				end)
+			end
+		end
+	end
+	return nil
+end
+end
+STATE.stageArea = stageArea
+
+-- Distance from a pack to the stage's exit (the edge nearest your base).
+-- math.huge when the stage's layout isn't known yet.
+local function exitDistance(stage, spot)
+	local area = stageArea(stage)
+	local home = homePoint()
+	if not area or not home then
+		return math.huge
+	end
+	local localHome = area.cf:PointToObjectSpace(home)
+	local half = area.size / 2
 	local edge = Vector3.new(math.clamp(localHome.X, -half.X, half.X), 0, math.clamp(localHome.Z, -half.Z, half.Z))
-	local localSpot = area.CFrame:PointToObjectSpace(spot)
+	local localSpot = area.cf:PointToObjectSpace(spot)
 	-- Measure along the axis that points out of the stage toward home.
 	if math.abs(localHome.X) - half.X > math.abs(localHome.Z) - half.Z then
 		return math.max(0, math.abs(localSpot.X - edge.X))
@@ -1217,11 +1316,11 @@ local function stepSteal()
 				local spot = promptPosition(found)
 				local reach = walkSpeedFor(speedStat()) * math.max(STATE.safeSeconds, 1) * 1.25
 				-- Dropped outside the stage (on the way home): no guard there.
-				local area = stage:FindFirstChild("Area")
-				local inside = false
-				if spot and area and area:IsA("BasePart") then
-					local localSpot = area.CFrame:PointToObjectSpace(spot)
-					inside = math.abs(localSpot.X) <= area.Size.X / 2 and math.abs(localSpot.Z) <= area.Size.Z / 2
+				local area = stageArea(stage)
+				local inside = area == nil
+				if spot and area then
+					local localSpot = area.cf:PointToObjectSpace(spot)
+					inside = math.abs(localSpot.X) <= area.size.X / 2 and math.abs(localSpot.Z) <= area.size.Z / 2
 				end
 				-- Inside the stage the guards are already on alert: don't go back
 				-- into a stage blocked as too tough, and wait (up to 8 s) for every
@@ -1313,6 +1412,10 @@ local function stepSteal()
 		end)
 		if not reached or not prompt.Parent or not prompt.Enabled then
 			STATE.status = "That pack got taken, picking another"
+			-- Couldn't get there in time: don't pick the same one straight away.
+			if prompt.Parent and prompt.Enabled then
+				failedPacks[packKey(prompt)] = os.clock() + 120
+			end
 			return false
 		end
 		stopMoving()
@@ -1423,22 +1526,26 @@ local function spotIsFree(pack, point, area)
 			if not footprint then
 				return nil
 			end
-			-- The game turns packs to face the plot's front, so check the box
-			-- the same way (a big pack fits sideways but not straight).
-			local rotation = CFrame.identity
+			-- The game's own placement preview checks the box unturned, while the
+			-- placed pack faces the plot's front. For big packs those differ, so
+			-- a spot has to be free both ways (one way only got "OVERLAPS_PACK").
+			local rotations = { CFrame.identity }
 			local plotUtil = Extra.PlotUtil
 			if plotUtil and type(plotUtil.GetPlotByUserId) == "function" and type(plotUtil.GetFrontRotation) == "function" then
 				local info = plotUtil.GetPlotByUserId(LocalPlayer.UserId)
-				if info and info.Name then
-					rotation = plotUtil.GetFrontRotation(info.Name) or CFrame.identity
+				local front = info and info.Name and plotUtil.GetFrontRotation(info.Name)
+				if typeof(front) == "CFrame" then
+					rotations[2] = front
 				end
 			end
-			local cf, size = hatch.GetPlacementBox(footprint, point, rotation)
-			if hatch.OverlapsPlacedModels(cf, size, nil) then
-				return false
-			end
-			if type(PlacementUtil.BoundsFitInArea) == "function" and PlacementUtil.BoundsFitInArea(area, cf, size) == false then
-				return false
+			for _, rotation in ipairs(rotations) do
+				local cf, size = hatch.GetPlacementBox(footprint, point, rotation)
+				if hatch.OverlapsPlacedModels(cf, size, nil) then
+					return false
+				end
+				if type(PlacementUtil.BoundsFitInArea) == "function" and PlacementUtil.BoundsFitInArea(area, cf, size) == false then
+					return false
+				end
 			end
 			return true
 		end)
@@ -1483,6 +1590,7 @@ end
 
 local placeBlockedUntil = 0
 local placeSkip = {}
+local placeRefused = {}
 local function stepPlace()
 	if STATE.autoPlace ~= true or os.clock() < placeBlockedUntil then
 		return false
@@ -1539,55 +1647,82 @@ local function stepPlace()
 			return false
 		end
 	end
-	local reached = walkTo(function()
-		return spot
-	end, 15, function(root)
-		return inOwnPlot() and flat(root.Position, spot) < 10
-	end)
-	if not reached then
-		STATE.detail = "Walking into your plot before placing"
-		placeBlockedUntil = os.clock() + 2
-		return false
-	end
-	-- The server only places the pack you're holding: equip its tool first.
-	local char, _, hum = character()
-	local tool = nil
-	for _, holder in ipairs({ char, LocalPlayer:FindFirstChild("Backpack") }) do
-		for _, item in ipairs(holder and holder:GetChildren() or {}) do
-			if item:IsA("Tool") and item:GetAttribute("PackId") == pack.Id then
-				tool = item
+	-- Already standing on the plot: if the game refuses a spot, try another
+	-- one right away instead of running off and coming back.
+	local reason = "?"
+	for attempt = 1, 5 do
+		if attempt > 1 then
+			spot = freeSpot(area, pack)
+			if not spot then
+				break
 			end
+			STATE.detail = "Trying another spot (" .. attempt .. "/5)"
 		end
-	end
-	if tool and hum and tool.Parent ~= char then
-		pcall(hum.UnequipTools, hum)
-		pcall(hum.EquipTool, hum, tool)
-		fire("Tools", "RequestEquip", { Equipped = true, Tool = tool })
-		task.wait(0.4)
-	end
-	stopMoving()
-	task.wait(0.15)
-	if not inOwnPlot() then
-		STATE.detail = "Stepping back onto your plot"
-		walkTo(function()
+		local reached = walkTo(function()
 			return spot
-		end, 6, function(root)
+		end, 15, function(root)
 			return inOwnPlot() and flat(root.Position, spot) < 10
 		end)
+		if not reached then
+			STATE.detail = "Walking into your plot before placing"
+			placeBlockedUntil = os.clock() + 2
+			return false
+		end
+		-- The server only places the pack you're holding: equip its tool first.
+		local char, _, hum = character()
+		local tool = nil
+		for _, holder in ipairs({ char, LocalPlayer:FindFirstChild("Backpack") }) do
+			for _, item in ipairs(holder and holder:GetChildren() or {}) do
+				if item:IsA("Tool") and item:GetAttribute("PackId") == pack.Id then
+					tool = item
+				end
+			end
+		end
+		if tool and hum and tool.Parent ~= char then
+			pcall(hum.UnequipTools, hum)
+			pcall(hum.EquipTool, hum, tool)
+			fire("Tools", "RequestEquip", { Equipped = true, Tool = tool })
+			task.wait(0.4)
+		end
 		stopMoving()
 		task.wait(0.15)
+		if not inOwnPlot() then
+			STATE.detail = "Stepping back onto your plot"
+			walkTo(function()
+				return spot
+			end, 6, function(root)
+				return inOwnPlot() and flat(root.Position, spot) < 10
+			end)
+			stopMoving()
+			task.wait(0.15)
+		end
+		local ok, result = invoke("Packs", "PlaceOwned", { PackId = pack.Id, Position = spot })
+		if succeeded(ok, result) then
+			stats.placed += 1
+			placeRefused[pack.Id] = nil
+			STATE.detail = "Placed " .. tostring(pack.PackName or "pack")
+			noteActivity("Placed " .. tostring(pack.PackName) .. " (" .. tostring(pack.Rarity) .. ")")
+			return true
+		end
+		reason = reasonOf(ok, result)
+		STATE.detail = "Place: " .. reason
+		if reason ~= "OVERLAPS_PACK" and reason ~= "NOT_IN_PLOT" then
+			break
+		end
+		task.wait(0.3)
 	end
-	local ok, result = invoke("Packs", "PlaceOwned", { PackId = pack.Id, Position = spot })
-	if succeeded(ok, result) then
-		stats.placed += 1
-		STATE.detail = "Placed " .. tostring(pack.PackName or "pack")
-		noteActivity("Placed " .. tostring(pack.PackName) .. " (" .. tostring(pack.Rarity) .. ")")
-		return true
+	-- Five spots refused (very big merged packs): leave that pack in your
+	-- backpack for 10 minutes instead of stepping off the treadmill for it
+	-- every few seconds.
+	if reason == "OVERLAPS_PACK" then
+		placeRefused[pack.Id] = (placeRefused[pack.Id] or 0) + 1
+		if placeRefused[pack.Id] >= 2 then
+			placeRefused[pack.Id] = 0
+			placeSkip[pack.Id] = os.clock() + 600
+			noteActivity(tostring(pack.PackName or "A pack") .. " doesn't fit on your plot yet (" .. tostring(pack.Weight or "?") .. "kg), trying again in 10 min")
+		end
 	end
-	local reason = reasonOf(ok, result)
-	STATE.detail = "Place: " .. reason
-	-- Standing just off the plot edge: retry soon instead of going off to steal.
-	placeBlockedUntil = os.clock() + ((reason == "NOT_IN_PLOT" or reason == "OVERLAPS_PACK") and 1 or 15)
+	placeBlockedUntil = os.clock() + ((reason == "NOT_IN_PLOT" or reason == "OVERLAPS_PACK") and 2 or 15)
 	return false
 end
 
@@ -4226,7 +4361,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.0"
+STATE.version = "1.5.3"
 
 if running() then
 	elevate()
