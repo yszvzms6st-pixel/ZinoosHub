@@ -48,6 +48,7 @@ local STATE = {
 	_gen = token,
 	autoSteal = true,
 	autoRecover = true,
+	autoDefend = true,
 	stage = STAGE_BEST,
 	autoPlace = true,
 	autoOpen = true,
@@ -149,6 +150,7 @@ local CONFIG_PATH = "Rayfield/Configurations/ZinoosHub/StealAnAnimePack_" .. tos
 local FLAG_KEYS = {
 	AutoSteal = "autoSteal",
 	AutoRecover = "autoRecover",
+	AutoDefend = "autoDefend",
 	AutoPlace = "autoPlace",
 	AutoOpen = "autoOpen",
 	AutoEquipBest = "autoEquipBest",
@@ -968,6 +970,19 @@ local function findDroppedPack(packId)
 				if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent and prompt.Parent:IsA("Attachment") then
 					return prompt, stage
 				end
+			end
+		end
+	end
+	-- Packs taken off a plot aren't in a stage: look everywhere else.
+	for _, item in ipairs(Workspace:GetDescendants()) do
+		if item.Name == "StealPrompt" and item:IsA("ProximityPrompt") and item.Enabled
+			and item.Parent and item.Parent:IsA("Attachment") then
+			local node = item.Parent
+			while node and node ~= Workspace and node:GetAttribute("PackId") == nil do
+				node = node.Parent
+			end
+			if node and node ~= Workspace and node:GetAttribute("PackId") == packId then
+				return item, node.Parent or node
 			end
 		end
 	end
@@ -2223,9 +2238,126 @@ function STATE.claimNow()
 	return stepClaims(true)
 end
 
+-- Defend My Packs: other players can steal the packs growing on your plot.
+-- When someone is carrying one of yours, chase them, swing your bat (the
+-- game's own swing, its normal reach and cooldown) until they drop it, then
+-- grab it back. Only ever goes after a player carrying YOUR pack.
+local defend = { ids = {}, scanned = 0 }
+local function myPackIds()
+	if os.clock() - defend.scanned > 1 then
+		defend.scanned = os.clock()
+		for _, entry in ipairs(placedList()) do
+			if type(entry) == "table" and entry.Id and entry.Kind ~= "Character" then
+				defend.ids[entry.Id] = os.clock()
+			end
+		end
+		for id, seen in pairs(defend.ids) do
+			if os.clock() - seen > 900 then
+				defend.ids[id] = nil
+			end
+		end
+	end
+	return defend.ids
+end
+local function findThief()
+	local stealing = serverData().Stealing
+	if type(stealing) ~= "table" then
+		return nil
+	end
+	local mine = myPackIds()
+	for userId, entry in pairs(stealing) do
+		if tostring(userId) ~= tostring(LocalPlayer.UserId) and type(entry) == "table" and entry.Id and mine[entry.Id] then
+			local thief = Players:GetPlayerByUserId(tonumber(userId) or 0)
+			local root = thief and thief.Character and thief.Character:FindFirstChild("HumanoidRootPart")
+			if root then
+				return thief, entry, tostring(userId)
+			end
+		end
+	end
+	return nil
+end
+local function batTool()
+	local char = character()
+	for _, holder in ipairs({ char, LocalPlayer:FindFirstChild("Backpack") }) do
+		for _, item in ipairs(holder and holder:GetChildren() or {}) do
+			if item:IsA("Tool") and (item:GetAttribute("IsWeapon") or item:GetAttribute("IsBat")) then
+				return item
+			end
+		end
+	end
+	return nil
+end
+local function stepDefend()
+	if STATE.autoDefend ~= true or carrying() then
+		return false
+	end
+	local thief, entry, userId = findThief()
+	if not thief then
+		return false
+	end
+	local name = STATE.streamerMode and "a thief" or thief.DisplayName
+	local packName = tostring(entry.PackName or "pack")
+	noteActivity("Chasing " .. name .. " (stole your " .. packName .. ")")
+	notify("Someone stole your " .. packName, "Chasing them with your bat")
+	leaveTreadmill()
+	local bat = batTool()
+	local char, _, hum = character()
+	if bat and hum and bat.Parent ~= char then
+		pcall(hum.UnequipTools, hum)
+		pcall(hum.EquipTool, hum, bat)
+		fire("Tools", "RequestEquip", { Equipped = true, Tool = bat })
+	end
+	local lastSwing = 0
+	local ends = os.clock() + 30
+	while running() and STATE.autoDefend == true and os.clock() < ends do
+		local stealing = serverData().Stealing
+		local still = type(stealing) == "table" and stealing[userId] or nil
+		if type(still) ~= "table" or still.Id ~= entry.Id then
+			break
+		end
+		local theirRoot = thief.Character and thief.Character:FindFirstChild("HumanoidRootPart")
+		local myChar, root, myHum = character()
+		if not theirRoot or not root then
+			break
+		end
+		STATE.status = "Chasing " .. name .. " · they have your " .. packName
+		fixWalkSpeed(myChar, myHum)
+		steer(root, myHum, theirRoot.Position + theirRoot.AssemblyLinearVelocity * 0.15)
+		bat = bat and bat.Parent == myChar and bat or batTool()
+		if bat and bat.Parent ~= myChar then
+			pcall(myHum.EquipTool, myHum, bat)
+		end
+		if bat and (theirRoot.Position - root.Position).Magnitude <= 11 and os.clock() - lastSwing > 0.65 then
+			lastSwing = os.clock()
+			pcall(bat.Activate, bat)
+		end
+		task.wait(0.05)
+	end
+	stopMoving()
+	local _, _, humNow = character()
+	if humNow then
+		pcall(humNow.UnequipTools, humNow)
+	end
+	local stealing = serverData().Stealing
+	local still = type(stealing) == "table" and stealing[userId] or nil
+	if not (type(still) == "table" and still.Id == entry.Id) then
+		stats.defended = (stats.defended or 0) + 1
+		noteActivity(name .. " dropped your " .. packName .. ", grabbing it back")
+		if STATE.autoRecover == true then
+			STATE.recover = { id = entry.Id, name = packName, untilT = os.clock() + 30, tries = 0 }
+		end
+	else
+		noteActivity(name .. " got away with your " .. packName)
+	end
+	return true
+end
+
 -- Main loop: one job at a time so walking never fights itself.
 local lastSteal = 0
 local function stepMain()
+	if stepDefend() then
+		return
+	end
 	stepOpen()
 	stepMerge()
 	if stepPlace() then
@@ -3430,6 +3562,7 @@ local function installHub()
 	do
 		local stealBox = section(farmTab, "Auto Steal", "package")
 		toggle(stealBox, "Auto Steal", "autoSteal", "Walks to the best pack, steals it and runs it back to your plot. Walked, never teleported")
+		toggle(stealBox, "Defend My Packs", "autoDefend", "If another player steals a pack from your plot, the hub chases them and swings your bat until they drop it, then takes it back. Only goes after players carrying YOUR pack")
 		toggle(stealBox, "Go Back For Dropped Packs", "autoRecover", "If you get knocked down or caught and drop your pack, the hub gets back up and steals it again right away (up to 2 tries)")
 		choice(stealBox, "Stage", "Best for my speed = the highest stage with a pack you can safely reach (rarest pack there), plus packs right by the exit one stage above. The tutorial stage always goes first", STAGE_OPTIONS, function()
 			return STATE.stage
@@ -3718,7 +3851,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.7"
+STATE.version = "1.3.8"
 
 if running() then
 	elevate()
