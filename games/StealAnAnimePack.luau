@@ -420,6 +420,7 @@ if game.PlaceId == DUNGEON_PLACE then
 		autoUlt = true,
 		replay = true,
 		afk = true,
+		treadmill = true,
 		untilFall = hubTrip and ticket.untilFall == true or false,
 		leaveNow = false,
 		runs = 1,
@@ -447,6 +448,25 @@ if game.PlaceId == DUNGEON_PLACE then
 	end
 	local function leave()
 		D.leaveNow = true
+	end
+	-- Dungeon treadmill: the game's own button puts a treadmill next to you
+	-- and you run on it (Speed training) while your team fights. Seen live:
+	-- +5.9B Speed in 6 s. Player attribute DungeonTreadmill is set while on it.
+	local treadmillControl = nil
+	local function treadmillRunning()
+		return LocalPlayer:GetAttribute("DungeonTreadmill") ~= nil
+	end
+	local function toggleTreadmill()
+		if not treadmillControl then
+			local ok, module = pcall(function()
+				return require(LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Client"):WaitForChild("Controllers"):WaitForChild("DungeonTreadmill", 10))
+			end)
+			treadmillControl = ok and type(module) == "table" and module or nil
+		end
+		if treadmillControl and type(treadmillControl.Toggle) == "function" then
+			pcall(treadmillControl.Toggle)
+		end
+		elevate()
 	end
 
 	-- Small window: what's happening and the switches that matter in here.
@@ -527,6 +547,7 @@ if game.PlaceId == DUNGEON_PLACE then
 		toggle("Auto Ult", "Your units use their ult as soon as it's charged", "autoUlt", true)
 		toggle("Auto Replay", "Starts again when your team falls", "replay", false)
 		toggle("AFK Mode", "The game's AFK mode, so you don't get kicked", "afk", true)
+		toggle("Run On Treadmill", "Puts down the game's dungeon treadmill next to you and keeps you running on it (Speed) while your team fights", "treadmill", false)
 		if hubTrip then
 			toggle("Stay Until My Team Falls", "Ignore the timer and keep going until your team falls", "untilFall", false)
 			pcall(function()
@@ -579,9 +600,18 @@ if game.PlaceId == DUNGEON_PLACE then
 
 	task.wait(4)
 	applySwitches()
+	local treadmillAt = 0
 	while running() do
 		task.wait(1)
 		D.bestWave = math.max(D.bestWave, wave())
+		if os.clock() - treadmillAt > 5 then
+			treadmillAt = os.clock()
+			if D.treadmill == treadmillRunning() then
+				-- already as wanted
+			elseif not D.leaveNow then
+				toggleTreadmill()
+			end
+		end
 		if D.leaveNow then
 			break
 		end
@@ -4885,7 +4915,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.4"
+STATE.version = "1.6.5"
 
 if running() then
 	elevate()
