@@ -1863,7 +1863,17 @@ end
 -- Placing, opening, equipping ------------------------------------------------------
 -- The game checks a spot with the pack's footprint box (HatcheryUtil): the
 -- box must sit inside your plot and not touch another growing pack.
+-- Checked exactly like the game's own placement preview: the pack's footprint
+-- box, unturned, must sit inside your plot and not touch a growing pack
+-- (characters on the plot don't block anything). Spots the server still
+-- refuses are remembered for a while and skipped.
+local refusedSpots = {}
 local function spotIsFree(pack, point, area)
+	for _, bad in ipairs(refusedSpots) do
+		if os.clock() < bad.untilT and flat(bad.point, point) < 4 then
+			return false
+		end
+	end
 	local hatch = Extra.Hatchery
 	if pack and hatch and type(hatch.GetPlacementFootprint) == "function" then
 		local ok, free = pcall(function()
@@ -1871,26 +1881,13 @@ local function spotIsFree(pack, point, area)
 			if not footprint then
 				return nil
 			end
-			-- The game's own placement preview checks the box unturned, while the
-			-- placed pack faces the plot's front. For big packs those differ, so
-			-- a spot has to be free both ways (one way only got "OVERLAPS_PACK").
-			local rotations = { CFrame.identity }
-			local plotUtil = Extra.PlotUtil
-			if plotUtil and type(plotUtil.GetPlotByUserId) == "function" and type(plotUtil.GetFrontRotation) == "function" then
-				local info = plotUtil.GetPlotByUserId(LocalPlayer.UserId)
-				local front = info and info.Name and plotUtil.GetFrontRotation(info.Name)
-				if typeof(front) == "CFrame" then
-					rotations[2] = front
-				end
+			local cf, size = hatch.GetPlacementBox(footprint, point, CFrame.identity)
+			-- Only your own growing packs matter (same as the game's preview).
+			if hatch.OverlapsPlacedModels(cf, size, LocalPlayer.UserId) then
+				return false
 			end
-			for _, rotation in ipairs(rotations) do
-				local cf, size = hatch.GetPlacementBox(footprint, point, rotation)
-				if hatch.OverlapsPlacedModels(cf, size, nil) then
-					return false
-				end
-				if type(PlacementUtil.BoundsFitInArea) == "function" and PlacementUtil.BoundsFitInArea(area, cf, size) == false then
-					return false
-				end
+			if type(PlacementUtil.BoundsFitInArea) == "function" and PlacementUtil.BoundsFitInArea(area, cf, size) == false then
+				return false
 			end
 			return true
 		end)
@@ -1903,50 +1900,33 @@ local function spotIsFree(pack, point, area)
 	return not (ok and overlaps)
 end
 
+-- Every free spot on the plot, found with a fine grid over the whole area (a
+-- big pack can fit in only a handful of places; random tries missed them).
+-- Nearest to you first, and not on your treadmill.
 local function freeSpot(area, pack, near)
-	if not PlacementUtil or type(PlacementUtil.RandomPointInArea) ~= "function" then
+	if not area or not area:IsA("BasePart") then
 		return nil
 	end
-	-- Keep clear of your treadmill: walking onto it starts training.
 	local plot = myPlot()
 	local treadmill = plot and plot:FindFirstChild("Treadmil")
 	local box = treadmill and treadmill:FindFirstChild("TreadmilBox", true)
 	local avoid = box and box:IsA("BasePart") and box.Position or nil
-	local found = nil
-	for attempt = 1, 60 do
-		local ok, point = pcall(PlacementUtil.RandomPointInArea, area)
-		if ok and typeof(point) == "Vector3" and avoid and attempt <= 45 and flat(point, avoid) < 16 then
-			ok = false
-		end
-		-- Stay well inside the edges: at high speed you overshoot, and the server
-		-- refuses the place (NOT_IN_PLOT) once you've slid off the plot.
-		if ok and typeof(point) == "Vector3" and attempt <= 50 then
-			local inside = area.CFrame:PointToObjectSpace(point)
-			local margin = math.min(12, area.Size.X / 4, area.Size.Z / 4)
-			if math.abs(inside.X) > area.Size.X / 2 - margin or math.abs(inside.Z) > area.Size.Z / 2 - margin then
-				ok = false
-			end
-		end
-		if ok and typeof(point) == "Vector3" and spotIsFree(pack, point, area) then
-			-- With somewhere to come from, keep looking a little and take the
-			-- free spot nearest to it (less turning at full speed).
-			if not near then
-				return point
-			end
-			found = found or {}
-			found[#found + 1] = point
-			if #found >= 6 then
-				break
+	local half = area.Size / 2
+	local step = 3
+	local best, bestScore = nil, math.huge
+	for x = -half.X, half.X, step do
+		task.wait() -- spread the scan over frames so the game doesn't stutter
+		for z = -half.Z, half.Z, step do
+			local point = area.CFrame:PointToWorldSpace(Vector3.new(x, half.Y, z))
+			if not (avoid and flat(point, avoid) < 12) and spotIsFree(pack, point, area) then
+				local score = near and flat(point, near) or math.random()
+				if score < bestScore then
+					best, bestScore = point, score
+				end
 			end
 		end
 	end
-	if found then
-		table.sort(found, function(a, b)
-			return flat(a, near) < flat(b, near)
-		end)
-		return found[1]
-	end
-	return nil
+	return best
 end
 
 local placeBlockedUntil = 0
@@ -2127,6 +2107,12 @@ local function stepPlace()
 		end
 		reason = reasonOf(ok, result)
 		STATE.detail = "Place: " .. reason
+		if reason == "OVERLAPS_PACK" then
+			refusedSpots[#refusedSpots + 1] = { point = spot, untilT = os.clock() + 300 }
+			if #refusedSpots > 40 then
+				table.remove(refusedSpots, 1)
+			end
+		end
 		if reason ~= "OVERLAPS_PACK" and reason ~= "NOT_IN_PLOT" then
 			break
 		end
@@ -2555,10 +2541,11 @@ end
 -- Merge: two of the same pack in the Mutate Machine make one heavier pack.
 -- The game nags about it and the server takes it from anywhere.
 local mergeAt = 0
--- Merged packs past ~1000 kg are too wide for a plot full of characters (a
--- 1483 kg and a 2778 kg merge kept getting "OVERLAPS_PACK"), so merging
--- stops there: smaller packs place first try.
-local MERGE_MAX_KG = 1000
+-- Bigger packs earn more (game's own formula: 100 kg ~6T/s, 1000 kg ~16T/s,
+-- 2778 kg ~38T/s for the same character), and one merged pack takes less plot
+-- space than the two it came from. Past ~4000 kg its footprint (~30x38 studs)
+-- rarely finds a gap between growing packs, so merging stops there.
+local MERGE_MAX_KG = 4000
 local function stepMerge()
 	if STATE.autoMerge ~= true or os.clock() - mergeAt < 20 then
 		return
@@ -4788,7 +4775,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.0"
+STATE.version = "1.6.1"
 
 if running() then
 	elevate()
