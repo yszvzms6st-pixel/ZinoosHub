@@ -89,7 +89,7 @@ local STATE = {
 	blockInvitePad = true,
 	fpsBoost = false,
 	disable3d = false,
-	hideOnStart = false,
+	hideOnStart = true,
 	streamerMode = false,
 	notifications = true,
 	toggleKey = "RightControl",
@@ -486,6 +486,7 @@ if game.PlaceId == DUNGEON_PLACE then
 					OnlyMobile = false,
 					Enabled = true,
 					Draggable = true,
+					Position = UDim2.new(0.5, 0, 0, 6),
 				},
 			})
 		end)
@@ -542,6 +543,17 @@ if game.PlaceId == DUNGEON_PLACE then
 			})
 		end)
 		pcall(Window.SelectTab, Window, 1)
+		-- Start closed (the Zinoos button at the top opens it). WindUI opens
+		-- itself just after it's made, so close it once it has settled.
+		for _, delay in ipairs({ 0.8, 1.6, 3 }) do
+			task.delay(delay, function()
+				elevate()
+				local frame = Window.UIElements and Window.UIElements.Main
+				if running() and typeof(frame) == "Instance" and frame.Parent and frame:IsA("GuiObject") and frame.Visible then
+					pcall(Window.Close, Window)
+				end
+			end)
+		end
 		elevate()
 		while running() do
 			local left = ""
@@ -3591,6 +3603,7 @@ local function installHub()
 			OnlyMobile = false,
 			Enabled = true,
 			Draggable = true,
+			Position = UDim2.new(0.5, 0, 0, 6),
 		},
 	})
 	elevate()
@@ -4512,7 +4525,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.5"
+STATE.version = "1.5.6"
 
 if running() then
 	elevate()
