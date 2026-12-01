@@ -370,9 +370,11 @@ if game.PlaceId == DUNGEON_PLACE then
 	-- Already inside (the hub got loaded a second time here): carry on with the
 	-- same timer instead of treating it as your own dungeon.
 	local resumed = ticket and ticket.state == "inside" and os.time() - (tonumber(ticket.arrivedAt) or 0) < 3 * 3600
-	if not fresh and not resumed then
-		STATE.status = "In a Dungeon you started (the hub leaves it to you)"
-		return
+	-- A dungeon you went into yourself: the hub still helps (auto battle,
+	-- replay, AFK) but never takes you out on its own.
+	local hubTrip = (fresh or resumed) and true or false
+	if not hubTrip then
+		ticket = nil
 	end
 	local remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
 	local towers = remotes and remotes:WaitForChild("Towers", 30)
@@ -404,49 +406,194 @@ if game.PlaceId == DUNGEON_PLACE then
 		local label = hud and hud:FindFirstChild("wAVE", true)
 		return label and label:IsA("TextLabel") and tonumber(string.match(label.Text, "%d+")) or 0
 	end
-	local untilFall = ticket.untilFall == true
-	local minutes = untilFall and 60 or math.clamp(tonumber(ticket.minutes) or 15, 1, 120)
-	if not resumed then
-		ticket.state = "inside"
-		ticket.arrivedAt = os.time()
-		ticket.gemsBefore = gems()
-		writeTicket(ticket)
+
+	local D = {
+		auto = true,
+		autoUlt = true,
+		replay = true,
+		afk = true,
+		untilFall = hubTrip and ticket.untilFall == true or false,
+		leaveNow = false,
+		runs = 1,
+		bestWave = 0,
+	}
+	STATE.dungeon = D
+	if hubTrip then
+		if not resumed then
+			ticket.state = "inside"
+			ticket.arrivedAt = os.time()
+			ticket.gemsBefore = gems()
+			writeTicket(ticket)
+		end
+		local minutes = D.untilFall and 60 or math.clamp(tonumber(ticket.minutes) or 15, 1, 120)
+		D.endsAt = (tonumber(ticket.arrivedAt) or os.time()) + minutes * 60
+		D.gemsBefore = tonumber(ticket.gemsBefore) or gems()
+		D.bestWave = tonumber(ticket.bestWave) or 0
+	else
+		D.gemsBefore = gems()
 	end
-	local endsAt = (tonumber(ticket.arrivedAt) or os.time()) + minutes * 60
-	local gemsBefore = tonumber(ticket.gemsBefore) or gems()
-	local bestWave = tonumber(ticket.bestWave) or 0
+	local function applySwitches()
+		towerFire("SetAuto", D.auto)
+		towerFire("SetAutoUlt", D.autoUlt)
+		towerFire("SetAfk", D.afk)
+	end
+	local function leave()
+		D.leaveNow = true
+	end
+
+	-- Small window: what's happening and the switches that matter in here.
+	task.spawn(function()
+		elevate()
+		local url = "https://github.com/Footagesus/WindUI/releases/download/1.6.66/main.lua"
+		local caches = type(genv.ZinoosWindUISources) == "table" and genv.ZinoosWindUISources or {}
+		genv.ZinoosWindUISources = caches
+		local source = caches[url]
+		if type(source) ~= "string" or #source < 1000 then
+			local ok, body = pcall(function()
+				return game:HttpGet(url)
+			end)
+			elevate()
+			if not ok or type(body) ~= "string" or #body < 1000 then
+				return
+			end
+			source = body
+			caches[url] = source
+		end
+		local chunk = loadstring(source, "=WindUI")
+		local okLib, WindUI = pcall(chunk or function() end)
+		elevate()
+		if not okLib or type(WindUI) ~= "table" or not running() then
+			return
+		end
+		local okWin, Window = pcall(function()
+			return WindUI:CreateWindow({
+				Title = "Zinoos Hub",
+				Icon = "sparkles",
+				Author = "Steal an Anime Pack · Dungeon",
+				Folder = "ZinoosHub",
+				Size = UDim2.fromOffset(460, 360),
+				Theme = "Dark",
+				Resizable = true,
+				SideBarWidth = 150,
+				HideSearchBar = true,
+				ToggleKey = Enum.KeyCode.RightControl,
+				OpenButton = {
+					Title = "Zinoos Hub",
+					Icon = "sparkles",
+					CornerRadius = UDim.new(1, 0),
+					StrokeThickness = 2,
+					Color = ColorSequence.new(Color3.fromHex("8268FF"), Color3.fromHex("C084FC")),
+					OnlyMobile = false,
+					Enabled = true,
+					Draggable = true,
+				},
+			})
+		end)
+		elevate()
+		if not okWin or type(Window) ~= "table" then
+			return
+		end
+		hubCleanup(function()
+			pcall(Window.Destroy, Window)
+		end)
+		local tab = Window:Tab({ Title = "Dungeon", Icon = "swords" })
+		local status = tab:Paragraph({ Title = "Dungeon", Desc = "Starting..." })
+		local function toggle(title, desc, key, apply)
+			pcall(function()
+				tab:Toggle({
+					Title = title,
+					Desc = desc,
+					Value = D[key],
+					Callback = function(value)
+						elevate()
+						D[key] = value == true
+						if apply then
+							applySwitches()
+						end
+					end,
+				})
+			end)
+		end
+		toggle("Auto Battle", "The game's own Auto: your team walks and fights by itself", "auto", true)
+		toggle("Auto Ult", "Your units use their ult as soon as it's charged", "autoUlt", true)
+		toggle("Auto Replay", "Starts again when your team falls", "replay", false)
+		toggle("AFK Mode", "The game's AFK mode, so you don't get kicked", "afk", true)
+		if hubTrip then
+			toggle("Stay Until My Team Falls", "Ignore the timer and keep going until your team falls", "untilFall", false)
+			pcall(function()
+				tab:Button({
+					Title = "Stay 10 More Minutes",
+					Icon = "clock",
+					Callback = function()
+						D.endsAt = math.max(D.endsAt or os.time(), os.time()) + 600
+					end,
+				})
+			end)
+		end
+		pcall(function()
+			tab:Button({
+				Title = "Leave Dungeon Now",
+				Desc = "Back to the main game, the hub starts stealing again",
+				Icon = "log-out",
+				Callback = function()
+					elevate()
+					leave()
+				end,
+			})
+		end)
+		pcall(Window.SelectTab, Window, 1)
+		elevate()
+		while running() do
+			local left = ""
+			if hubTrip then
+				left = D.untilFall and "until your team falls" or (math.max(0, (D.endsAt or os.time()) - os.time()) // 60 .. " min left")
+			else
+				left = "you started this one, leave whenever you want"
+			end
+			local text = string.format("Wave %d · run %d · best wave %d\n+%d Gems so far\n%s", wave(), D.runs, D.bestWave, math.max(0, gems() - D.gemsBefore), left)
+			pcall(status.SetDesc, status, text)
+			elevate()
+			task.wait(1)
+		end
+	end)
+
 	task.wait(4)
-	-- The game's own Auto battle and Auto Ult, and its AFK mode so you aren't kicked.
-	towerFire("SetAuto", true)
-	towerFire("SetAutoUlt", true)
-	towerFire("SetAfk", true)
-	local runs = 1
-	while running() and os.time() < endsAt do
+	applySwitches()
+	while running() do
 		task.wait(1)
-		bestWave = math.max(bestWave, wave())
+		D.bestWave = math.max(D.bestWave, wave())
+		if D.leaveNow then
+			break
+		end
+		if hubTrip and not D.untilFall and os.time() >= D.endsAt then
+			break
+		end
 		if defeated() then
-			if untilFall or endsAt - os.time() < 45 then
+			if hubTrip and (D.untilFall or (not D.untilFall and D.endsAt - os.time() < 45)) then
 				break
 			end
-			task.wait(2)
-			towerFire("Replay")
-			runs += 1
-			task.wait(4)
-			towerFire("SetAuto", true)
-			towerFire("SetAutoUlt", true)
+			if D.replay then
+				task.wait(2)
+				towerFire("Replay")
+				D.runs += 1
+				task.wait(4)
+				applySwitches()
+			end
 		end
-		STATE.status = string.format("In the Dungeon · wave %d · run %d · %s left", wave(), runs, untilFall and "until your team falls" or (math.max(0, endsAt - os.time()) // 60 .. " min"))
+		STATE.status = string.format("In the Dungeon · wave %d · run %d", wave(), D.runs)
 	end
 	if not running() then
 		return
 	end
-	ticket.state = "done"
-	ticket.leftAt = os.time()
-	ticket.gems = math.max(0, gems() - gemsBefore)
-	ticket.wave = bestWave
-	ticket.runs = runs
-	ticket.reported = false
-	writeTicket(ticket)
+	if hubTrip then
+		ticket.state = "done"
+		ticket.leftAt = os.time()
+		ticket.gems = math.max(0, gems() - D.gemsBefore)
+		ticket.wave = D.bestWave
+		ticket.runs = D.runs
+		ticket.reported = false
+		writeTicket(ticket)
+	end
 	STATE.status = "Leaving the Dungeon"
 	queueHub()
 	while running() do
@@ -4365,7 +4512,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.4"
+STATE.version = "1.5.5"
 
 if running() then
 	elevate()
