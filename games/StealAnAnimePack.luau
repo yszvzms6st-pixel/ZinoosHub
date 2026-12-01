@@ -2050,12 +2050,26 @@ local function freeSpot(area, pack, near)
 	local avoid = box and box:IsA("BasePart") and box.Position or nil
 	local half = area.Size / 2
 	local step = 3
+	-- You have to stand on the spot, and the game only counts you as on your
+	-- plot a little way in from its edge: an edge spot (next to the treadmill)
+	-- left the hub waiting there 12 s for "on your plot" and giving up.
+	local margin = 6
+	local function standable(point)
+		if PlacementUtil and type(PlacementUtil.IsInOwnedPlot) == "function" then
+			local ok, inside = pcall(PlacementUtil.IsInOwnedPlot, LocalPlayer, point)
+			elevate()
+			if ok and inside == false then
+				return false
+			end
+		end
+		return true
+	end
 	local best, bestScore = nil, math.huge
-	for x = -half.X, half.X, step do
+	for x = -half.X + margin, half.X - margin, step do
 		task.wait() -- spread the scan over frames so the game doesn't stutter
-		for z = -half.Z, half.Z, step do
+		for z = -half.Z + margin, half.Z - margin, step do
 			local point = area.CFrame:PointToWorldSpace(Vector3.new(x, half.Y, z))
-			if not (avoid and flat(point, avoid) < 12) and spotIsFree(pack, point, area) then
+			if not (avoid and flat(point, avoid) < 12) and spotIsFree(pack, point, area) and standable(point) then
 				local score = near and flat(point, near) or math.random()
 				if score < bestScore then
 					best, bestScore = point, score
@@ -2128,7 +2142,7 @@ local function stepPlace()
 		walkTo(function()
 			return target
 		end, 12, function(root)
-			return flat(root.Position, target) < 3 and inOwnPlot()
+			return flat(root.Position, target) < 3
 		end)
 		stopMoving()
 		local settle = os.clock()
@@ -4915,7 +4929,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.5"
+STATE.version = "1.6.6"
 
 if running() then
 	elevate()
