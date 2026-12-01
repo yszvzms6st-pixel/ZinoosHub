@@ -1567,11 +1567,29 @@ local function stepSteal()
 		STATE.status = "Going for " .. label .. " (" .. rarity .. ")"
 		STATE.detail = stageKey .. (tutorial and " (tutorial)" or "")
 		leaveTreadmill()
+		-- At full speed the game keeps your momentum: stopping on the pack
+		-- slid you ~100 studs past it and back (it looked like swaying). Let go
+		-- one slide-length early so the slide ends on the pack. The slide
+		-- length is learned from each stop (STATE.glideFactor x your speed).
+		local stopSpeed, stopDir = 0, nil
 		local reached = walkTo(function()
 			return promptPosition(prompt)
 		end, 40, function(root)
 			local spot = promptPosition(prompt)
-			return not prompt.Parent or not prompt.Enabled or (spot ~= nil and (root.Position - spot).Magnitude < 4)
+			if not prompt.Parent or not prompt.Enabled then
+				return true
+			end
+			if not spot then
+				return false
+			end
+			local velocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
+			local glide = velocity.Magnitude * (STATE.glideFactor or 0.3)
+			if flat(root.Position, spot) < math.max(4, glide) then
+				stopSpeed = velocity.Magnitude
+				stopDir = velocity.Magnitude > 1 and velocity.Unit or nil
+				return true
+			end
+			return false
 		end)
 		if not reached or not prompt.Parent or not prompt.Enabled then
 			STATE.status = "That pack got taken, picking another"
@@ -1594,7 +1612,21 @@ local function stepSteal()
 			local _, r = character()
 			return r and Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z).Magnitude or 0
 		end
-		local settleEnds = os.clock() + 3
+		-- Learn the slide: where you came to rest compared with the pack.
+		if stopDir and stopSpeed > 40 then
+			local waitRest = os.clock()
+			while speedNow() > 3 and os.clock() - waitRest < 2 and running() do
+				task.wait(0.05)
+			end
+			local _, restRoot = character()
+			local spotNow = promptPosition(prompt)
+			if restRoot and spotNow then
+				local offset = Vector3.new(restRoot.Position.X - spotNow.X, 0, restRoot.Position.Z - spotNow.Z)
+				local overshoot = offset:Dot(stopDir)
+				STATE.glideFactor = math.clamp((STATE.glideFactor or 0.3) + overshoot / stopSpeed * 0.7, 0.05, 0.8)
+			end
+		end
+		local settleEnds = os.clock() + 4
 		while os.clock() < settleEnds and running() do
 			local char, root, hum = character()
 			local spot = promptPosition(prompt)
@@ -1721,7 +1753,7 @@ local function spotIsFree(pack, point, area)
 	return not (ok and overlaps)
 end
 
-local function freeSpot(area, pack)
+local function freeSpot(area, pack, near)
 	if not PlacementUtil or type(PlacementUtil.RandomPointInArea) ~= "function" then
 		return nil
 	end
@@ -1730,6 +1762,7 @@ local function freeSpot(area, pack)
 	local treadmill = plot and plot:FindFirstChild("Treadmil")
 	local box = treadmill and treadmill:FindFirstChild("TreadmilBox", true)
 	local avoid = box and box:IsA("BasePart") and box.Position or nil
+	local found = nil
 	for attempt = 1, 60 do
 		local ok, point = pcall(PlacementUtil.RandomPointInArea, area)
 		if ok and typeof(point) == "Vector3" and avoid and attempt <= 45 and flat(point, avoid) < 16 then
@@ -1745,8 +1778,23 @@ local function freeSpot(area, pack)
 			end
 		end
 		if ok and typeof(point) == "Vector3" and spotIsFree(pack, point, area) then
-			return point
+			-- With somewhere to come from, keep looking a little and take the
+			-- free spot nearest to it (less turning at full speed).
+			if not near then
+				return point
+			end
+			found = found or {}
+			found[#found + 1] = point
+			if #found >= 6 then
+				break
+			end
 		end
+	end
+	if found then
+		table.sort(found, function(a, b)
+			return flat(a, near) < flat(b, near)
+		end)
+		return found[1]
 	end
 	return nil
 end
@@ -1783,8 +1831,10 @@ local function stepPlace()
 		return false
 	end
 	local pack, spot = nil, nil
+	local _, rootNow = character()
+	local comingFrom = rootNow and rootNow.Position or nil
 	for _, entry in ipairs(candidates) do
-		spot = freeSpot(area, entry)
+		spot = freeSpot(area, entry, comingFrom)
 		if spot then
 			pack = entry
 			break
@@ -1801,9 +1851,22 @@ local function stepPlace()
 	-- Stages are up to ~1,200 studs from home: run back first, with time for it.
 	if not inOwnPlot() then
 		STATE.detail = "Running home to place"
-		runHome(90, function()
-			return inOwnPlot()
+		walkTo(function()
+			return spot
+		end, 90, function(root)
+			local velocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
+			return flat(root.Position, spot) < math.max(10, velocity.Magnitude * (STATE.glideFactor or 0.3))
 		end)
+		do
+			local waitRest = os.clock()
+			while os.clock() - waitRest < 1.5 and running() do
+				local _, r = character()
+				if not r or Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z).Magnitude < 3 then
+					break
+				end
+				task.wait(0.05)
+			end
+		end
 		if not inOwnPlot() then
 			STATE.detail = "Couldn't get home to place, trying again"
 			placeBlockedUntil = os.clock() + 5
@@ -1815,17 +1878,33 @@ local function stepPlace()
 	local reason = "?"
 	for attempt = 1, 5 do
 		if attempt > 1 then
-			spot = freeSpot(area, pack)
+			local _, rootRetry = character()
+			spot = freeSpot(area, pack, rootRetry and rootRetry.Position or nil)
 			if not spot then
 				break
 			end
 			STATE.detail = "Trying another spot (" .. attempt .. "/5)"
 		end
+		-- Let go one slide-length early (same as stealing) so you glide onto
+		-- the spot instead of sliding off the plot and walking back.
 		local reached = walkTo(function()
 			return spot
 		end, 15, function(root)
-			return inOwnPlot() and flat(root.Position, spot) < 10
+			local velocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
+			local glide = velocity.Magnitude * (STATE.glideFactor or 0.3)
+			return flat(root.Position, spot) < math.max(10, glide) and (inOwnPlot() or glide > 10)
 		end)
+		-- Wait for the slide to finish before placing.
+		do
+			local waitRest = os.clock()
+			while os.clock() - waitRest < 1.5 and running() do
+				local _, r = character()
+				if not r or Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z).Magnitude < 3 then
+					break
+				end
+				task.wait(0.05)
+			end
+		end
 		if not reached then
 			STATE.detail = "Walking into your plot before placing"
 			placeBlockedUntil = os.clock() + 2
@@ -4525,7 +4604,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.6"
+STATE.version = "1.5.7"
 
 if running() then
 	elevate()
