@@ -53,6 +53,7 @@ local STATE = {
 	autoQuests = true,
 	completeIndex = true,
 	autoTrails = true,
+	bestTrail = true,
 	autoHatch = true,
 	skipPopups = true,
 	huntWeather = true,
@@ -134,6 +135,7 @@ local FLAG_KEYS = {
 	AutoQuests = "autoQuests",
 	CompleteIndex = "completeIndex",
 	AutoTrails = "autoTrails",
+	BestTrail = "bestTrail",
 	AutoHatch = "autoHatch",
 	SkipPopups = "skipPopups",
 	HuntWeather = "huntWeather",
@@ -734,37 +736,41 @@ STATE.indexMissing = function()
 end
 local trails = { at = 0 }
 local function stepTrails()
-	if STATE.autoTrails ~= true or not AnimalIndex or os.clock() - trails.at < 10 then
+	if (STATE.autoTrails ~= true and STATE.bestTrail ~= true) or not AnimalIndex or os.clock() - trails.at < 10 then
 		return
 	end
 	trails.at = os.clock()
 	local ok, claimable = pcall(AnimalIndex.claimable, LocalPlayer)
 	elevate()
 	for stage, can in pairs(ok and type(claimable) == "table" and claimable or {}) do
-		if can then
+		if can and STATE.autoTrails == true then
 			fire("ClaimTrail", stage)
 			stats.trails += 1
 			noteActivity("Claimed the " .. tostring(AnimalIndex.Trails and AnimalIndex.Trails[stage] or stage) .. " (" .. tostring(stage) .. " Index)")
 			task.wait(0.5)
 		end
 	end
-	-- Wear the best trail if you aren't wearing one (the boosts count either way).
-	if tostring(attr("EquippedTrail") or "") == "" then
-		local okClaimed, claimed = pcall(AnimalIndex.claimed, LocalPlayer)
-		local best, bestPercent = nil, -1
-		local okStages, list = pcall(AnimalIndex.stages)
-		for _, stage in ipairs(okStages and list or {}) do
-			if okClaimed and type(claimed) == "table" and claimed[stage.Name] then
-				local okReward, reward = pcall(AnimalIndex.reward, stage)
-				local percent = okReward and type(reward) == "table" and tonumber(reward.Percent) or 0
-				if percent > bestPercent then
-					best, bestPercent = stage.Name, percent
-				end
+	-- Always wear your best trail: the biggest boost, cash first on a tie.
+	if STATE.bestTrail ~= true then
+		return
+	end
+	local okClaimed, claimed = pcall(AnimalIndex.claimed, LocalPlayer)
+	local best, bestScore, bestName = nil, -1, nil
+	local okStages, list = pcall(AnimalIndex.stages)
+	for _, stage in ipairs(okStages and list or {}) do
+		if okClaimed and type(claimed) == "table" and claimed[stage.Name] then
+			local okReward, reward = pcall(AnimalIndex.reward, stage)
+			local percent = okReward and type(reward) == "table" and tonumber(reward.Percent) or 0
+			local score = percent * 2 + (okReward and type(reward) == "table" and reward.Stat == "Cash" and 1 or 0)
+			if score > bestScore then
+				best, bestScore, bestName = stage.Name, score, okReward and type(reward) == "table" and reward.Name or stage.Name
 			end
 		end
-		if best then
-			fire("EquipTrail", best)
-		end
+	end
+	elevate()
+	if best and tostring(attr("EquippedTrail") or "") ~= best then
+		fire("EquipTrail", best)
+		noteActivity("Wearing your best trail: " .. tostring(bestName))
 	end
 end
 
@@ -2696,7 +2702,8 @@ local function installHub()
 		toggle(huntBox, "Hunt During Weather", "huntWeather", "Hunts nonstop while a weather is on (Golden Sun = half of all catches at least Gold) instead of training")
 		toggle(huntBox, "Auto Quests", "autoQuests", "Hunts what your Bounty Hunter quests ask for first (catch 6 of an animal, different kinds) and claims the rewards: 10 min of money, 10 min of training boost, an egg")
 		toggle(huntBox, "Complete Index", "completeIndex", "Catches each animal your Index is missing once when it's in range. A full stage gives a permanent trail boost")
-		toggle(huntBox, "Auto Claim Trails", "autoTrails", "Claims the trail of every stage you complete (+2% to +10% cash or scope each, they all stack) and wears your best one")
+		toggle(huntBox, "Auto Claim Trails", "autoTrails", "Claims the trail of every Index stage you complete (+2% to +22% cash or scope each, they all stack)")
+		toggle(huntBox, "Auto Equip Best Trail", "bestTrail", "Always wears your best trail from the Index (biggest boost, cash first on a tie)")
 		toggle(huntBox, "Skip Continue Screens", "skipPopups", "Presses on for you on \"CLICK TO CONTINUE\" after a hatch and the \"AWESOME!\" reward card (you still get a second to see them)")
 		toggle(huntBox, "Auto Tutorial", "autoTutorial", "New account? Does the game's tutorial for you (hunt, place, dummy, train, gun)")
 		huntInfo = info(huntBox, "Status", "Starting")
@@ -2959,7 +2966,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.1"
+STATE.version = "1.3.2"
 
 if running() then
 	elevate()
