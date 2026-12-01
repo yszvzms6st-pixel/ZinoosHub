@@ -1033,11 +1033,17 @@ local STAGE_STRETCH = 1
 local STRETCH_REACH = 0.5
 local stretchStages = {}
 local stageLosses = {}
+-- Your own stages are never parked (a Stage 11 pack that sometimes gets
+-- caught is still worth far more than a safe Stage 10 one). Instead each stage
+-- has its own reach: a catch there means only packs nearer its exit for a
+-- while, clean steals win the reach back.
 local function noteStageResult(key, won)
-	local entry = stageLosses[key] or { count = 0, blockedUntil = 0 }
+	local entry = stageLosses[key] or { count = 0, blockedUntil = 0, scale = 1 }
 	stageLosses[key] = entry
+	entry.scale = entry.scale or 1
 	if won then
 		entry.count = 0
+		entry.scale = math.min(1, entry.scale + 0.05)
 		return
 	end
 	entry.count += 1
@@ -1047,12 +1053,9 @@ local function noteStageResult(key, won)
 		noteActivity(key .. " guard caught you, staying on your own stages for 20 min")
 		return
 	end
-	if entry.count >= 2 then
-		entry.count = 0
-		entry.blockedUntil = os.clock() + 300
-		noteActivity(key .. " guard is too fast for now, using a lower stage for 5 min")
-	end
+	entry.scale = math.max(0.6, entry.scale - 0.1)
 end
+STATE.stageLosses = stageLosses
 local function bestStage()
 	local mySpeed = speedStat()
 	local pick = "Stage1"
@@ -1216,7 +1219,8 @@ end
 local function bestPackIn(stageKey, ignoreSafety)
 	local stage = stageFolder(stageKey)
 	local spawned = stage and stage:FindFirstChild("SpawnedPacks")
-	local reach = walkSpeedFor(speedStat()) * STATE.safeSeconds
+	local stageEntry = stageLosses[stageKey]
+	local reach = walkSpeedFor(speedStat()) * STATE.safeSeconds * (stageEntry and stageEntry.scale or 1)
 	local best, bestRank, bestDist = nil, -1, math.huge
 	for _, pack in ipairs(spawned and spawned:GetChildren() or {}) do
 		local prompt = pack:FindFirstChild("StealPrompt", true)
@@ -4361,7 +4365,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.3"
+STATE.version = "1.5.4"
 
 if running() then
 	elevate()
