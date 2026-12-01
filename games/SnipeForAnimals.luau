@@ -826,7 +826,18 @@ do
 				index.missing[name] = nil
 			end
 			stats.kills += 1
-			hunt.lockUntil = os.clock() + ((Herd and tonumber(Herd.KillLock)) or 4)
+			-- The game locks your gun after a catch for as long as its catch
+			-- reveal lasts: 4s for a plain one, up to 12s for big, mutated or
+			-- rare ones. Shots in that time are ignored, so wait it out.
+			local extra = { ... }
+			local lock = (Herd and tonumber(Herd.KillLock)) or 4
+			if Herd and type(Herd.killLockFor) == "function" then
+				local okLock, value = pcall(Herd.killLockFor, false, type(extra[3]) == "table" and #extra[3] or 0, extra[1] == true, tonumber(scale) or 1, type(mutation) == "string" and mutation or nil, extra[4] == true)
+				if okLock and tonumber(value) then
+					lock = math.clamp(tonumber(value) - 0.4, lock, 12)
+				end
+			end
+			hunt.lockUntil = os.clock() + lock
 			local text = tostring(name)
 			if mutation then
 				text = tostring(mutation) .. " " .. text
@@ -2948,7 +2959,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.0"
+STATE.version = "1.3.1"
 
 if running() then
 	elevate()
