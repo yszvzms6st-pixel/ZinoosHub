@@ -49,6 +49,7 @@ local STATE = {
 	autoSteal = true,
 	autoRecover = true,
 	autoDefend = true,
+	showFps = true,
 	dodgeTraps = true,
 	autoTraps = true,
 	stage = STAGE_BEST,
@@ -190,6 +191,7 @@ local FLAG_KEYS = {
 	FpsBoost = "fpsBoost",
 	Disable3d = "disable3d",
 	HideOnStart = "hideOnStart",
+	ShowFps = "showFps",
 	StreamerMode = "streamerMode",
 	Notifications = "notifications",
 }
@@ -1358,6 +1360,10 @@ pcall(function()
 					cf = CFrame.new(table.unpack(saved.cf)),
 					size = Vector3.new(saved.size[1], saved.size[2], saved.size[3]),
 				}
+				if type(saved.hcf) == "table" and #saved.hcf == 12 and type(saved.hsize) == "table" then
+					stageAreas[key].hcf = CFrame.new(table.unpack(saved.hcf))
+					stageAreas[key].hsize = Vector3.new(saved.hsize[1], saved.hsize[2], saved.hsize[3])
+				end
 			end
 		end
 	end
@@ -1369,6 +1375,10 @@ local function saveStageAreas()
 	local out = {}
 	for key, known in pairs(stageAreas) do
 		out[key] = { cf = { known.cf:GetComponents() }, size = { known.size.X, known.size.Y, known.size.Z } }
+		if known.hcf and known.hsize then
+			out[key].hcf = { known.hcf:GetComponents() }
+			out[key].hsize = { known.hsize.X, known.hsize.Y, known.hsize.Z }
+		end
 	end
 	pcall(function()
 		if typeof(makefolder) == "function" then
@@ -1385,16 +1395,26 @@ function stageArea(stage)
 	local area = stage:FindFirstChild("Area")
 	if area and area:IsA("BasePart") then
 		local known = stageAreas[stage.Name]
-		if not known or (known.cf.Position - area.Position).Magnitude > 1 or (known.size - area.Size).Magnitude > 1 then
-			stageAreas[stage.Name] = { cf = area.CFrame, size = area.Size }
+		local hitbox = stage:FindFirstChild("Hitbox")
+		hitbox = hitbox and hitbox:IsA("BasePart") and hitbox or nil
+		if not known or (known.cf.Position - area.Position).Magnitude > 1 or (known.size - area.Size).Magnitude > 1
+			or (hitbox and not known.hcf) then
+			stageAreas[stage.Name] = {
+				cf = area.CFrame,
+				size = area.Size,
+				hcf = hitbox and hitbox.CFrame or (known and known.hcf),
+				hsize = hitbox and hitbox.Size or (known and known.hsize),
+			}
 			saveStageAreas()
 		end
 		return stageAreas[stage.Name]
 	end
-	if stageAreas[stage.Name] then
-		return stageAreas[stage.Name]
+	local cached = stageAreas[stage.Name]
+	if cached and cached.hcf then
+		return cached
 	end
-	if os.clock() - (streamAsked[stage.Name] or 0) > 30 then
+	-- Not seen up close yet (or its hitbox wasn't): ask the game to load it.
+	if os.clock() - (streamAsked[stage.Name] or 0) > (cached and 120 or 30) then
 		streamAsked[stage.Name] = os.clock()
 		local spawned = stage:FindFirstChild("SpawnedPacks")
 		local any = spawned and spawned:FindFirstChildWhichIsA("Model")
@@ -1408,7 +1428,7 @@ function stageArea(stage)
 			end
 		end
 	end
-	return nil
+	return cached
 end
 end
 STATE.stageArea = stageArea
@@ -1433,6 +1453,95 @@ local function exitDistance(stage, spot)
 end
 STATE.exitDistance = exitDistance
 
+-- Escaping a guard (seen live): the Stage 13 guard chased a carried pack
+-- ~1500 studs, through Stages 12 and 11, and caught it just before the gap
+-- between Stages 11 and 10. So from Stage 11 up, touching stage hitboxes act
+-- as one zone and the way out is the home end of that row, not the pack's
+-- own stage edge (below Stage 11 leaving the own stage was enough). And whether you get there first depends on
+-- where the guard is: it was 425 studs away and needed ~1500 studs of
+-- running to catch you, so a pack is only taken when the run out is under
+-- about 2x the guard's distance (scaled by how the stage has gone lately).
+local escape = {}
+function escape.distance(stage, spot)
+	local area = stageArea(stage)
+	local home = homePoint()
+	if not area or not home or not spot then
+		return math.huge
+	end
+	local localHome = area.cf:PointToObjectSpace(home)
+	local half = area.size / 2
+	local axis = (math.abs(localHome.X) - half.X > math.abs(localHome.Z) - half.Z) and area.cf.XVector or area.cf.ZVector
+	local towardHome = ((home - area.cf.Position):Dot(axis) >= 0) and 1 or -1
+	-- Measured: a hitbox reaches ~25 studs past its pack area on the plot
+	-- side and ~95 on the far side (the guard's walk area). Used until the
+	-- real hitbox has loaded once.
+	local function interval(record)
+		local cf = record.hcf or record.cf
+		local size = record.hsize or record.size
+		local center = cf.Position:Dot(axis)
+		local extent = math.abs(cf.XVector:Dot(axis)) * size.X / 2 + math.abs(cf.ZVector:Dot(axis)) * size.Z / 2
+		local lo, hi = center - extent, center + extent
+		if not record.hsize then
+			if towardHome < 0 then
+				lo, hi = lo - 25, hi + 95
+			else
+				lo, hi = lo - 95, hi + 25
+			end
+		end
+		return lo, hi
+	end
+	-- Only the special-guard stages (11 up) chain: from Stages 9-10 a steal
+	-- got away just by leaving the pack's own stage, though those stages touch.
+	local myIndex = tonumber(string.match(stage.Name, "%d+")) or 0
+	local intervals = {}
+	local packs = Workspace:FindFirstChild("Game") and Workspace.Game:FindFirstChild("Packs")
+	for index = (myIndex >= 11 and 11 or 15), 14 do
+		local other = packs and packs:FindFirstChild("Stage" .. index)
+		local record = other and stageArea(other)
+		if record then
+			local lo, hi = interval(record)
+			intervals[#intervals + 1] = { lo = lo, hi = hi }
+		end
+	end
+	local lo, hi = interval(area)
+	local edge = towardHome < 0 and lo or hi
+	for _ = 1, 20 do
+		local moved = false
+		for _, other in ipairs(intervals) do
+			if towardHome < 0 and other.lo < edge - 1 and other.hi >= edge - 25 then
+				edge, moved = other.lo, true
+			elseif towardHome > 0 and other.hi > edge + 1 and other.lo <= edge + 25 then
+				edge, moved = other.hi, true
+			end
+		end
+		if not moved then
+			break
+		end
+	end
+	return math.abs(spot:Dot(axis) - edge)
+end
+function escape.guardDistance(stage, spot)
+	local nearest = math.huge
+	for _, child in ipairs(stage and stage:GetChildren() or {}) do
+		if child.Name == "Enemy" and child:IsA("Model") then
+			local ok, pivot = pcall(child.GetPivot, child)
+			if ok then
+				nearest = math.min(nearest, flat(pivot.Position, spot))
+			end
+		end
+	end
+	local area = stageArea(stage)
+	local stageLength = area and math.max(area.size.X, area.size.Z) or 0
+	if nearest == math.huge then
+		-- Guard not loaded: assume it waits at the far end of the stage.
+		nearest = stageLength / 2
+	end
+	-- A guard off chasing someone else races back home fast (up to 10x), so
+	-- never count it as further away than the length of its stage.
+	return math.min(nearest, stageLength)
+end
+STATE.escape = escape
+
 -- Best safe pack in a stage: highest rarity, then the one nearest the exit.
 local failedPacks = {}
 local function packKey(prompt)
@@ -1446,19 +1555,21 @@ local function packKey(prompt)
 	end
 	return prompt
 end
-local function bestPackIn(stageKey, ignoreSafety)
+local function bestPackIn(stageKey, ignoreSafety, factor)
 	local stage = stageFolder(stageKey)
 	local spawned = stage and stage:FindFirstChild("SpawnedPacks")
 	local stageEntry = stageLosses[stageKey]
-	local reach = walkSpeedFor(speedStat()) * STATE.safeSeconds * (stageEntry and stageEntry.scale or 1)
+	local boldness = (stageEntry and stageEntry.scale or 1) * (STATE.safeSeconds / 1.25) * (factor or 1)
 	local best, bestRank, bestDist = nil, -1, math.huge
 	for _, pack in ipairs(spawned and spawned:GetChildren() or {}) do
 		local prompt = pack:FindFirstChild("StealPrompt", true)
 		if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent and prompt.Parent:IsA("Attachment")
 			and os.clock() >= (failedPacks[packKey(prompt)] or 0)
 			and not (STATE.dodgeTraps == true and traps.near(prompt.Parent.WorldPosition, 2)) then
-			local dist = exitDistance(stage, prompt.Parent.WorldPosition)
-			if ignoreSafety or dist <= reach then
+			local spot = prompt.Parent.WorldPosition
+			local dist = escape.distance(stage, spot)
+			local allowed = escape.guardDistance(stage, spot) * 2 * boldness
+			if ignoreSafety or dist <= allowed then
 				local rank = rarityRank(prompt:GetAttribute("DetailRarity"))
 				if rank > bestRank or (rank == bestRank and dist < bestDist) then
 					best, bestRank, bestDist = prompt, rank, dist
@@ -1675,14 +1786,8 @@ local function stepSteal()
 				local entry = stageLosses[key]
 				local blocked = entry and os.clock() < entry.blockedUntil
 				if info and info.RuntimeEnabled ~= false and not blocked then
-					local candidate, dist = bestPackIn(key)
 					local stretch = index > top
-					if candidate and stretch then
-						local reach = walkSpeedFor(speedStat()) * STATE.safeSeconds * STRETCH_REACH
-						if (tonumber(dist) or math.huge) > reach then
-							candidate = nil
-						end
-					end
+					local candidate, dist = bestPackIn(key, false, stretch and STRETCH_REACH or 1)
 					if candidate then
 						-- Higher stages' packs are worth far more than a rarer pack
 						-- lower down, so stage first, then rarity, then nearest.
@@ -2252,9 +2357,9 @@ local function stepUpgrades()
 	end
 	-- Hatch Luck: your opening luck multiplier = your Luck Machine level. The
 	-- machine takes "One" or "Max" (up to 1000 levels). Uses the game's own
-	-- price and keeps most of your cash for speed upgrades: "Max" only when
-	-- 1000 levels cost at most 20% of your cash, single levels while one costs
-	-- at most 1%.
+	-- price: "Max" whenever 1000 levels cost at most 75% of your cash (the
+	-- next treadmill level costs far more than that, so luck is the better
+	-- buy), single levels while one costs at most 2%.
 	if STATE.autoLuckUpgrade == true and os.clock() - upgradeAt.luck > 10 and LuckMachineConfig
 		and type(LuckMachineConfig.GetPrice) == "function" then
 		upgradeAt.luck = os.clock()
@@ -2262,20 +2367,21 @@ local function stepUpgrades()
 		local wallet = cash()
 		local okPrice, price = pcall(LuckMachineConfig.GetPrice, before)
 		price = okPrice and tonumber(price) or nil
-		if price and price * 1000 <= wallet * 0.2 then
-			local total = 0
+		local total = math.huge
+		if price and price * 1000 <= wallet * 0.75 then
+			total = 0
 			for step = 0, 999 do
 				local okStep, value = pcall(LuckMachineConfig.GetPrice, before + step)
 				total += okStep and tonumber(value) or math.huge
 			end
-			if total <= wallet * 0.2 then
-				invoke("LuckMachine", "Upgrade", "Max")
-			end
-		elseif price and price <= wallet * 0.01 then
+		end
+		if total <= wallet * 0.75 then
+			invoke("LuckMachine", "Upgrade", "Max")
+		elseif price and price <= wallet * 0.02 then
 			for _ = 1, 25 do
 				local level = tonumber(playerData().HatchLuckLevel) or 0
 				local okNext, nextPrice = pcall(LuckMachineConfig.GetPrice, level)
-				if not okNext or not tonumber(nextPrice) or nextPrice > cash() * 0.01 then
+				if not okNext or not tonumber(nextPrice) or nextPrice > cash() * 0.02 then
 					break
 				end
 				local ok, result = invoke("LuckMachine", "Upgrade", "One")
@@ -4641,6 +4747,7 @@ local function installHub()
 			pcall(Window.SetToggleKey, Window, Enum.KeyCode[option])
 		end)
 		toggle(lookBox, "Start Hidden", "hideOnStart", "Opens with the key or the Zinoos button")
+		toggle(lookBox, "Show FPS", "showFps", "A small FPS and ping counter at the top of your screen")
 		toggle(lookBox, "Streamer Mode", "streamerMode", "Hides your username and display name on the hub, the player list and your nametag")
 		toggle(lookBox, "Hub Notifications", "notifications")
 
@@ -4775,7 +4882,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.1"
+STATE.version = "1.6.3"
 
 if running() then
 	elevate()
@@ -4784,6 +4891,85 @@ if running() then
 		warn("[Zinoos hub] " .. tostring(err))
 	end
 end
+
+-- FPS counter: a small "60 FPS · 45 ms" label at the top of the screen,
+-- next to the Zinoos button (Settings > Show FPS).
+task.spawn(function()
+	elevate()
+	local RunService_ = game:GetService("RunService")
+	local Stats = game:GetService("Stats")
+	local gui, label = nil, nil
+	local frames = 0
+	trackConnection(RunService_.RenderStepped:Connect(function()
+		frames += 1
+	end))
+	local function build()
+		local ok, parent = pcall(function()
+			return typeof(gethui) == "function" and gethui() or game:GetService("CoreGui")
+		end)
+		if not ok or not parent then
+			return
+		end
+		gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosFps"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 50
+		label = Instance.new("TextLabel")
+		label.AnchorPoint = Vector2.new(0, 0)
+		label.Position = UDim2.new(0.5, 78, 0, 10)
+		label.Size = UDim2.fromOffset(118, 26)
+		label.BackgroundColor3 = Color3.fromRGB(13, 11, 20)
+		label.BackgroundTransparency = 0.25
+		label.TextColor3 = Color3.fromRGB(245, 247, 251)
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 13
+		label.Text = "-- FPS"
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = label
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromHex("8268FF")
+		stroke.Thickness = 1.5
+		stroke.Parent = label
+		label.Parent = gui
+		gui.Parent = parent
+		hubCleanup(function()
+			pcall(function()
+				gui:Destroy()
+			end)
+		end)
+	end
+	local last = os.clock()
+	while running() do
+		task.wait(0.5)
+		elevate()
+		if STATE.showFps == true then
+			if not gui or not gui.Parent then
+				pcall(build)
+			end
+			local now = os.clock()
+			local fps = frames / math.max(now - last, 0.001)
+			frames, last = 0, now
+			local ping = 0
+			pcall(function()
+				ping = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
+			end)
+			if label then
+				label.Text = string.format("%d FPS · %d ms", math.floor(fps + 0.5), ping)
+				label.TextColor3 = fps >= 45 and Color3.fromRGB(140, 255, 170) or (fps >= 25 and Color3.fromRGB(255, 214, 102) or Color3.fromRGB(255, 110, 110))
+			end
+			if gui then
+				gui.Enabled = true
+			end
+		else
+			frames, last = 0, os.clock()
+			if gui then
+				gui.Enabled = false
+			end
+		end
+	end
+end)
 
 -- New character cards ("Click Anywhere To Continue"): the game closes them on
 -- a click, which never comes while you're AFK. Call the game's own click
