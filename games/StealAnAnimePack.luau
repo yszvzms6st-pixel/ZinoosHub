@@ -574,7 +574,52 @@ do
 		pcall(RunService.UnbindFromRenderStep, RunService, BIND)
 	end)
 end
+-- The Friend Boost pad (workspace.FriendBoost.Hitbox) opens Roblox's Invite
+-- Friends window whenever you step on it, and it sits on the straight line
+-- between the plots and the stages. Every walk and run bends around it: if
+-- the straight line to where you're going passes over the pad, aim for a
+-- point beside it first. Once you're past, the line is clear again.
+local function invitePadDetour(from, target)
+	local folder = Workspace:FindFirstChild("FriendBoost")
+	local pad = folder and folder:FindFirstChild("Hitbox")
+	if not pad or not pad:IsA("BasePart") then
+		return target
+	end
+	local center = Vector3.new(pad.Position.X, 0, pad.Position.Z)
+	local radius = math.max(pad.Size.X, pad.Size.Z) * 0.75 + 5
+	local start = Vector3.new(from.X, 0, from.Z)
+	local goal = Vector3.new(target.X, 0, target.Z)
+	if (start - center).Magnitude <= radius then
+		return target -- already on/next to it: just carry on out
+	end
+	if (goal - center).Magnitude <= radius then
+		-- Never aim at a spot on the pad itself: aim at its edge instead.
+		local away = goal - center
+		away = away.Magnitude > 0.5 and away.Unit or (start - center).Unit
+		local point = center + away * (radius + 4)
+		return Vector3.new(point.X, target.Y, point.Z)
+	end
+	local segment = goal - start
+	local length = segment.Magnitude
+	if length < 1 then
+		return target
+	end
+	local t = math.clamp((center - start):Dot(segment) / (length * length), 0, 1)
+	local closest = start + segment * t
+	if (closest - center).Magnitude >= radius then
+		return target
+	end
+	-- Go round on the side you're already on.
+	local side = Vector3.new(-segment.Z, 0, segment.X).Unit
+	if (start - center):Dot(side) < 0 then
+		side = -side
+	end
+	local point = center + side * (radius + 4)
+	return Vector3.new(point.X, target.Y, point.Z)
+end
+
 local function steer(root, hum, target)
+	target = invitePadDetour(root.Position, target)
 	local offset = Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z)
 	if offset.Magnitude < 0.5 then
 		drive.direction = nil
@@ -3860,7 +3905,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.9"
+STATE.version = "1.4.0"
 
 if running() then
 	elevate()
