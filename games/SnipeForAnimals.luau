@@ -53,6 +53,8 @@ local STATE = {
 	autoQuests = true,
 	completeIndex = true,
 	autoTrails = true,
+	autoHatch = true,
+	skipPopups = true,
 	huntWeather = true,
 	autoEquip = true,
 	autoSell = true,
@@ -132,6 +134,8 @@ local FLAG_KEYS = {
 	AutoQuests = "autoQuests",
 	CompleteIndex = "completeIndex",
 	AutoTrails = "autoTrails",
+	AutoHatch = "autoHatch",
+	SkipPopups = "skipPopups",
 	HuntWeather = "huntWeather",
 	AutoEquip = "autoEquip",
 	AutoSell = "autoSell",
@@ -218,7 +222,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { shots = 0, kills = 0, mutated = 0, sold = 0, bought = 0, claimed = 0, quests = 0, indexed = 0, trails = 0 }
+local stats = { shots = 0, kills = 0, mutated = 0, sold = 0, bought = 0, claimed = 0, quests = 0, indexed = 0, trails = 0, hatched = 0 }
 STATE.stats = stats
 STATE.activity = {}
 local function noteActivity(text)
@@ -1305,7 +1309,10 @@ local function stepCutscene()
 	if prompt and not cutscene.promptAt then
 		cutscene.promptAt = os.clock()
 	end
-	if (cutscene.promptAt and os.clock() - cutscene.promptAt > 1.2) or os.clock() - cutscene.since > 25 then
+	if cutscene.promptAt and os.clock() - cutscene.promptAt > 1.2 and prompt then
+		pcall(prompt.Destroy, prompt)
+		elevate()
+	elseif os.clock() - cutscene.since > 30 then
 		pcall(ShotCutscene.cancel)
 		elevate()
 		cutscene.since, cutscene.promptAt = nil, nil
@@ -1314,8 +1321,152 @@ local function stepCutscene()
 	return true
 end
 
+-- Eggs (the quest reward egg, shop eggs): hold the egg and put it in your pen
+-- to hatch it. A full pen refuses eggs, so the hub lifts your worst pet out
+-- first and puts your best pets back after the hatch.
+local eggs = { at = 0 }
+local function eggList()
+	local list = {}
+	local state = Inventory and Inventory.state
+	for id, count in pairs(type(state) == "table" and type(state.Eggs) == "table" and state.Eggs or {}) do
+		if (tonumber(count) or 0) > 0 then
+			list[#list + 1] = id
+		end
+	end
+	return list
+end
+STATE.eggCount = function()
+	return #eggList()
+end
+local function stepEggs()
+	if STATE.autoHatch ~= true or not Inventory or os.clock() - eggs.at < 20 then
+		return false
+	end
+	local list = eggList()
+	if #list == 0 then
+		return false
+	end
+	eggs.at = os.clock()
+	local farm = myFarm()
+	local area = farm and farm:GetAttribute("Area")
+	local _, root = character()
+	if typeof(area) ~= "CFrame" or not root then
+		return false
+	end
+	leaveScope()
+	leaveTraining()
+	STATE.status = "Hatching your egg"
+	walkTo(Vector3.new(area.Position.X, root.Position.Y, area.Position.Z + 8), 20, function(r)
+		return flat(r.Position, area.Position) < 14
+	end)
+	local result = nil
+	local remote = Remotes:FindFirstChild("EggResult")
+	local conn = remote and remote.OnClientEvent:Connect(function(info)
+		if type(info) == "table" then
+			result = info
+		end
+	end)
+	local function place(id)
+		result = nil
+		if LocalPlayer:GetAttribute("HeldEgg") ~= id then
+			pcall(Inventory.holdEgg, id)
+			elevate()
+			task.wait(0.8)
+		end
+		pcall(Inventory.send, "PlaceEgg", area.Position)
+		elevate()
+		local started = os.clock()
+		while not result and os.clock() - started < 3 do
+			task.wait(0.1)
+		end
+		return result
+	end
+	local placed = 0
+	for _, id in ipairs(list) do
+		local answer = place(id)
+		if answer and answer.Ok == false and tostring(answer.Text):lower():find("full") then
+			-- Lift the worst pet out of the pen to make room.
+			local worst, worstCash = nil, math.huge
+			for _, pet in ipairs(petList()) do
+				if pet.Equipped and (tonumber(pet.Cash) or 0) < worstCash then
+					worst, worstCash = pet, tonumber(pet.Cash) or 0
+				end
+			end
+			if worst then
+				pcall(Inventory.send, "Unequip", worst.Id)
+				elevate()
+				task.wait(1)
+				answer = place(id)
+			end
+		end
+		if not answer or answer.Ok ~= false then
+			placed += 1
+			stats.hatched += 1
+		else
+			noteActivity("Couldn't hatch the egg: " .. tostring(answer.Text))
+			break
+		end
+		task.wait(0.5)
+	end
+	if conn then
+		conn:Disconnect()
+	end
+	if placed > 0 then
+		noteActivity(string.format("Hatched %d egg%s", placed, placed == 1 and "" or "s"))
+		task.wait(6)
+		pcall(Inventory.send, "EquipBest")
+		elevate()
+	end
+	pcall(Inventory.putAway)
+	elevate()
+	return true
+end
+
+-- Pop-ups that wait for you: "CLICK TO CONTINUE" after a hatch and the
+-- "AWESOME!" reward card. The hub gives you a moment to see them, then
+-- presses on for you.
+local popups = { seen = {} }
+local function stepPopups()
+	if STATE.skipPopups ~= true then
+		return
+	end
+	local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if not gui then
+		return
+	end
+	local now = os.clock()
+	local hatch = gui:FindFirstChild("ShopHatch")
+	local line = hatch and hatch:FindFirstChild("PressLine", true)
+	if line then
+		popups.seen[line] = popups.seen[line] or now
+		if now - popups.seen[line] > 1.5 then
+			pcall(line.Destroy, line)
+			popups.seen[line] = nil
+		end
+	end
+	local done = gui:FindFirstChild("PurchaseDone")
+	local awesome = done and done:IsA("ScreenGui") and done.Enabled and done:FindFirstChild("Awesome", true)
+	if awesome and awesome:IsA("GuiButton") and awesome.Visible then
+		popups.seen[awesome] = popups.seen[awesome] or now
+		if now - popups.seen[awesome] > 1.5 then
+			popups.seen[awesome] = nil
+			if typeof(firesignal) == "function" then
+				pcall(firesignal, awesome.Activated)
+			end
+		end
+	end
+	for key in pairs(popups.seen) do
+		if typeof(key) ~= "Instance" or not key.Parent then
+			popups.seen[key] = nil
+		end
+	end
+end
+
 local function stepMain()
 	if stepCutscene() then
+		return
+	end
+	if stepEggs() then
 		return
 	end
 	if stepTutorial() then
@@ -2535,6 +2686,7 @@ local function installHub()
 		toggle(huntBox, "Auto Quests", "autoQuests", "Hunts what your Bounty Hunter quests ask for first (catch 6 of an animal, different kinds) and claims the rewards: 10 min of money, 10 min of training boost, an egg")
 		toggle(huntBox, "Complete Index", "completeIndex", "Catches each animal your Index is missing once when it's in range. A full stage gives a permanent trail boost")
 		toggle(huntBox, "Auto Claim Trails", "autoTrails", "Claims the trail of every stage you complete (+2% to +10% cash or scope each, they all stack) and wears your best one")
+		toggle(huntBox, "Skip Continue Screens", "skipPopups", "Presses on for you on \"CLICK TO CONTINUE\" after a hatch and the \"AWESOME!\" reward card (you still get a second to see them)")
 		toggle(huntBox, "Auto Tutorial", "autoTutorial", "New account? Does the game's tutorial for you (hunt, place, dummy, train, gun)")
 		huntInfo = info(huntBox, "Status", "Starting")
 		questInfo = info(huntBox, "Quests & Index", "Loading")
@@ -2557,6 +2709,7 @@ local function installHub()
 	local petInfo
 	do
 		local petBox = section(petTab, "Your Pen", "paw-print")
+		toggle(petBox, "Auto Hatch Eggs", "autoHatch", "Walks to your pen and hatches your eggs (like the quest reward egg). Makes room in a full pen and puts your best pets back after")
 		toggle(petBox, "Auto Equip Best", "autoEquip", "Puts your best earners in your pen whenever you catch a better one")
 		petInfo = info(petBox, "Pets", "Loading")
 
@@ -2742,7 +2895,7 @@ local function installHub()
 		local lines = {
 			string.format("Shots %d  ·  Caught %d (%d mutated)", stats.shots, stats.kills, stats.mutated),
 			string.format("Sold %d  ·  Bought %d  ·  Claimed %d", stats.sold, stats.bought, stats.claimed),
-			string.format("Quest rewards %d  ·  New Index animals %d  ·  Trails %d", stats.quests, stats.indexed, stats.trails),
+			string.format("Quest rewards %d  ·  New Index animals %d  ·  Trails %d  ·  Eggs hatched %d", stats.quests, stats.indexed, stats.trails, stats.hatched),
 		}
 		local step = STATE.tutorialStep()
 		if step then
@@ -2764,7 +2917,7 @@ local function installHub()
 		end
 		setInfo(huntInfo, tostring(STATE.status or "Waiting") .. left)
 		setInfo(questInfo, STATE.questText() .. string.format("\nIndex: %d animals still to catch", STATE.indexMissing()))
-		setInfo(petInfo, string.format("%d pets (backpack holds 60)  ·  %d in your pen\nPen earns $%s/s", #list, out, shortNumber(income)))
+		setInfo(petInfo, string.format("%d pets  ·  %d in your pen  ·  %d eggs\nPen earns $%s/s", #list, out, STATE.eggCount(), shortNumber(income)))
 		setInfo(shopInfo, "The hub buys the cheapest upgrade it can afford first.\n" .. tostring(STATE.shopText or ""))
 	end
 
@@ -2795,7 +2948,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.2.0"
+STATE.version = "1.3.0"
 
 if running() then
 	elevate()
@@ -2834,6 +2987,7 @@ task.spawn(function()
 		pcall(stepClaims)
 		pcall(stepQuests)
 		pcall(stepTrails)
+		pcall(stepPopups)
 		elevate()
 		task.wait(1)
 	end
@@ -2850,6 +3004,13 @@ end)
 
 pcall(STATE.apply3d)
 pcall(STATE.applyFpsBoost)
+
+-- Offline cash: the game pays it when its window closes; this claims it for you.
+task.delay(8, function()
+	if running() and STATE.autoClaim == true then
+		fire("OfflineEarnings", "claim")
+	end
+end)
 
 -- The game kicks you after 17 minutes idle; this stops that.
 task.spawn(function()
