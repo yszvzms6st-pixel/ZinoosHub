@@ -2376,7 +2376,10 @@ end
 -- Merge: two of the same pack in the Mutate Machine make one heavier pack.
 -- The game nags about it and the server takes it from anywhere.
 local mergeAt = 0
-local MERGE_MAX_KG = 8000
+-- Merged packs past ~1000 kg are too wide for a plot full of characters (a
+-- 1483 kg and a 2778 kg merge kept getting "OVERLAPS_PACK"), so merging
+-- stops there: smaller packs place first try.
+local MERGE_MAX_KG = 1000
 local function stepMerge()
 	if STATE.autoMerge ~= true or os.clock() - mergeAt < 20 then
 		return
@@ -2400,7 +2403,7 @@ local function stepMerge()
 	end
 	for _, group in pairs(groups) do
 		-- Merging adds the weights together and a pack's size grows with its
-		-- weight; past ~8000 kg it no longer fits on a plot, so stop there.
+		-- weight; past MERGE_MAX_KG it stops fitting on a full plot.
 		if group.count >= 2 and (group.weight or 0) <= MERGE_MAX_KG then
 			local ok, result = invoke("Mutate", "MergeAll", group.best.Id)
 			if succeeded(ok, result) then
@@ -4604,7 +4607,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.7"
+STATE.version = "1.5.8"
 
 if running() then
 	elevate()
