@@ -1190,7 +1190,10 @@ local function stepSteal()
 		if stageKey then
 			noteStageResult(stageKey, true)
 		end
-		STATE.safeSeconds = math.min(1.6, STATE.safeSeconds + 0.1)
+		-- Bolder by a little after a clean steal, more careful by more after a
+		-- catch: equal steps settled right at the edge (~30% of steals lost).
+		-- 0.05 up / 0.15 down settles where about 3 in 4 get home.
+		STATE.safeSeconds = math.min(1.6, STATE.safeSeconds + 0.05)
 		recoverTries = 0
 		stats.steals += 1
 		notify("Stole a pack", tostring(STATE.detail))
@@ -1204,7 +1207,7 @@ local function stepSteal()
 	-- it shouldn't make the hub timid on your normal stages. Never drop so low
 	-- that only junk right by the exit is left (it stalled at 0.45 before).
 	if not (stageKey and stretchStages[stageKey]) then
-		STATE.safeSeconds = math.max(0.8, STATE.safeSeconds - 0.1)
+		STATE.safeSeconds = math.max(0.8, STATE.safeSeconds - 0.15)
 	end
 	STATE.status = "Lost the pack on the way home"
 	noteActivity("Lost " .. tostring(carriedName or "a pack") .. " (knocked down or caught)")
@@ -1550,7 +1553,13 @@ local function stepUpgrades()
 		local after = tonumber(playerData().HatchLuckLevel) or 0
 		if after > before then
 			stats.upgrades += 1
-			noteActivity("Hatch Luck " .. before .. " → " .. after .. " (x" .. (after + 1) .. " opening luck)")
+			-- One summary line every 2 minutes instead of one per level.
+			upgradeAt.luckGained = (upgradeAt.luckGained or 0) + (after - before)
+			if os.clock() - (upgradeAt.luckNoted or 0) > 120 then
+				upgradeAt.luckNoted = os.clock()
+				noteActivity("Hatch Luck +" .. upgradeAt.luckGained .. " levels (x" .. (after + 1) .. " opening luck)")
+				upgradeAt.luckGained = 0
+			end
 		end
 	end
 end
@@ -3851,7 +3860,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.8"
+STATE.version = "1.3.9"
 
 if running() then
 	elevate()
