@@ -1848,6 +1848,35 @@ local function stepPlace()
 	end
 	STATE.status = "Placing " .. tostring(pack.PackName or "a pack")
 	leaveTreadmill()
+	-- Last few studs at the game's Slow Mode walk speed: at full speed the
+	-- slide carried you off the back of the plot ("Couldn't get home") and
+	-- the hub went back to the treadmill without placing, over and over.
+	local function creepTo(target)
+		local hadSlow = playerData().SlowMode == true
+		if not hadSlow then
+			STATE.slowByHub = true
+			invoke("Speed", "SetSlowMode", true)
+		end
+		STATE.detail = "Stepping onto the spot"
+		walkTo(function()
+			return target
+		end, 12, function(root)
+			return flat(root.Position, target) < 3 and inOwnPlot()
+		end)
+		stopMoving()
+		local settle = os.clock()
+		while os.clock() - settle < 1 and running() do
+			local _, r = character()
+			if not r or Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z).Magnitude < 2 then
+				break
+			end
+			task.wait(0.05)
+		end
+		if not hadSlow then
+			invoke("Speed", "SetSlowMode", false)
+			STATE.slowByHub = nil
+		end
+	end
 	-- Stages are up to ~1,200 studs from home: run back first, with time for it.
 	if not inOwnPlot() then
 		STATE.detail = "Running home to place"
@@ -1865,6 +1894,12 @@ local function stepPlace()
 					break
 				end
 				task.wait(0.05)
+			end
+		end
+		if not inOwnPlot() then
+			local _, rootHere = character()
+			if rootHere and flat(rootHere.Position, spot) < 250 then
+				creepTo(spot)
 			end
 		end
 		if not inOwnPlot() then
@@ -1928,15 +1963,9 @@ local function stepPlace()
 		end
 		stopMoving()
 		task.wait(0.15)
-		if not inOwnPlot() then
-			STATE.detail = "Stepping back onto your plot"
-			walkTo(function()
-				return spot
-			end, 6, function(root)
-				return inOwnPlot() and flat(root.Position, spot) < 10
-			end)
-			stopMoving()
-			task.wait(0.15)
+		local _, rootNow = character()
+		if not inOwnPlot() or (rootNow and flat(rootNow.Position, spot) > 10) then
+			creepTo(spot)
 		end
 		local ok, result = invoke("Packs", "PlaceOwned", { PackId = pack.Id, Position = spot })
 		if succeeded(ok, result) then
@@ -4607,7 +4636,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.8"
+STATE.version = "1.5.9"
 
 if running() then
 	elevate()
