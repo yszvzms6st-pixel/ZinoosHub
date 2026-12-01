@@ -47,6 +47,7 @@ local STAGE_BEST = "Best for my speed"
 local STATE = {
 	_gen = token,
 	autoSteal = true,
+	autoRecover = true,
 	stage = STAGE_BEST,
 	autoPlace = true,
 	autoOpen = true,
@@ -147,6 +148,7 @@ local CONFIG_PATH = "Rayfield/Configurations/ZinoosHub/StealAnAnimePack_" .. tos
 
 local FLAG_KEYS = {
 	AutoSteal = "autoSteal",
+	AutoRecover = "autoRecover",
 	AutoPlace = "autoPlace",
 	AutoOpen = "autoOpen",
 	AutoEquipBest = "autoEquipBest",
@@ -952,6 +954,26 @@ local function packCount()
 	return #backpack()
 end
 
+-- Knocked down (another player's bat) or caught while carrying: the pack is
+-- dropped right there and can be stolen again like any other. Find it again
+-- by its PackId so the hub goes back for it instead of walking off to train.
+local recoverTries = 0
+local function findDroppedPack(packId)
+	local packs = Workspace:FindFirstChild("Game") and Workspace.Game:FindFirstChild("Packs")
+	for _, stage in ipairs(packs and packs:GetChildren() or {}) do
+		local spawned = stage:FindFirstChild("SpawnedPacks")
+		for _, model in ipairs(spawned and spawned:GetChildren() or {}) do
+			if model:GetAttribute("PackId") == packId then
+				local prompt = model:FindFirstChild("StealPrompt", true)
+				if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent and prompt.Parent:IsA("Attachment") then
+					return prompt, stage
+				end
+			end
+		end
+	end
+	return nil
+end
+
 local function stepSteal()
 	if STATE.autoSteal ~= true or not running() then
 		return false
@@ -967,7 +989,67 @@ local function stepSteal()
 		local tutorial
 		stageKey, tutorial = targetStage()
 		local prompt = nil
-		if not tutorial and STATE.stage == STAGE_BEST then
+		local recover = STATE.recover
+		STATE.recover = nil
+		if recover and os.clock() < recover.untilT then
+			-- Wait until you're back on your feet.
+			local getUp = os.clock()
+			while os.clock() - getUp < 5 and running() do
+				local char = character()
+				if not char or not (char:GetAttribute("Ragdolled") or char:GetAttribute("TrapImmobilized")) then
+					break
+				end
+				STATE.status = "Knocked down, getting back up"
+				task.wait(0.2)
+			end
+			local found, stage = findDroppedPack(recover.id)
+			local _, root = character()
+			if found and root then
+				local spot = promptPosition(found)
+				local reach = walkSpeedFor(speedStat()) * math.max(STATE.safeSeconds, 1) * 1.25
+				-- Dropped outside the stage (on the way home): no guard there.
+				local area = stage:FindFirstChild("Area")
+				local inside = false
+				if spot and area and area:IsA("BasePart") then
+					local localSpot = area.CFrame:PointToObjectSpace(spot)
+					inside = math.abs(localSpot.X) <= area.Size.X / 2 and math.abs(localSpot.Z) <= area.Size.Z / 2
+				end
+				-- Inside the stage the guards are already on alert: don't go back
+				-- into a stage blocked as too tough, and wait (up to 8 s) for every
+				-- guard to be well away from the pack before going in.
+				local blockedEntry = stageLosses[stage.Name]
+				local stageBlocked = blockedEntry and os.clock() < blockedEntry.blockedUntil
+				local guardsClear = true
+				if inside and spot then
+					local waitEnds = os.clock() + 8
+					repeat
+						guardsClear = true
+						for _, guard in ipairs(stage:GetChildren()) do
+							if guard.Name == "Enemy" and guard:IsA("Model") then
+								local okPivot, pivot = pcall(guard.GetPivot, guard)
+								if okPivot and flat(pivot.Position, spot) < 260 then
+									guardsClear = false
+								end
+							end
+						end
+						if not guardsClear then
+							STATE.status = "Waiting for the guard to walk off before grabbing the pack back"
+							task.wait(0.5)
+						end
+					until guardsClear or os.clock() > waitEnds or not running()
+				end
+				if inside and (stageBlocked or not guardsClear) then
+					noteActivity("Left the dropped " .. tostring(recover.name or "pack") .. " (guard too close)")
+				elseif spot and flat(root.Position, spot) < 700 and (not inside or exitDistance(stage, spot) <= reach) then
+					prompt, stageKey = found, stage.Name
+					recoverTries = recover.tries
+					noteActivity("Going back for the dropped " .. tostring(recover.name or "pack"))
+				end
+			end
+		end
+		if prompt then
+			-- going back for the dropped pack
+		elseif not tutorial and STATE.stage == STAGE_BEST then
 			-- A stage's "recommended speed" is only a guide: what matters is
 			-- getting back out before the guard catches you, which bestPackIn
 			-- already checks (distance to the exit vs your speed). So look at
@@ -1076,6 +1158,9 @@ local function stepSteal()
 		end
 		STATE.status = "Running " .. label .. " home"
 	end
+	local carried = carrying()
+	local carriedId = type(carried) == "table" and carried.Id or nil
+	local carriedName = type(carried) == "table" and carried.PackName or nil
 	local before = packCount()
 	runHome(20, function()
 		return packCount() > before or not carrying()
@@ -1091,6 +1176,7 @@ local function stepSteal()
 			noteStageResult(stageKey, true)
 		end
 		STATE.safeSeconds = math.min(1.6, STATE.safeSeconds + 0.1)
+		recoverTries = 0
 		stats.steals += 1
 		notify("Stole a pack", tostring(STATE.detail))
 		return true
@@ -1106,7 +1192,11 @@ local function stepSteal()
 		STATE.safeSeconds = math.max(0.8, STATE.safeSeconds - 0.1)
 	end
 	STATE.status = "Lost the pack on the way home"
-	noteActivity("Lost a pack (the guard got you)")
+	noteActivity("Lost " .. tostring(carriedName or "a pack") .. " (knocked down or caught)")
+	if carriedId and STATE.autoRecover == true and (recoverTries or 0) < 2 then
+		STATE.recover = { id = carriedId, name = carriedName, untilT = os.clock() + 30, tries = (recoverTries or 0) + 1 }
+	end
+	recoverTries = 0
 	return false
 end
 
@@ -2167,8 +2257,9 @@ local function stepMain()
 		end
 	end
 	local backlog = waiting >= 6 and STATE.autoTrain == true and tutorialStage() == nil
-	local stealDue = STATE.autoSteal == true and not backlog
-		and (STATE.autoTrain ~= true or os.clock() - lastSteal >= trainFor or tutorialStage() ~= nil)
+	local recovering = STATE.recover ~= nil and os.clock() < STATE.recover.untilT
+	local stealDue = STATE.autoSteal == true and (recovering or (not backlog
+		and (STATE.autoTrain ~= true or os.clock() - lastSteal >= trainFor or tutorialStage() ~= nil)))
 	if stealDue then
 		lastSteal = os.clock()
 		stepSteal()
@@ -3339,6 +3430,7 @@ local function installHub()
 	do
 		local stealBox = section(farmTab, "Auto Steal", "package")
 		toggle(stealBox, "Auto Steal", "autoSteal", "Walks to the best pack, steals it and runs it back to your plot. Walked, never teleported")
+		toggle(stealBox, "Go Back For Dropped Packs", "autoRecover", "If you get knocked down or caught and drop your pack, the hub gets back up and steals it again right away (up to 2 tries)")
 		choice(stealBox, "Stage", "Best for my speed = the highest stage with a pack you can safely reach (rarest pack there), plus packs right by the exit one stage above. The tutorial stage always goes first", STAGE_OPTIONS, function()
 			return STATE.stage
 		end, function(option)
@@ -3626,7 +3718,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.6"
+STATE.version = "1.3.7"
 
 if running() then
 	elevate()
