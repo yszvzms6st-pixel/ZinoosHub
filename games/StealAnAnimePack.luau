@@ -49,6 +49,8 @@ local STATE = {
 	autoSteal = true,
 	autoRecover = true,
 	autoDefend = true,
+	dodgeTraps = true,
+	autoTraps = true,
 	stage = STAGE_BEST,
 	autoPlace = true,
 	autoOpen = true,
@@ -175,6 +177,8 @@ local FLAG_KEYS = {
 	AutoGrades = "autoGrades",
 	AutoTraits = "autoTraits",
 	AutoTowers = "autoTowers",
+	DodgeTraps = "dodgeTraps",
+	AutoTraps = "autoTraps",
 	AutoDungeon = "autoDungeon",
 	AutoPotions = "autoPotions",
 	AutoCodes = "autoCodes",
@@ -926,6 +930,72 @@ local function invitePadDetour(from, target)
 	return Vector3.new(point.X, target.Y, point.Z)
 end
 
+-- Traps (workspace.Game.PlayerTraps): players drop them inside the stages
+-- (never on plots or the road, those are safe zones); stepping on one
+-- freezes you 7 s, long enough for a guard to catch you. Every walk bends
+-- around active traps, and packs lying on one are skipped.
+local traps = {}
+function traps.list()
+	local game_ = Workspace:FindFirstChild("Game")
+	local folder = game_ and game_:FindFirstChild("PlayerTraps")
+	local out = {}
+	for _, model in ipairs(folder and folder:GetChildren() or {}) do
+		if model:IsA("Model") and model:GetAttribute("TrapActive") == true then
+			local hitbox = model:FindFirstChild("Hitbox")
+			local okPivot, pivot = pcall(model.GetPivot, model)
+			if okPivot then
+				local size = hitbox and hitbox:IsA("BasePart") and math.max(hitbox.Size.X, hitbox.Size.Z) or 6
+				out[#out + 1] = {
+					model = model,
+					center = Vector3.new(pivot.Position.X, 0, pivot.Position.Z),
+					radius = size / 2 + 4,
+					mine = model:GetAttribute("OwnerUserId") == LocalPlayer.UserId,
+				}
+			end
+		end
+	end
+	return out
+end
+function traps.near(point, extra)
+	for _, trap in ipairs(traps.list()) do
+		if (Vector3.new(point.X, 0, point.Z) - trap.center).Magnitude <= trap.radius + (extra or 0) then
+			return trap
+		end
+	end
+	return nil
+end
+function traps.detour(from, target)
+	if STATE.dodgeTraps ~= true then
+		return target
+	end
+	local start = Vector3.new(from.X, 0, from.Z)
+	local goal = Vector3.new(target.X, 0, target.Z)
+	local segment = goal - start
+	local length = segment.Magnitude
+	if length < 1 then
+		return target
+	end
+	local nearest, nearestT = nil, math.huge
+	for _, trap in ipairs(traps.list()) do
+		if (start - trap.center).Magnitude > trap.radius and (goal - trap.center).Magnitude > trap.radius then
+			local t = math.clamp((trap.center - start):Dot(segment) / (length * length), 0, 1)
+			if (start + segment * t - trap.center).Magnitude < trap.radius and t < nearestT then
+				nearest, nearestT = trap, t
+			end
+		end
+	end
+	if not nearest then
+		return target
+	end
+	local side = Vector3.new(-segment.Z, 0, segment.X).Unit
+	if (start - nearest.center):Dot(side) < 0 then
+		side = -side
+	end
+	local point = nearest.center + side * (nearest.radius + 3)
+	return Vector3.new(point.X, target.Y, point.Z)
+end
+STATE.traps = traps
+
 -- The plots sit in a column and the stages in a line along one road. Rock
 -- walls stand between the top/bottom plots and the stages, so going straight
 -- from a corner plot runs into a wall. Every trip between the plots and the
@@ -953,6 +1023,7 @@ local function steer(root, hum, target)
 		end
 	end
 	target = invitePadDetour(root.Position, target)
+	target = traps.detour(root.Position, target)
 	local offset = Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z)
 	if offset.Magnitude < 0.5 then
 		drive.direction = nil
@@ -1384,7 +1455,8 @@ local function bestPackIn(stageKey, ignoreSafety)
 	for _, pack in ipairs(spawned and spawned:GetChildren() or {}) do
 		local prompt = pack:FindFirstChild("StealPrompt", true)
 		if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent and prompt.Parent:IsA("Attachment")
-			and os.clock() >= (failedPacks[packKey(prompt)] or 0) then
+			and os.clock() >= (failedPacks[packKey(prompt)] or 0)
+			and not (STATE.dodgeTraps == true and traps.near(prompt.Parent.WorldPosition, 2)) then
 			local dist = exitDistance(stage, prompt.Parent.WorldPosition)
 			if ignoreSafety or dist <= reach then
 				local rank = rarityRank(prompt:GetAttribute("DetailRarity"))
@@ -1443,6 +1515,73 @@ local function findDroppedPack(packId)
 		end
 	end
 	return nil
+end
+
+-- Where a trap goes: just inside the stage's exit edge (the side facing
+-- the plots), across from the pack you're going for. Not near another of
+-- your traps, and never in the safe zone (the game refuses those).
+function traps.placeOnWay(stageKey, packSpot)
+	local area = stageArea(stageFolder(stageKey))
+	local home = homePoint()
+	if not area or not home or not packSpot then
+		return
+	end
+	local half = area.size / 2
+	local localHome = area.cf:PointToObjectSpace(home)
+	local localPack = area.cf:PointToObjectSpace(packSpot)
+	local localPoint
+	if math.abs(localHome.X) - half.X > math.abs(localHome.Z) - half.Z then
+		local edge = (localHome.X >= 0 and 1 or -1) * math.max(0, half.X - 10)
+		localPoint = Vector3.new(edge, localPack.Y, math.clamp(localPack.Z, -half.Z + 6, half.Z - 6))
+	else
+		local edge = (localHome.Z >= 0 and 1 or -1) * math.max(0, half.Z - 10)
+		localPoint = Vector3.new(math.clamp(localPack.X, -half.X + 6, half.X - 6), localPack.Y, edge)
+	end
+	local spot = area.cf:PointToWorldSpace(localPoint)
+	for _, trap in ipairs(traps.list()) do
+		if (Vector3.new(spot.X, 0, spot.Z) - trap.center).Magnitude < (trap.mine and 40 or trap.radius + 6) then
+			return
+		end
+	end
+	STATE.detail = "Setting a trap at the " .. stageKey .. " exit"
+	local reached = walkTo(function()
+		return spot
+	end, 20, function(root)
+		local velocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
+		return flat(root.Position, spot) < math.max(6, velocity.Magnitude * (STATE.glideFactor or 0.3))
+	end)
+	stopMoving()
+	if not reached then
+		return
+	end
+	local char, _, hum = character()
+	local tool = nil
+	for _, holder in ipairs({ char, LocalPlayer:FindFirstChild("Backpack") }) do
+		for _, item in ipairs(holder and holder:GetChildren() or {}) do
+			if item:IsA("Tool") and item:GetAttribute("IsTrap") == true then
+				tool = item
+			end
+		end
+	end
+	if not tool or not hum then
+		return
+	end
+	local before = tonumber(LocalPlayer:GetAttribute("TrapCount")) or 0
+	if tool.Parent ~= char then
+		pcall(hum.EquipTool, hum, tool)
+		task.wait(0.4)
+	end
+	-- The game's own trap button: its Activated handler sends Trap.Place.
+	pcall(tool.Activate, tool)
+	local waited = os.clock()
+	while (tonumber(LocalPlayer:GetAttribute("TrapCount")) or 0) >= before and os.clock() - waited < 1.5 and running() do
+		task.wait(0.1)
+	end
+	pcall(hum.UnequipTools, hum)
+	if (tonumber(LocalPlayer:GetAttribute("TrapCount")) or 0) < before then
+		stats.traps = (stats.traps or 0) + 1
+		noteActivity("Set a trap at the " .. stageKey .. " exit")
+	end
 end
 
 local function stepSteal()
@@ -1567,6 +1706,11 @@ local function stepSteal()
 		STATE.status = "Going for " .. label .. " (" .. rarity .. ")"
 		STATE.detail = stageKey .. (tutorial and " (tutorial)" or "")
 		leaveTreadmill()
+		-- Auto Traps: on the way in, drop one of your traps just inside this
+		-- stage's exit, where other thieves run out with their packs.
+		if STATE.autoTraps == true and not tutorial and (tonumber(LocalPlayer:GetAttribute("TrapCount")) or 0) > 0 then
+			pcall(traps.placeOnWay, stageKey, promptPosition(prompt))
+		end
 		-- At full speed the game keeps your momentum: stopping on the pack
 		-- slid you ~100 studs past it and back (it looked like swaying). Let go
 		-- one slide-length early so the slide ends on the pack. The slide
@@ -1646,6 +1790,12 @@ local function stepSteal()
 			task.wait(0.05)
 		end
 		stopMoving()
+		-- The game switches every prompt off while a cinematic plays and back
+		-- on after. Two cinematics at once (rare pulls opening back to back)
+		-- leave them off for good, and then no steal works, by hand or hub.
+		pcall(function()
+			game:GetService("ProximityPromptService").Enabled = true
+		end)
 		pcall(prompt.InputHoldBegin, prompt)
 		task.wait(1.7)
 		pcall(prompt.InputHoldEnd, prompt)
@@ -4330,6 +4480,8 @@ local function installHub()
 	do
 		local stealBox = section(farmTab, "Auto Steal", "package")
 		toggle(stealBox, "Auto Steal", "autoSteal", "Walks to the best pack, steals it and runs it back to your plot. Walked, never teleported")
+		toggle(stealBox, "Dodge Traps", "dodgeTraps", "Walks around traps other players dropped on the stages (one freezes you 7 s, long enough for the guard to catch you) and skips packs lying on one")
+		toggle(stealBox, "Auto Traps", "autoTraps", "Drops your traps just inside the exit of the stage you steal from, where other thieves run out. Traps only work on stages, not on plots or the road")
 		toggle(stealBox, "Defend My Packs", "autoDefend", "If another player steals a pack from your plot, the hub chases them and swings your bat until they drop it, then takes it back. Only goes after players carrying YOUR pack")
 		toggle(stealBox, "Go Back For Dropped Packs", "autoRecover", "If you get knocked down or caught and drop your pack, the hub gets back up and steals it again right away (up to 2 tries)")
 		choice(stealBox, "Stage", "Best for my speed = the highest stage with a pack you can safely reach (rarest pack there), plus packs right by the exit one stage above. The tutorial stage always goes first", STAGE_OPTIONS, function()
@@ -4636,7 +4788,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.9"
+STATE.version = "1.6.0"
 
 if running() then
 	elevate()
@@ -4673,8 +4825,22 @@ task.spawn(function()
 		end
 		return handler
 	end
+	local promptsOffSince = nil
 	while running() do
 		task.wait(1)
+		-- Prompts stuck off (see the steal code): turn them back on once no
+		-- cinematic has kept them off for 8 seconds.
+		pcall(function()
+			local service = game:GetService("ProximityPromptService")
+			if service.Enabled then
+				promptsOffSince = nil
+			elseif not promptsOffSince then
+				promptsOffSince = os.clock()
+			elseif os.clock() - promptsOffSince > 8 then
+				service.Enabled = true
+				promptsOffSince = nil
+			end
+		end)
 		if STATE.skipDiscover == true then
 			pcall(function()
 				local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
