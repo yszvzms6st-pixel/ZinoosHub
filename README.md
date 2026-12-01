@@ -10,6 +10,7 @@ Client automation for Roblox. One loadstring works in every supported game:
 | **Climb For Animals Eggs** (Game ID `10765490774`) | `games/ClimbAnimals.luau` |
 | **Throw Food For Animals** (Game ID `10766972131`) | `games/ThrowFoodAnimals.luau` |
 | **Ant Evolution** (Game ID `10773487349`) | `games/AntEvolution.luau` |
+| **Snipe For Animals** (Game ID `10776692342`) | `games/SnipeForAnimals.luau` |
 
 ## Load it
 

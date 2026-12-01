@@ -14,6 +14,7 @@ local GAMES = {
 	{ name = "Ant Evolution", file = "AntEvolution.luau", gameId = 10773487349 },
 	{ name = "Fish for Secret Animals", file = "FishSecretAnimals.luau", gameId = 10774303559 },
 	{ name = "Barber Empire", file = "BarberEmpire.luau", gameId = 10773971368 },
+	{ name = "Snipe For Animals", file = "SnipeForAnimals.luau", gameId = 10776692342 },
 	{ name = "Steal an Anime Pack", file = "StealAnAnimePack.luau", gameId = 10701622575 },
 }
 

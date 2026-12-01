@@ -1,0 +1,2509 @@
+-- Zinoos hub for Snipe For Animals.
+-- Same WindUI window as the other Zinoos games. It hunts the best animal in your
+-- range from the shooting line, trains your scope on your dummy in turns, puts
+-- your best pets in your pen, sells spare ones, buys dummies, farm levels and
+-- guns, finishes the tutorial and claims the free rewards.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+if game.GameId ~= 10776692342 then
+	warn("[Zinoos hub] This only runs in Snipe For Animals")
+	return
+end
+
+local function elevate()
+	if typeof(setthreadidentity) == "function" then
+		pcall(setthreadidentity, 8)
+	end
+end
+elevate()
+
+local LocalPlayer = Players.LocalPlayer
+local genv = getgenv()
+
+-- One copy at a time: a new run stops the old one first.
+if typeof(genv.ZinoosSnipeStop) == "function" then
+	pcall(genv.ZinoosSnipeStop)
+	elevate()
+end
+genv.ZinoosSnipeGen = (typeof(genv.ZinoosSnipeGen) == "number" and genv.ZinoosSnipeGen or 0) + 1
+local token = genv.ZinoosSnipeGen
+local function running()
+	return genv.ZinoosSnipeGen == token
+end
+
+local STATE = {
+	_gen = token,
+	autoHunt = true,
+	autoTrain = true,
+	trainBoost = true,
+	huntMinutes = 4,
+	trainMinutes = 4,
+	autoTutorial = true,
+	autoEquip = true,
+	autoSell = true,
+	sellAt = 45,
+	sellKeep = "Never sell Legendary+",
+	keepMutated = true,
+	autoDummy = true,
+	autoFarm = true,
+	autoGuns = true,
+	autoClaim = true,
+	showFps = true,
+	walkSpeed = false,
+	speed = 32,
+	antiAfk = true,
+	autoReconnect = false,
+	noPausePopup = true,
+	fpsBoost = false,
+	disable3d = false,
+	hideOnStart = true,
+	streamerMode = false,
+	notifications = true,
+	toggleKey = "RightControl",
+	hubSize = "Compact",
+	windTheme = "Zinoos",
+	toggleControls = {},
+	status = "Starting",
+	detail = "",
+}
+genv.ZinoosSnipeState = STATE
+
+-- This account is the hub owner; the menu shows an Admin tag only for them.
+STATE.adminIds = {
+	[9346336323] = true,
+}
+STATE.admin = STATE.adminIds[LocalPlayer.UserId] == true
+
+local runtime = { connections = {}, cleanups = {} }
+local function trackConnection(connection)
+	table.insert(runtime.connections, connection)
+	return connection
+end
+local function hubCleanup(fn)
+	table.insert(runtime.cleanups, fn)
+end
+
+local function shutdownHub()
+	if genv.ZinoosSnipeGen == token then
+		genv.ZinoosSnipeGen = token + 1
+	end
+	STATE._unloaded = true
+	STATE.walkSpeed = false
+	STATE.noPausePopup = false
+	for _, connection in ipairs(runtime.connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(runtime.connections)
+	for index = #runtime.cleanups, 1, -1 do
+		pcall(runtime.cleanups[index])
+		runtime.cleanups[index] = nil
+	end
+end
+genv.ZinoosSnipeStop = shutdownHub
+local function unloadHub()
+	shutdownHub()
+end
+
+local CONFIG_PATH = "Rayfield/Configurations/ZinoosHub/SnipeForAnimals_" .. tostring(LocalPlayer.UserId) .. ".rfld"
+
+local FLAG_KEYS = {
+	AutoHunt = "autoHunt",
+	AutoTrain = "autoTrain",
+	TrainBoost = "trainBoost",
+	AutoTutorial = "autoTutorial",
+	AutoEquip = "autoEquip",
+	AutoSell = "autoSell",
+	KeepMutated = "keepMutated",
+	AutoDummy = "autoDummy",
+	AutoFarm = "autoFarm",
+	AutoGuns = "autoGuns",
+	AutoClaim = "autoClaim",
+	ShowFps = "showFps",
+	WalkSpeed = "walkSpeed",
+	AntiAfk = "antiAfk",
+	AutoReconnect = "autoReconnect",
+	NoPausePopup = "noPausePopup",
+	FpsBoost = "fpsBoost",
+	Disable3d = "disable3d",
+	HideOnStart = "hideOnStart",
+	StreamerMode = "streamerMode",
+	Notifications = "notifications",
+}
+
+local MINUTE_OPTIONS = { "2", "4", "6", "10", "15" }
+local SELL_AT_OPTIONS = { "30", "45", "55" }
+local SELL_KEEP_OPTIONS = { "Never sell Epic+", "Never sell Legendary+", "Never sell Mythic+", "Sell anything spare" }
+local SPEED_OPTIONS = { "16", "24", "32", "50", "75", "100" }
+local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
+local CHOICES = {
+	HuntMinutes = { key = "huntMinutes", options = MINUTE_OPTIONS, number = true },
+	TrainMinutes = { key = "trainMinutes", options = MINUTE_OPTIONS, number = true },
+	SellAt = { key = "sellAt", options = SELL_AT_OPTIONS, number = true },
+	SellKeep = { key = "sellKeep", options = SELL_KEEP_OPTIONS },
+	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
+	WindTheme = { key = "windTheme" },
+	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
+}
+
+local function loadSaved()
+	if typeof(readfile) ~= "function" or typeof(isfile) ~= "function" or not isfile(CONFIG_PATH) then
+		return
+	end
+	local ok, saved = pcall(function()
+		return HttpService:JSONDecode(readfile(CONFIG_PATH))
+	end)
+	if not ok or type(saved) ~= "table" then
+		return
+	end
+	for flag, key in pairs(FLAG_KEYS) do
+		if type(saved[flag]) == "boolean" then
+			STATE[key] = saved[flag]
+		end
+	end
+	if type(saved.Speed) == "number" then
+		STATE.speed = math.clamp(saved.Speed, 16, 100)
+	end
+	for flag, choice in pairs(CHOICES) do
+		local value = saved[flag]
+		if type(value) == "string" and (not choice.options or table.find(choice.options, value)) then
+			STATE[choice.key] = choice.number and tonumber(value) or value
+		end
+	end
+end
+
+local function saveConfig()
+	if typeof(writefile) ~= "function" then
+		return
+	end
+	if typeof(makefolder) == "function" then
+		pcall(makefolder, "Rayfield")
+		pcall(makefolder, "Rayfield/Configurations")
+		pcall(makefolder, "Rayfield/Configurations/ZinoosHub")
+	end
+	local payload = { Speed = STATE.speed }
+	for flag, key in pairs(FLAG_KEYS) do
+		payload[flag] = STATE[key] == true
+	end
+	for flag, choice in pairs(CHOICES) do
+		payload[flag] = choice.number and tostring(STATE[choice.key]) or STATE[choice.key]
+	end
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode(payload)
+	end)
+	if ok then
+		pcall(writefile, CONFIG_PATH, encoded)
+	end
+end
+STATE.writeConfig = saveConfig
+
+local stats = { shots = 0, kills = 0, mutated = 0, sold = 0, bought = 0, claimed = 0 }
+STATE.stats = stats
+STATE.activity = {}
+local function noteActivity(text)
+	if STATE.activity[#STATE.activity] == text then
+		return
+	end
+	table.insert(STATE.activity, text)
+	while #STATE.activity > 8 do
+		table.remove(STATE.activity, 1)
+	end
+end
+
+local function notify(title, message)
+	noteActivity(tostring(title) .. (message and message ~= "" and (" · " .. tostring(message)) or ""))
+	if STATE.notifications == false then
+		return
+	end
+	if typeof(STATE.toast) == "function" then
+		pcall(STATE.toast, { title = tostring(title), message = tostring(message or "") })
+	end
+end
+
+local SUFFIXES = { "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
+local function shortNumber(value)
+	value = tonumber(value) or 0
+	local sign = value < 0 and "-" or ""
+	value = math.abs(value)
+	if value < 1000 then
+		return sign .. tostring(math.floor(value))
+	end
+	local index = 0
+	while value >= 1000 and index < #SUFFIXES do
+		value /= 1000
+		index += 1
+	end
+	return sign .. string.format(value >= 100 and "%.0f%s" or "%.2f%s", value, SUFFIXES[index])
+end
+STATE.shortNumber = shortNumber
+
+local function attr(name)
+	return LocalPlayer:GetAttribute(name)
+end
+
+-- Several of the game's player attributes are JSON strings.
+local function jsonAttr(name)
+	local raw = attr(name)
+	if type(raw) ~= "string" or raw == "" then
+		return {}
+	end
+	local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+	return ok and type(decoded) == "table" and decoded or {}
+end
+
+local function cash()
+	return tonumber(attr("Money")) or 0
+end
+
+local function character()
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if root and hum and hum.Health > 0 then
+		return char, root, hum
+	end
+	return nil
+end
+
+
+-- Game modules.
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local function gameModule(parent, name)
+	local ok, result = pcall(function()
+		return require(parent:WaitForChild(name, 20))
+	end)
+	elevate()
+	return ok and result or nil
+end
+local Herd = gameModule(Shared, "Herd")
+local Eggs = gameModule(Shared, "Eggs")
+local ScopeReach = gameModule(Shared, "ScopeReach")
+local GunShop = gameModule(Shared, "GunShop")
+local AfkConfig = gameModule(Shared, "AfkStation")
+local Farm = gameModule(Shared, "Farm")
+local TutorialConfig = gameModule(Shared, "Tutorial")
+local ClientScripts = LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Client", 30)
+local ScopeCtl = ClientScripts and gameModule(ClientScripts, "Scope")
+local Inventory = ClientScripts and gameModule(ClientScripts, "Inventory")
+elevate()
+
+local function fire(name, ...)
+	local remote = Remotes:FindFirstChild(name)
+	if remote and (remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent")) then
+		pcall(remote.FireServer, remote, ...)
+		return true
+	end
+	return false
+end
+local function invoke(name, ...)
+	local remote = Remotes:FindFirstChild(name)
+	if not remote or not remote:IsA("RemoteFunction") then
+		return false, "missing " .. name
+	end
+	local packed = table.pack(...)
+	local ok, result = pcall(function()
+		return remote:InvokeServer(table.unpack(packed, 1, packed.n))
+	end)
+	elevate()
+	return ok, result
+end
+
+local function flat(a, b)
+	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+-- Walks (no teleports) with PathfindingService, straight at the goal when the
+-- path can't be planned. Stops early when done() says so or after `timeout`.
+local function walkTo(goal, timeout, done)
+	local _, root, hum = character()
+	if not root then
+		return false
+	end
+	local points = {}
+	pcall(function()
+		local path = game:GetService("PathfindingService"):CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+		path:ComputeAsync(root.Position, goal)
+		if path.Status == Enum.PathStatus.Success then
+			for _, point in ipairs(path:GetWaypoints()) do
+				points[#points + 1] = point
+			end
+		end
+	end)
+	local started = os.clock()
+	local index = 1
+	while running() and os.clock() - started < timeout do
+		_, root, hum = character()
+		if not root then
+			return false
+		end
+		if done(root) then
+			return true
+		end
+		local point = points[index]
+		if not point then
+			hum:MoveTo(goal)
+		elseif flat(root.Position, point.Position) < 2 then
+			index += 1
+		else
+			if point.Action == Enum.PathWaypointAction.Jump then
+				hum.Jump = true
+			end
+			hum:MoveTo(point.Position)
+		end
+		task.wait(0.1)
+	end
+	local _, rootNow = character()
+	return rootNow ~= nil and done(rootNow)
+end
+
+-- Scope -------------------------------------------------------------------------
+-- Shooting happens from the scope: walk into the shooting line (the ScopeZone
+-- strip in front of spawn) and the game scopes you in by itself.
+local function scoped()
+	if not ScopeCtl or type(ScopeCtl.isActive) ~= "function" then
+		return false
+	end
+	local ok, active = pcall(ScopeCtl.isActive)
+	elevate()
+	return ok and active == true
+end
+local function training()
+	return attr("AfkTraining") == true
+end
+local function shootingLine()
+	for _, part in ipairs(game:GetService("CollectionService"):GetTagged("ScopeZone")) do
+		if part:IsA("BasePart") and part:IsDescendantOf(Workspace) then
+			return part
+		end
+	end
+	return nil
+end
+local function leaveScope()
+	if scoped() and ScopeCtl and type(ScopeCtl.exit) == "function" then
+		pcall(ScopeCtl.exit)
+		elevate()
+		task.wait(1)
+	end
+end
+local function leaveTraining()
+	if training() then
+		fire("AfkLeave")
+		local started = os.clock()
+		while training() and os.clock() - started < 4 and running() do
+			task.wait(0.1)
+		end
+		task.wait(0.5)
+	end
+end
+local function enterScope()
+	if scoped() then
+		return true
+	end
+	leaveTraining()
+	local line = shootingLine()
+	local _, root = character()
+	if not line or not root then
+		return false
+	end
+	-- Stand on the line, a little off its middle (other players use it too).
+	local spot = line.Position + Vector3.new(math.random(-20, 20), 0, 0)
+	STATE.status = "Walking to the shooting line"
+	walkTo(Vector3.new(spot.X, root.Position.Y, spot.Z), 20, function()
+		return scoped() or attr("OnScopeLine") == true
+	end)
+	local started = os.clock()
+	while not scoped() and os.clock() - started < 12 and running() do
+		task.wait(0.2)
+	end
+	return scoped()
+end
+
+-- Your range: the further your scope reaches, the later the stage and the far
+-- more an animal earns (Stage 2 x6.4, Stage 3 x41 ... Stage 18 x51T). Max zoom
+-- comes from your scope points (training); the hub always uses all of it.
+local function maxZoom()
+	local ok, value = pcall(ScopeReach.maxZoomOf, LocalPlayer)
+	return ok and tonumber(value) or 1
+end
+local function stepZoom()
+	if not ScopeReach then
+		return
+	end
+	local best = maxZoom()
+	local now = tonumber(attr("ScopeZoom")) or 1
+	if best > now + 0.01 then
+		fire("ScopeUse", best)
+	end
+end
+local function reachStage()
+	local ok, _, number = pcall(ScopeReach.stage, tonumber(attr("ScopeZoom")) or 1)
+	return ok and number or tonumber(attr("ReachStage")) or 1
+end
+STATE.reachStage = reachStage
+
+-- Hunting -----------------------------------------------------------------------
+local hunt = { lastShot = 0, lockUntil = 0 }
+STATE.hunt = hunt
+local function animalValue(name)
+	if Eggs and type(Eggs.petCash) == "function" then
+		local ok, value = pcall(Eggs.petCash, name)
+		if ok and tonumber(value) then
+			return tonumber(value)
+		end
+	end
+	return 0
+end
+local function bestTarget()
+	local view = Workspace:FindFirstChild("HerdView")
+	local best, bestValue = nil, -1
+	for _, model in ipairs(view and view:GetChildren() or {}) do
+		local id = model:GetAttribute("HerdId")
+		if id and model:IsA("Model") then
+			local okPivot, pivot = pcall(model.GetPivot, model)
+			if okPivot then
+				local okShoot, can = pcall(ScopeReach.canShoot, LocalPlayer, pivot.Position.Z)
+				if okShoot and can then
+					local value = animalValue(model.Name)
+					if value > bestValue then
+						best, bestValue = model, value
+					end
+				end
+			end
+		end
+	end
+	elevate()
+	return best, bestValue
+end
+do
+	local kill = Remotes:FindFirstChild("HerdKill")
+	if kill then
+		trackConnection(kill.OnClientEvent:Connect(function(_, userId, name, scale, mutation)
+			if userId ~= LocalPlayer.UserId then
+				return
+			end
+			stats.kills += 1
+			hunt.lockUntil = os.clock() + ((Herd and tonumber(Herd.KillLock)) or 4)
+			local text = tostring(name)
+			if mutation then
+				text = tostring(mutation) .. " " .. text
+				stats.mutated += 1
+			end
+			if tonumber(scale) and tonumber(scale) > 1 then
+				text = text .. " x" .. tostring(scale)
+			end
+			noteActivity("Caught " .. text)
+		end))
+	end
+end
+local function stepHunt()
+	if not enterScope() then
+		STATE.status = "Couldn't get onto the shooting line"
+		return
+	end
+	stepZoom()
+	if os.clock() < hunt.lockUntil then
+		STATE.status = "Hunting · catching the " .. tostring(hunt.target or "animal")
+		return
+	end
+	local cooldown = ((Herd and tonumber(Herd.ShotCooldown)) or 0.3) + 0.05
+	if os.clock() - hunt.lastShot < cooldown then
+		return
+	end
+	local target, value = bestTarget()
+	if not target then
+		STATE.status = string.format("Hunting · waiting for animals in range (Stage %s)", tostring(reachStage()))
+		return
+	end
+	hunt.lastShot = os.clock()
+	local okPivot, pivot = pcall(target.GetPivot, target)
+	if okPivot then
+		fire("ShotFx", pivot.Position)
+	end
+	fire("HerdShoot", target:GetAttribute("HerdId"))
+	stats.shots += 1
+	hunt.target = target.Name
+	STATE.status = string.format("Hunting · %s ($%s/s) · Stage %s", target.Name, shortNumber(value), tostring(reachStage()))
+end
+
+-- Training (AFK station) ----------------------------------------------------------
+-- Standing on your station's circle shoots your training dummy by itself; every
+-- shot is scope points (= range). The boost button doubles the speed for a bit.
+local function myStation()
+	local stations = Workspace:FindFirstChild("AfkStations")
+	return stations and stations:FindFirstChild(tostring(LocalPlayer.UserId)) or nil
+end
+local trainState = { boostAt = 0 }
+local function stepTrain()
+	local station = myStation()
+	local level = tonumber(attr("AfkTargetLevel")) or 0
+	if level <= 0 then
+		-- No dummy yet: the first one costs $1.
+		fire("AfkUpgrade")
+		task.wait(1)
+		level = tonumber(attr("AfkTargetLevel")) or 0
+		if level <= 0 then
+			STATE.status = "Training · no dummy yet"
+			return
+		end
+	end
+	if not training() then
+		leaveScope()
+		local origin = station and station:GetAttribute("Origin")
+		local spot = typeof(origin) == "CFrame" and origin.Position or (station and station:GetPivot().Position)
+		local _, root = character()
+		if not spot or not root then
+			return
+		end
+		STATE.status = "Walking to your training dummy"
+		walkTo(Vector3.new(spot.X, root.Position.Y, spot.Z), 20, function()
+			return training()
+		end)
+		local started = os.clock()
+		while not training() and os.clock() - started < 5 and running() do
+			task.wait(0.2)
+		end
+		if not training() then
+			return
+		end
+		noteActivity("Training on your " .. tostring(station and station:GetAttribute("DisplayName") or "dummy"))
+	end
+	if STATE.trainBoost == true and os.clock() - trainState.boostAt > ((AfkConfig and AfkConfig.Boost and tonumber(AfkConfig.Boost.Cooldown)) or 2.5) + 0.1 then
+		trainState.boostAt = os.clock()
+		fire("AfkBoost")
+	end
+	STATE.status = string.format("Training · %s scope points · range Stage %s", shortNumber(attr("ScopePoints") or 0), tostring(reachStage()))
+end
+
+-- Pets ------------------------------------------------------------------------------
+local function petState()
+	local state = Inventory and Inventory.state
+	return type(state) == "table" and state or { Pets = {}, MaxEquipped = 8 }
+end
+local function petList()
+	local list = {}
+	for id, pet in pairs(petState().Pets or {}) do
+		if type(pet) == "table" then
+			pet.Id = pet.Id or id
+			list[#list + 1] = pet
+		end
+	end
+	return list
+end
+STATE.petList = petList
+local TIER_KEEP = { Legendary = 5, Mythic = 6, Humanoid = 7, Secret = 8, Ancient = 9, Divine = 10 }
+local function tierRank(name)
+	if Eggs and type(Eggs.tierOf) == "function" and type(Eggs.TierRank) == "table" then
+		local ok, tier = pcall(Eggs.tierOf, name)
+		if ok and tier then
+			return tonumber(Eggs.TierRank[tier]) or 0, tier
+		end
+	end
+	return 0, nil
+end
+local pets = { equipAt = 0, sellAt = 0 }
+local function stepPets()
+	if not Inventory then
+		return
+	end
+	local list = petList()
+	-- Equip best: the game puts your best earners in your pen.
+	if STATE.autoEquip == true and os.clock() - pets.equipAt > 10 then
+		-- Only when it changes something: a free pen slot, or a backpack pet
+		-- that earns more than your worst one out.
+		local equipped, worstOut, bestIn = 0, math.huge, -1
+		for _, pet in ipairs(list) do
+			local cash = tonumber(pet.Cash) or 0
+			if pet.Equipped then
+				equipped += 1
+				worstOut = math.min(worstOut, cash)
+			else
+				bestIn = math.max(bestIn, cash)
+			end
+		end
+		local slots = tonumber(petState().MaxEquipped) or 8
+		if bestIn >= 0 and (equipped < slots or bestIn > worstOut) then
+			pets.equipAt = os.clock()
+			pcall(Inventory.send, "EquipBest")
+			elevate()
+		end
+	end
+	-- Sell: the backpack holds 60. Keeps mutated pets, the rarity you pick and
+	-- above, and anything earning as much as your worst equipped pet.
+	if STATE.autoSell == true and os.clock() - pets.sellAt > 15 then
+		local limit = tonumber(STATE.sellAt) or 45
+		if #list >= limit then
+			pets.sellAt = os.clock()
+			local worstEquipped = math.huge
+			for _, pet in ipairs(list) do
+				if pet.Equipped then
+					worstEquipped = math.min(worstEquipped, tonumber(pet.Cash) or 0)
+				end
+			end
+			local keepRank = ({ ["Never sell Legendary+"] = 5, ["Never sell Mythic+"] = 6, ["Never sell Epic+"] = 4, ["Sell anything spare"] = 99 })[STATE.sellKeep] or 5
+			local sold, earned = 0, 0
+			for _, pet in ipairs(list) do
+				local rank = tierRank(pet.Animal or "")
+				local keep = pet.Equipped or pet.Locked or (pet.Mutation and STATE.keepMutated == true)
+					or rank >= keepRank or (tonumber(pet.Cash) or 0) >= worstEquipped
+				if not keep and running() then
+					pcall(Inventory.send, "Sell", pet.Id)
+					elevate()
+					sold += 1
+					earned += tonumber(pet.Sell) or 0
+					task.wait(0.15)
+				end
+			end
+			if sold > 0 then
+				stats.sold += sold
+				noteActivity(string.format("Sold %d spare pets for $%s", sold, shortNumber(earned)))
+			end
+		end
+	end
+end
+
+-- Upgrades --------------------------------------------------------------------------
+-- Everything worth buying, cheapest first: the next training dummy (more scope
+-- points a shot), the next farm level (more pets out earning) and the next gun
+-- (more luck dice slots).
+local function money()
+	return tonumber(attr("Money")) or 0
+end
+local function nextDummy()
+	local level = tonumber(attr("AfkTargetLevel")) or 0
+	local info = AfkConfig and AfkConfig.Levels and AfkConfig.Levels[level + 1]
+	return info and tonumber(info.Price) or nil, info and info.Name
+end
+local function myFarm()
+	local farms = Workspace:FindFirstChild("Farms")
+	for _, farm in ipairs(farms and farms:GetChildren() or {}) do
+		if farm:GetAttribute("Owner") == LocalPlayer.UserId then
+			return farm
+		end
+	end
+	return nil
+end
+local function nextFarm()
+	local farm = myFarm()
+	local level = farm and tonumber(farm:GetAttribute("Level")) or 1
+	local price = Farm and Farm.Prices and Farm.Prices[level + 1]
+	return tonumber(price), level + 1, farm
+end
+local function ownedGuns()
+	local owned = {}
+	for id in string.gmatch(tostring(attr("OwnedGuns") or ""), "%d+") do
+		owned[tonumber(id)] = true
+	end
+	return owned
+end
+local function nextGun()
+	local owned = ownedGuns()
+	local best = nil
+	for _, gun in ipairs(GunShop and GunShop.Guns or {}) do
+		local id, name, _, price = gun[1], gun[2], gun[3], gun[4]
+		if id and not owned[id] and tonumber(price) and (not best or price < best.price) then
+			best = { id = id, name = name, price = tonumber(price) }
+		end
+	end
+	return best
+end
+local function bestOwnedGun()
+	local owned = ownedGuns()
+	local best, bestPrice = nil, -1
+	for _, gun in ipairs(GunShop and GunShop.Guns or {}) do
+		if owned[gun[1]] and (tonumber(gun[4]) or 0) > bestPrice then
+			best, bestPrice = gun[1], tonumber(gun[4]) or 0
+		end
+	end
+	return best
+end
+local function gunPad()
+	for _, pad in ipairs(game:GetService("CollectionService"):GetTagged(GunShop and GunShop.PadTag or "GunShopPad")) do
+		if pad:IsA("BasePart") then
+			return pad
+		end
+	end
+	local spawn = Workspace:FindFirstChild("Spawn")
+	local shop = spawn and spawn:FindFirstChild("GunShop")
+	local pad = shop and shop:FindFirstChild("GunShopPad")
+	return pad and pad:IsA("BasePart") and pad or nil
+end
+local function buyGun(gun)
+	local pad = gunPad()
+	local _, root = character()
+	if not pad or not root then
+		return false
+	end
+	leaveScope()
+	leaveTraining()
+	STATE.status = "Buying the " .. tostring(gun.name)
+	local reach = (GunShop and tonumber(GunShop.ServerReach) or 20) - 6
+	walkTo(Vector3.new(pad.Position.X + 8, root.Position.Y, pad.Position.Z), 20, function(r)
+		return flat(r.Position, pad.Position) < reach
+	end)
+	fire("GunShopBuy", gun.id)
+	task.wait(1)
+	if ownedGuns()[gun.id] then
+		fire("GunShopEquip", gun.id)
+		task.wait(0.5)
+		notify("New gun", tostring(gun.name))
+		return true
+	end
+	return false
+end
+local shop = { at = 0 }
+local function stepShop()
+	if os.clock() - shop.at < 4 then
+		return
+	end
+	shop.at = os.clock()
+	local options = {}
+	if STATE.autoDummy == true then
+		local price, name = nextDummy()
+		if price then
+			options[#options + 1] = { price = price, label = "dummy " .. tostring(name), buy = function()
+				fire("AfkUpgrade")
+				return true
+			end }
+		end
+	end
+	if STATE.autoFarm == true then
+		local price, level = nextFarm()
+		if price then
+			options[#options + 1] = { price = price, label = "farm level " .. level, buy = function()
+				fire("FarmUpgrade")
+				return true
+			end }
+		end
+	end
+	if STATE.autoGuns == true then
+		local gun = nextGun()
+		if gun then
+			options[#options + 1] = { price = gun.price, label = "gun " .. tostring(gun.name), buy = function()
+				return buyGun(gun)
+			end }
+		end
+	end
+	table.sort(options, function(a, b)
+		return a.price < b.price
+	end)
+	local cheapest = options[1]
+	shop.lastText = cheapest and string.format("Next: %s for $%s", cheapest.label, shortNumber(cheapest.price)) or "Everything bought"
+	if cheapest and money() >= cheapest.price then
+		if cheapest.buy() then
+			stats.bought += 1
+			noteActivity("Bought " .. cheapest.label .. " for $" .. shortNumber(cheapest.price))
+		end
+	end
+	-- Always hold your best gun.
+	local best = bestOwnedGun()
+	if STATE.autoGuns == true and best and tonumber(attr("GunId")) ~= best then
+		fire("GunShopEquip", best)
+	end
+end
+
+-- Free rewards ----------------------------------------------------------------------
+local claims = { at = 0, chestTried = false }
+local function stepClaims()
+	if STATE.autoClaim ~= true or os.clock() - claims.at < 60 then
+		return 0
+	end
+	claims.at = os.clock()
+	local count = 0
+	-- The event bonus (2x training) when you're signed up for the game's event.
+	local okEvent, result = invoke("EventClaim")
+	if okEvent and result then
+		count += 1
+	end
+	if attr("FreeChestClaimed") ~= true and not claims.chestTried then
+		claims.chestTried = true
+		fire("FreeChestClaim")
+	end
+	stats.claimed += count
+	return count
+end
+STATE.claimNow = function()
+	claims.at = 0
+	return stepClaims()
+end
+
+-- Tutorial --------------------------------------------------------------------------
+-- New accounts: the game's 7-step tutorial (hunt, place, buy a dummy, train,
+-- leave, buy a gun, hunt again). The normal loops already do every step; this
+-- only makes sure each one happens in order.
+local function tutorialStep()
+	local step = tonumber(attr("Tutorial")) or 0
+	local done = TutorialConfig and TutorialConfig.Done or 8
+	if step <= 0 or step >= done then
+		return nil
+	end
+	return TutorialConfig and TutorialConfig.Steps and TutorialConfig.Steps[step] or tostring(step)
+end
+STATE.tutorialStep = tutorialStep
+local function stepTutorial()
+	local step = tutorialStep()
+	if not step or STATE.autoTutorial ~= true then
+		return false
+	end
+	STATE.detail = "Tutorial: " .. tostring(step)
+	if step == "Shoot" or step == "ShootAgain" then
+		stepHunt()
+	elseif step == "Place" then
+		leaveScope()
+		local farm = myFarm()
+		local area = farm and farm:GetAttribute("Area")
+		local _, root = character()
+		if typeof(area) == "CFrame" and root then
+			walkTo(Vector3.new(area.Position.X, root.Position.Y, area.Position.Z + 8), 15, function(r)
+				return flat(r.Position, area.Position) < 18
+			end)
+			pcall(Inventory.send, "EquipBest")
+			for _, pet in ipairs(petList()) do
+				pcall(Inventory.holdPet, pet.Id)
+				elevate()
+				task.wait(0.4)
+				pcall(Inventory.send, "PlacePet", area.Position)
+				elevate()
+				break
+			end
+			task.wait(1)
+		end
+	elseif step == "Dummy" then
+		fire("AfkUpgrade")
+		task.wait(1)
+	elseif step == "Train" then
+		stepTrain()
+	elseif step == "Leave" then
+		leaveTraining()
+	elseif step == "Gun" then
+		local gun = nextGun()
+		if gun and money() >= gun.price then
+			buyGun(gun)
+		else
+			stepHunt()
+		end
+	end
+	return true
+end
+
+-- Main loop: hunt and train in turns (both need you standing somewhere).
+local cycle = { mode = "hunt", since = os.clock() }
+STATE.cycle = cycle
+local function stepMain()
+	if stepTutorial() then
+		return
+	end
+	STATE.detail = ""
+	local huntMinutes = tonumber(STATE.huntMinutes) or 4
+	local trainMinutes = tonumber(STATE.trainMinutes) or 4
+	local wantHunt = STATE.autoHunt == true
+	local wantTrain = STATE.autoTrain == true
+	if wantHunt and wantTrain then
+		local limit = (cycle.mode == "hunt" and huntMinutes or trainMinutes) * 60
+		if os.clock() - cycle.since > limit then
+			cycle.mode = cycle.mode == "hunt" and "train" or "hunt"
+			cycle.since = os.clock()
+		end
+	elseif wantHunt then
+		cycle.mode = "hunt"
+	elseif wantTrain then
+		cycle.mode = "train"
+	else
+		cycle.mode = "idle"
+	end
+	if cycle.mode == "hunt" then
+		stepHunt()
+	elseif cycle.mode == "train" then
+		stepTrain()
+	else
+		STATE.status = "Idle"
+	end
+end
+
+-- Player helpers.
+local walkSpeedsBefore = setmetatable({}, { __mode = "k" })
+local function restoreWalkSpeed()
+	for hum, speed in pairs(walkSpeedsBefore) do
+		if hum.Parent then
+			hum.WalkSpeed = speed
+		end
+	end
+	table.clear(walkSpeedsBefore)
+end
+hubCleanup(restoreWalkSpeed)
+
+local function stepSpeed()
+	local _, _, hum = character()
+	if hum and STATE.walkSpeed == true and hum.WalkSpeed > 0 then
+		if walkSpeedsBefore[hum] == nil then
+			walkSpeedsBefore[hum] = hum.WalkSpeed
+		end
+		hum.WalkSpeed = STATE.speed
+	end
+end
+
+local pulseAntiAfk = function()
+	if not running() or STATE.antiAfk ~= true then
+		return false
+	end
+	local ok = pcall(function()
+		local virtual = game:GetService("VirtualUser") :: any
+		virtual:CaptureController()
+		virtual:ClickButton2(Vector2.new(-1, -1))
+	end)
+	STATE.antiAfkOperational = ok
+	return ok
+end
+trackConnection(LocalPlayer.Idled:Connect(function()
+	pulseAntiAfk()
+end))
+
+local pauseGuisBefore = setmetatable({}, { __mode = "k" })
+local function restorePausePopup()
+	elevate()
+	for gui, enabled in pairs(pauseGuisBefore) do
+		if gui.Parent then
+			gui.Enabled = enabled
+		end
+	end
+	table.clear(pauseGuisBefore)
+end
+hubCleanup(restorePausePopup)
+local function hidePausePopup()
+	if STATE.noPausePopup ~= true then
+		restorePausePopup()
+		return
+	end
+	elevate()
+	local pause = CoreGui:FindFirstChild("RobloxNetworkPauseNotification")
+	if pause and pause:IsA("ScreenGui") then
+		if pauseGuisBefore[pause] == nil then
+			pauseGuisBefore[pause] = pause.Enabled
+		end
+		pause.Enabled = false
+	end
+end
+
+local reconnectPending = false
+pcall(function()
+	trackConnection(GuiService.ErrorMessageChanged:Connect(function(message)
+		if STATE.autoReconnect == true and reconnectPending ~= true and type(message) == "string" and message ~= "" then
+			reconnectPending = true
+			task.delay(2, function()
+				if not running() or STATE.autoReconnect ~= true then
+					reconnectPending = false
+					return
+				end
+				local ok = pcall(function()
+					TeleportService:Teleport(game.PlaceId, LocalPlayer)
+				end)
+				task.delay(ok and 15 or 0, function()
+					reconnectPending = false
+				end)
+			end)
+		end
+	end))
+end)
+
+-- AFK Black Screen + Potato Mode (shared Zinoos version).
+-- Black screen: stops drawing the world (GPU rests, PC runs cool) and covers
+-- the game with black and a live summary. It sits just under the hub menu, so
+-- the menu still opens on top. Potato: lowest graphics, plain materials, no
+-- decals, flat water, no shadows, fog, glow, particles or lights; all of it is
+-- remembered and put back when turned off.
+do
+	local perfRun = game:GetService("RunService")
+	local perfLighting = game:GetService("Lighting")
+	local perfWorkspace = game:GetService("Workspace")
+	local perfPlayers = game:GetService("Players")
+	local perfCore = game:GetService("CoreGui")
+	local perfStarted = os.clock()
+	local afkScreen = nil
+
+	local function perfShort(value)
+		if type(value) ~= "number" then
+			return tostring(value)
+		end
+		local suffixes = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td" }
+		local index = 1
+		local number = math.abs(value)
+		while number >= 1000 and index < #suffixes do
+			number /= 1000
+			index += 1
+		end
+		if index == #suffixes and number >= 1000 then
+			return string.format("%.2e", value)
+		end
+		local text = number >= 100 and string.format("%.0f", number) or string.format("%.2f", number):gsub("%.?0+$", "")
+		return (value < 0 and "-" or "") .. text .. suffixes[index]
+	end
+
+	local function perfLines()
+		local status = tostring(STATE.status or "Running")
+		if STATE.detail and tostring(STATE.detail) ~= "" then
+			status ..= "  ·  " .. tostring(STATE.detail)
+		end
+		local stats = {}
+		local board = perfPlayers.LocalPlayer and perfPlayers.LocalPlayer:FindFirstChild("leaderstats")
+		if board then
+			for _, value in ipairs(board:GetChildren()) do
+				if value:IsA("ValueBase") and #stats < 3 then
+					local ok, raw = pcall(function()
+						return value.Value
+					end)
+					if ok then
+						table.insert(stats, value.Name .. " " .. perfShort(tonumber(raw) or raw))
+					end
+				end
+			end
+		end
+		local seconds = math.floor(os.clock() - perfStarted)
+		local uptime = string.format("Running %d:%02d:%02d", seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+		return { status, table.concat(stats, "   ·   "), uptime }
+	end
+
+	local function perfParent()
+		local ok, hidden = pcall(function()
+			return typeof(gethui) == "function" and gethui() or nil
+		end)
+		return ok and hidden or perfCore
+	end
+
+	-- Just under the hub's menu (WindUI), wherever it lives.
+	local function perfOrder(parent)
+		local wind = parent:FindFirstChild("WindUI") or perfCore:FindFirstChild("WindUI", true)
+		if wind and wind:IsA("ScreenGui") then
+			return wind.DisplayOrder - 1
+		end
+		return 0
+	end
+
+	local function destroyScreen()
+		if afkScreen then
+			local gui = afkScreen
+			afkScreen = nil
+			pcall(function()
+				gui:Destroy()
+			end)
+		end
+	end
+
+	local function buildScreen()
+		local parent = perfParent()
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosAfkScreen"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		gui.DisplayOrder = perfOrder(parent)
+		local back = Instance.new("Frame")
+		back.Size = UDim2.fromScale(1, 1)
+		back.BackgroundColor3 = Color3.new(0, 0, 0)
+		back.BorderSizePixel = 0
+		back.Active = true
+		back.Parent = gui
+		local function label(y, size, color, bold)
+			local text = Instance.new("TextLabel")
+			text.BackgroundTransparency = 1
+			text.AnchorPoint = Vector2.new(0.5, 0.5)
+			text.Position = UDim2.fromScale(0.5, y)
+			text.Size = UDim2.new(0.9, 0, 0, size + 8)
+			text.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+			text.TextSize = size
+			text.TextColor3 = color
+			text.TextWrapped = true
+			text.Text = ""
+			text.Parent = back
+			return text
+		end
+		label(0.38, 30, Color3.fromRGB(162, 75, 255), true).Text = "ZINOOS HUB"
+		label(0.43, 13, Color3.fromRGB(150, 150, 160), true).Text = "AFK MODE  ·  THE HUB IS STILL RUNNING"
+		local rows = {
+			label(0.50, 18, Color3.fromRGB(235, 235, 245)),
+			label(0.55, 17, Color3.fromRGB(195, 195, 210)),
+			label(0.60, 15, Color3.fromRGB(150, 150, 165)),
+		}
+		label(0.68, 13, Color3.fromRGB(115, 115, 130)).Text = "Open the hub to turn off AFK Black Screen."
+		gui.Parent = parent
+		afkScreen = gui
+		task.spawn(function()
+			while afkScreen == gui and gui.Parent and running() do
+				local ok, lines = pcall(perfLines)
+				if ok then
+					for index, row in ipairs(rows) do
+						row.Text = lines[index] or ""
+					end
+				end
+				-- The menu may be built after the black screen: stay under it.
+				pcall(function()
+					local order = perfOrder(gui.Parent)
+					if gui.DisplayOrder ~= order then
+						gui.DisplayOrder = order
+					end
+				end)
+				task.wait(1)
+			end
+		end)
+	end
+
+	function STATE.apply3d()
+		local on = STATE.disable3d == true and running()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(not on)
+		end)
+		if on and not (afkScreen and afkScreen.Parent) then
+			pcall(buildScreen)
+		elseif not on then
+			destroyScreen()
+		end
+	end
+
+	local POTATO_EFFECTS = {
+		ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true, Sparkles = true,
+		PointLight = true, SpotLight = true, SurfaceLight = true,
+		BloomEffect = true, BlurEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true, ColorCorrectionEffect = true,
+	}
+	local potato = nil
+
+	local function potatoOne(profile, instance)
+		if potato ~= profile then
+			return
+		end
+		local class = instance.ClassName
+		if POTATO_EFFECTS[class] then
+			local ok, enabled = pcall(function()
+				return instance.Enabled
+			end)
+			if ok and enabled then
+				profile.enabled[instance] = true
+				pcall(function()
+					instance.Enabled = false
+				end)
+			end
+		elseif instance:IsA("BasePart") then
+			if profile.parts[instance] == nil then
+				local ok, saved = pcall(function()
+					return { instance.Material, instance.Reflectance, instance.CastShadow }
+				end)
+				if ok then
+					profile.parts[instance] = saved
+					pcall(function()
+						instance.Material = Enum.Material.SmoothPlastic
+						instance.Reflectance = 0
+						instance.CastShadow = false
+					end)
+				end
+			end
+		elseif class == "Decal" or class == "Texture" then
+			if profile.decals[instance] == nil then
+				profile.decals[instance] = instance.Transparency
+				pcall(function()
+					instance.Transparency = 1
+				end)
+			end
+		elseif class == "Atmosphere" then
+			if profile.atmosphere[instance] == nil then
+				profile.atmosphere[instance] = { instance.Density, instance.Haze, instance.Glare }
+				pcall(function()
+					instance.Density = 0
+					instance.Haze = 0
+					instance.Glare = 0
+				end)
+			end
+		end
+	end
+
+	function STATE.applyFpsBoost()
+		if STATE.fpsBoost == true and running() then
+			if potato then
+				return
+			end
+			local weak = { __mode = "k" }
+			local profile = {
+				enabled = setmetatable({}, weak),
+				parts = setmetatable({}, weak),
+				decals = setmetatable({}, weak),
+				atmosphere = setmetatable({}, weak),
+				connections = {},
+			}
+			potato = profile
+			pcall(function()
+				profile.quality = settings().Rendering.QualityLevel
+				settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+			end)
+			pcall(function()
+				profile.shadows = perfLighting.GlobalShadows
+				perfLighting.GlobalShadows = false
+			end)
+			pcall(function()
+				local terrain = perfWorkspace.Terrain
+				profile.water = { terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance }
+				terrain.WaterWaveSize = 0
+				terrain.WaterWaveSpeed = 0
+				terrain.WaterReflectance = 0
+			end)
+			for _, root in ipairs({ perfWorkspace, perfLighting }) do
+				table.insert(profile.connections, root.DescendantAdded:Connect(function(instance)
+					task.defer(potatoOne, profile, instance)
+				end))
+			end
+			task.spawn(function()
+				local stack = { perfWorkspace, perfLighting }
+				local done = 0
+				while #stack > 0 and potato == profile do
+					local current = table.remove(stack)
+					local ok, children = pcall(current.GetChildren, current)
+					if ok then
+						for _, child in ipairs(children) do
+							stack[#stack + 1] = child
+							potatoOne(profile, child)
+							done += 1
+							if done % 400 == 0 then
+								perfRun.Heartbeat:Wait()
+							end
+						end
+					end
+				end
+			end)
+		elseif potato then
+			local profile = potato
+			potato = nil
+			for _, connection in ipairs(profile.connections) do
+				pcall(function()
+					connection:Disconnect()
+				end)
+			end
+			pcall(function()
+				if profile.quality then
+					settings().Rendering.QualityLevel = profile.quality
+				end
+				if profile.shadows ~= nil then
+					perfLighting.GlobalShadows = profile.shadows
+				end
+				if profile.water then
+					local terrain = perfWorkspace.Terrain
+					terrain.WaterWaveSize = profile.water[1]
+					terrain.WaterWaveSpeed = profile.water[2]
+					terrain.WaterReflectance = profile.water[3]
+				end
+			end)
+			task.spawn(function()
+				local done = 0
+				local function step()
+					done += 1
+					if done % 400 == 0 then
+						perfRun.Heartbeat:Wait()
+					end
+				end
+				for instance in pairs(profile.enabled) do
+					pcall(function()
+						instance.Enabled = true
+					end)
+					step()
+				end
+				for part, saved in pairs(profile.parts) do
+					pcall(function()
+						part.Material = saved[1]
+						part.Reflectance = saved[2]
+						part.CastShadow = saved[3]
+					end)
+					step()
+				end
+				for decal, transparency in pairs(profile.decals) do
+					pcall(function()
+						decal.Transparency = transparency
+					end)
+					step()
+				end
+				for atmosphere, saved in pairs(profile.atmosphere) do
+					pcall(function()
+						atmosphere.Density = saved[1]
+						atmosphere.Haze = saved[2]
+						atmosphere.Glare = saved[3]
+					end)
+				end
+			end)
+		end
+	end
+
+	hubCleanup(function()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(true)
+		end)
+		destroyScreen()
+		STATE.fpsBoost = false
+		STATE.applyFpsBoost()
+	end)
+end
+
+function STATE.rejoin()
+	pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+	end)
+end
+
+local function publicServers()
+	local ok, body = pcall(function()
+		return game:HttpGet("https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100")
+	end)
+	local decoded = ok and select(2, pcall(HttpService.JSONDecode, HttpService, body))
+	local list = {}
+	for _, server in ipairs(type(decoded) == "table" and decoded.data or {}) do
+		if server.id ~= game.JobId and (tonumber(server.playing) or 0) < (tonumber(server.maxPlayers) or 0) then
+			list[#list + 1] = server
+		end
+	end
+	return list
+end
+
+function STATE.hop(lowest)
+	local list = publicServers()
+	if #list == 0 then
+		return false
+	end
+	local pick = list[math.random(1, #list)]
+	if lowest then
+		table.sort(list, function(a, b)
+			return (tonumber(a.playing) or 0) < (tonumber(b.playing) or 0)
+		end)
+		pick = list[1]
+	end
+	pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.id, LocalPlayer)
+	end)
+	return true
+end
+
+-- The dashboard is the same WindUI window the other Zinoos games use.
+local WINDUI_URL = "https://github.com/Footagesus/WindUI/releases/download/1.6.66/main.lua"
+
+local function loadWindUI()
+	local caches = type(genv.ZinoosWindUISources) == "table" and genv.ZinoosWindUISources or {}
+	genv.ZinoosWindUISources = caches
+	local source = caches[WINDUI_URL]
+	if type(source) ~= "string" or #source < 1000 then
+		local ok, body = pcall(function()
+			return game:HttpGet(WINDUI_URL)
+		end)
+		elevate()
+		if not ok or type(body) ~= "string" or #body < 1000 then
+			return nil, "download failed"
+		end
+		source = body
+		caches[WINDUI_URL] = source
+	end
+	local chunk, compileError = loadstring(source, "=WindUI")
+	if not chunk then
+		caches[WINDUI_URL] = nil
+		return nil, compileError
+	end
+	local ok, library = pcall(chunk)
+	elevate()
+	if not ok or type(library) ~= "table" then
+		caches[WINDUI_URL] = nil
+		return nil, tostring(library)
+	end
+	return library
+end
+
+local ZINOOS_THEME = {
+	Name = "Zinoos",
+	Accent = Color3.fromHex("#1c1733"),
+	Dialog = Color3.fromHex("#15111f"),
+	Outline = Color3.fromHex("#FFFFFF"),
+	Text = Color3.fromHex("#F5F7FB"),
+	Placeholder = Color3.fromHex("#9BA8BA"),
+	Background = Color3.fromHex("#0d0b14"),
+	Button = Color3.fromHex("#5b4bb5"),
+	Icon = Color3.fromHex("#b4a7ff"),
+	Toggle = Color3.fromHex("#8268FF"),
+	Slider = Color3.fromHex("#8268FF"),
+	Checkbox = Color3.fromHex("#8268FF"),
+	PanelBackground = Color3.fromHex("#FFFFFF"),
+	PanelBackgroundTransparency = 0.96,
+	SliderIcon = Color3.fromHex("#908F95"),
+	Primary = Color3.fromHex("#8268FF"),
+	LabelBackground = Color3.fromHex("#000000"),
+	LabelBackgroundTransparency = 0.83,
+	ElementBackground = Color3.fromHex("#1a1628"),
+	ElementBackgroundTransparency = 0,
+}
+
+local function installHub()
+	elevate()
+
+	local WindUI, loadError = loadWindUI()
+	if not WindUI then
+		warn("[Zinoos hub] Menu could not load (" .. tostring(loadError) .. "). Automation is still running with your saved settings.")
+		return
+	end
+	pcall(WindUI.AddTheme, WindUI, ZINOOS_THEME)
+	pcall(WindUI.SetNotificationLower, WindUI, true)
+	elevate()
+
+	local camera = Workspace.CurrentCamera
+	local view = camera and camera.ViewportSize or Vector2.new(1280, 720)
+	local touch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+	local small = touch or view.X < 900 or view.Y < 560
+	local themeName = type(STATE.windTheme) == "string" and STATE.windTheme ~= "" and STATE.windTheme or "Zinoos"
+	if type(WindUI.Themes) == "table" and WindUI.Themes[themeName] == nil then
+		themeName = "Zinoos"
+	end
+
+	local Window = WindUI:CreateWindow({
+		Title = "Zinoos Hub",
+		Icon = "sparkles",
+		Author = "Snipe For Animals",
+		Folder = "ZinoosHub",
+		Size = small and UDim2.fromOffset(520, 330) or UDim2.fromOffset(720, 520),
+		MinSize = small and Vector2.new(420, 260) or Vector2.new(560, 360),
+		MaxSize = Vector2.new(900, 620),
+		Theme = themeName,
+		Resizable = true,
+		SideBarWidth = small and 150 or 190,
+		HideSearchBar = false,
+		ScrollBarEnabled = not small,
+		AutoScale = true,
+		ToggleKey = Enum.KeyCode[STATE.toggleKey] or Enum.KeyCode.RightControl,
+		User = { Enabled = true, Anonymous = false },
+		OpenButton = {
+			Title = "Zinoos Hub",
+			Icon = "sparkles",
+			CornerRadius = UDim.new(1, 0),
+			StrokeThickness = 2,
+			Color = ColorSequence.new(Color3.fromHex("8268FF"), Color3.fromHex("C084FC")),
+			OnlyMobile = false,
+			Enabled = true,
+			Draggable = true,
+			Position = UDim2.new(0.5, 0, 0, 6),
+		},
+	})
+	elevate()
+	if not Window then
+		warn("[Zinoos hub] Menu window could not be created.")
+		return
+	end
+
+	local okFit, fitScale = pcall(Window.GetUIScale, Window)
+	fitScale = okFit and tonumber(fitScale) or 1
+	local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
+	do
+		local scale = fitScale * (SIZE_FACTORS[STATE.hubSize] or 1)
+		if small then
+			scale = math.min(scale, fitScale)
+		end
+		if math.abs(scale - fitScale) > 0.001 then
+			pcall(Window.SetUIScale, Window, scale)
+		end
+		elevate()
+	end
+	pcall(Window.Tag, Window, { Title = "v" .. tostring(STATE.version or "1.0.0"), Color = Color3.fromHex("#8268FF") })
+	if STATE.admin then
+		pcall(Window.Tag, Window, { Title = "Admin", Color = Color3.fromHex("#F6BE3A") })
+	end
+
+	local windowGone = false
+	hubCleanup(function()
+		if not windowGone then
+			windowGone = true
+			elevate()
+			pcall(Window.Destroy, Window)
+		end
+		for _, name in ipairs({ "ScreenGui", "NotificationGui", "DropdownGui", "TooltipGui" }) do
+			local layer = WindUI[name]
+			if typeof(layer) == "Instance" then
+				pcall(layer.Destroy, layer)
+			end
+		end
+		STATE.toast = nil
+	end)
+
+	local function rebuildMenu()
+		if windowGone then
+			return
+		end
+		windowGone = true
+		elevate()
+		pcall(Window.Destroy, Window)
+		task.delay(0.35, function()
+			if running() then
+				elevate()
+				local ok, err = pcall(installHub)
+				if not ok then
+					warn("[Zinoos hub] Menu rebuild failed: " .. tostring(err))
+				end
+			end
+		end)
+	end
+	pcall(Window.OnDestroy, Window, function()
+		if not windowGone then
+			windowGone = true
+			if running() then
+				task.defer(unloadHub)
+			end
+		end
+	end)
+
+	STATE.toast = function(entry)
+		task.spawn(function()
+			elevate()
+			pcall(WindUI.Notify, WindUI, {
+				Title = tostring(entry.title),
+				Content = tostring(entry.message),
+				Icon = "bell",
+				Duration = 4.5,
+			})
+		end)
+		return true
+	end
+
+	local streamer = { names = {}, boards = {}, images = {}, watched = {}, conns = {} }
+	local function maskNames(hide)
+		local aliases = {}
+		if type(LocalPlayer.Name) == "string" and #LocalPlayer.Name >= 4 then
+			table.insert(aliases, LocalPlayer.Name)
+		end
+		if type(LocalPlayer.DisplayName) == "string" and #LocalPlayer.DisplayName >= 4 and LocalPlayer.DisplayName ~= LocalPlayer.Name then
+			table.insert(aliases, LocalPlayer.DisplayName)
+		end
+		local userId = tostring(LocalPlayer.UserId)
+		local function isPlayerThumb(image)
+			local at = string.find(image, userId, 1, true)
+			if not at then
+				return false
+			end
+			local after = string.sub(image, at + #userId, at + #userId)
+			return after == "" or string.match(after, "%d") == nil
+		end
+		local function hideInText(text)
+			local changed = false
+			for _, name in ipairs(aliases) do
+				if string.find(text, name, 1, true) then
+					local parts = {}
+					local startAt = 1
+					while true do
+						local found = string.find(text, name, startAt, true)
+						if not found then
+							table.insert(parts, string.sub(text, startAt))
+							break
+						end
+						table.insert(parts, string.sub(text, startAt, found - 1))
+						table.insert(parts, "Anonymous")
+						startAt = found + #name
+						changed = true
+					end
+					text = table.concat(parts)
+				end
+			end
+			return text, changed
+		end
+		local function cover(inst)
+			if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+				local text, changed = hideInText(inst.Text)
+				if changed then
+					if streamer.names[inst] == nil then
+						streamer.names[inst] = inst.Text
+					end
+					inst.Text = text
+				end
+			elseif (inst:IsA("ImageLabel") or inst:IsA("ImageButton")) and type(inst.Image) == "string" and isPlayerThumb(inst.Image) then
+				if streamer.images[inst] == nil then
+					streamer.images[inst] = inst.Image
+				end
+				inst.Image = "rbxthumb://type=AvatarHeadShot&id=1&w=420&h=420"
+			end
+		end
+		local function scan(root)
+			if typeof(root) ~= "Instance" then
+				return
+			end
+			for _, inst in root:GetDescendants() do
+				cover(inst)
+			end
+		end
+		local function scanHubs(root)
+			if typeof(root) ~= "Instance" then
+				return
+			end
+			for _, child in root:GetChildren() do
+				if child:IsA("ScreenGui") and string.sub(child.Name, 1, 6) == "Zinoos" then
+					scan(child)
+				end
+			end
+		end
+		local function watch(root)
+			if typeof(root) ~= "Instance" or streamer.watched[root] then
+				return
+			end
+			streamer.watched[root] = true
+			local conn = root.DescendantAdded:Connect(function(inst)
+				if STATE.streamerMode == true then
+					cover(inst)
+				end
+			end)
+			table.insert(streamer.conns, conn)
+		end
+		local function hold()
+			for inst in pairs(streamer.names) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.names[inst] = nil
+				else
+					local text, changed = hideInText(inst.Text)
+					if changed and inst.Text ~= text then
+						inst.Text = text
+					end
+				end
+			end
+			for inst in pairs(streamer.images) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.images[inst] = nil
+				elseif type(inst.Image) == "string" and isPlayerThumb(inst.Image) then
+					inst.Image = "rbxthumb://type=AvatarHeadShot&id=1&w=420&h=420"
+				end
+			end
+			for board in pairs(streamer.boards) do
+				if typeof(board) ~= "Instance" or board.Parent == nil then
+					streamer.boards[board] = nil
+				elseif board.Enabled then
+					board.Enabled = false
+				end
+			end
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.DisplayDistanceType ~= Enum.HumanoidDisplayDistanceType.None then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			end
+		end
+		local function bindHold()
+			if streamer.step then
+				return
+			end
+			local runService = game:GetService("RunService")
+			local stepName = "ZinoosStreamer" .. tostring(os.clock())
+			streamer.step = stepName
+			runService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function()
+				if not running() or STATE.streamerMode ~= true then
+					pcall(function()
+						runService:UnbindFromRenderStep(stepName)
+					end)
+					if streamer.step == stepName then
+						streamer.step = nil
+					end
+					return
+				end
+				hold()
+			end)
+		end
+		local function unbindHold()
+			if not streamer.step then
+				return
+			end
+			local stepName = streamer.step
+			streamer.step = nil
+			pcall(function()
+				game:GetService("RunService"):UnbindFromRenderStep(stepName)
+			end)
+		end
+		if hide then
+			for inst in pairs(streamer.names) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.names[inst] = nil
+				end
+			end
+			for inst in pairs(streamer.images) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.images[inst] = nil
+				end
+			end
+			if type(Window) == "table" and streamer.anon ~= true then
+				local user = Window.User
+				if type(user) == "table" and type(user.SetAnonymous) == "function" then
+					pcall(user.SetAnonymous, user, true)
+					streamer.anon = true
+				end
+			end
+			local core = game:GetService("CoreGui")
+			local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+			scan(playerGui)
+			scan(core:FindFirstChild("PlayerList"))
+			scan(core:FindFirstChild("ExperienceChat"))
+			local robloxGui = core:FindFirstChild("RobloxGui")
+			scan(robloxGui and robloxGui:FindFirstChild("WindUI"))
+			scanHubs(core)
+			if typeof(gethui) == "function" then
+				pcall(function()
+					scanHubs(gethui())
+				end)
+			end
+			watch(playerGui)
+			watch(core:FindFirstChild("PlayerList"))
+			watch(robloxGui and robloxGui:FindFirstChild("WindUI"))
+			watch(LocalPlayer.Character)
+			local function pin(label, original)
+				if typeof(label) ~= "Instance" or not (label:IsA("TextLabel") or label:IsA("TextButton") or label:IsA("TextBox")) then
+					return
+				end
+				if streamer.names[label] == nil then
+					streamer.names[label] = original or label.Text
+				end
+				local text, changed = hideInText(label.Text)
+				if changed then
+					label.Text = text
+				end
+			end
+			if robloxGui then
+				local wind = robloxGui:FindFirstChild("WindUI")
+				if wind then
+					pin(wind:FindFirstChild("DisplayName", true), LocalPlayer.DisplayName)
+					pin(wind:FindFirstChild("UserName", true), LocalPlayer.Name)
+				end
+			end
+			local list = core:FindFirstChild("PlayerList")
+			if list then
+				local id = tostring(LocalPlayer.UserId)
+				for _, inst in list:GetDescendants() do
+					if inst:IsA("TextLabel") and string.find(inst:GetFullName(), id, 1, true) then
+						pin(inst, LocalPlayer.DisplayName)
+					end
+				end
+			end
+			if not streamer.charHook then
+				streamer.charHook = LocalPlayer.CharacterAdded:Connect(function(character)
+					if STATE.streamerMode == true then
+						watch(character)
+					end
+				end)
+			end
+			bindHold()
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			end
+			if character then
+				for _, board in character:GetDescendants() do
+					if board:IsA("BillboardGui") and board.Enabled then
+						board.Enabled = false
+						streamer.boards[board] = true
+					end
+				end
+			end
+		else
+			unbindHold()
+			for _, conn in ipairs(streamer.conns) do
+				pcall(function()
+					conn:Disconnect()
+				end)
+			end
+			table.clear(streamer.conns)
+			table.clear(streamer.watched)
+			if streamer.charHook then
+				pcall(function()
+					streamer.charHook:Disconnect()
+				end)
+				streamer.charHook = nil
+			end
+			streamer.anon = false
+			if type(Window) == "table" then
+				local user = Window.User
+				if type(user) == "table" and type(user.SetAnonymous) == "function" then
+					pcall(user.SetAnonymous, user, false)
+				end
+			end
+			for inst, text in pairs(streamer.names) do
+				if typeof(inst) == "Instance" and inst.Parent then
+					inst.Text = text
+				end
+			end
+			table.clear(streamer.names)
+			for inst, image in pairs(streamer.images) do
+				if typeof(inst) == "Instance" and inst.Parent then
+					inst.Image = image
+				end
+			end
+			table.clear(streamer.images)
+			for board in pairs(streamer.boards) do
+				if typeof(board) == "Instance" and board.Parent then
+					board.Enabled = true
+				end
+			end
+			table.clear(streamer.boards)
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.Viewer
+			end
+		end
+	end
+	local function applyStreamer(on)
+		maskNames(on == true)
+	end
+	STATE.applyStreamer = applyStreamer
+	task.spawn(function()
+		while running() do
+			if STATE.streamerMode == true then
+				maskNames(true)
+			end
+			task.wait(1)
+		end
+	end)
+
+	local function onToggle(key, on)
+		STATE[key] = on
+		if key == "streamerMode" and STATE.applyStreamer then
+			STATE.applyStreamer(on)
+		end
+		if key == "antiAfk" and on then
+			task.defer(pulseAntiAfk)
+		elseif key == "disable3d" then
+			STATE.apply3d()
+		elseif key == "fpsBoost" then
+			STATE.applyFpsBoost()
+		elseif key == "noPausePopup" then
+			hidePausePopup()
+		elseif key == "walkSpeed" and not on then
+			restoreWalkSpeed()
+		elseif key == "autoClaim" and on then
+			task.spawn(STATE.claimNow)
+		end
+		elevate()
+		saveConfig()
+	end
+
+	local function toggle(parent, title, key, desc)
+		if type(parent) ~= "table" or type(parent.Toggle) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Toggle({
+				Title = title,
+				Desc = desc,
+				Value = STATE[key] == true,
+				Callback = function(value)
+					value = value == true
+					if (STATE[key] == true) == value then
+						return
+					end
+					elevate()
+					onToggle(key, value)
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		STATE.toggleControls[key] = element
+		return element
+	end
+
+	local function syncToggle(key)
+		local element = STATE.toggleControls[key]
+		if type(element) == "table" and element.Value ~= (STATE[key] == true) then
+			elevate()
+			pcall(element.Set, element, STATE[key] == true, false)
+		end
+	end
+
+	local function choice(parent, title, desc, options, getValue, setValue)
+		if type(parent) ~= "table" or type(parent.Dropdown) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Dropdown({
+				Title = title,
+				Desc = desc,
+				Values = options,
+				Value = getValue(),
+				Callback = function(value)
+					if type(value) == "table" then
+						value = value.Title or value.Name
+					end
+					if type(value) ~= "string" or value == getValue() then
+						return
+					end
+					elevate()
+					setValue(value)
+					saveConfig()
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		return element
+	end
+
+	local sections = {}
+	local paragraphSection = {}
+	local pendingReflow = {}
+	local function isShown(box)
+		local frame = typeof(box.ElementFrame) == "Instance" and box.ElementFrame or nil
+		if not frame or not frame.Parent then
+			return false
+		end
+		local node = frame
+		while node and not node:IsA("ScreenGui") do
+			if node:IsA("GuiObject") and not node.Visible then
+				return false
+			end
+			node = node.Parent
+		end
+		return node ~= nil and node.Enabled
+	end
+	local function reflow(box)
+		elevate()
+		if not box or windowGone or box.Opened ~= true or not isShown(box) then
+			return
+		end
+		pcall(box.Open, box, true)
+	end
+	local function reflowShown()
+		for _, box in ipairs(sections) do
+			reflow(box)
+		end
+	end
+	local function queueReflow(box)
+		if not box or pendingReflow[box] then
+			return
+		end
+		pendingReflow[box] = true
+		task.delay(0.1, function()
+			pendingReflow[box] = nil
+			reflow(box)
+		end)
+	end
+
+	local liveText = {}
+	local function info(parent, title, text)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({ Title = title, Desc = text })
+		end)
+		if not ok or type(paragraph) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(paragraph))
+			return nil
+		end
+		liveText[paragraph] = text
+		if parent.__type == "Section" then
+			paragraphSection[paragraph] = parent
+		end
+		return paragraph
+	end
+	local function setInfo(paragraph, text)
+		if paragraph and liveText[paragraph] ~= text then
+			liveText[paragraph] = text
+			elevate()
+			pcall(paragraph.SetDesc, paragraph, text)
+			queueReflow(paragraphSection[paragraph])
+		end
+	end
+
+	local function button(parent, title, desc, icon, callback)
+		if type(parent) ~= "table" or type(parent.Button) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Button({
+				Title = title,
+				Desc = desc,
+				Icon = icon,
+				Callback = function()
+					elevate()
+					local ran, err = pcall(callback)
+					if not ran then
+						notify(title .. " failed", tostring(err))
+					end
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		return element
+	end
+
+	local function section(tab, title, icon)
+		if type(tab) ~= "table" or type(tab.Section) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, box = pcall(function()
+			return tab:Section({ Title = title, Icon = icon, Box = true, Opened = true })
+		end)
+		if not ok or type(box) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(box))
+			return nil
+		end
+		table.insert(sections, box)
+		return box
+	end
+
+	local function confirm(title, content, onYes)
+		local ok = pcall(Window.Dialog, Window, {
+			Title = title,
+			Content = content,
+			Buttons = {
+				{ Title = "Cancel", Variant = "Secondary", Callback = function() end },
+				{ Title = "Confirm", Variant = "Primary", Callback = function()
+					elevate()
+					onYes()
+				end },
+			},
+		})
+		if not ok then
+			onYes()
+		end
+	end
+
+	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
+	local huntTab = Window:Tab({ Title = "Hunting", Icon = "crosshair" })
+	local petTab = Window:Tab({ Title = "Pets", Icon = "paw-print" })
+	local shopTab = Window:Tab({ Title = "Shop", Icon = "store" })
+	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
+	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
+	elevate()
+
+	local overview = info(homeTab, "Overview", "Loading your stats...")
+	button(homeTab, "Start / Stop Hunting", "Turns Auto Hunt on or off", "power", function()
+		local on = STATE.autoHunt ~= true
+		onToggle("autoHunt", on)
+		syncToggle("autoHunt")
+		notify(on and "Hunting started" or "Hunting stopped", "")
+	end)
+	button(homeTab, "Claim Now", "Free chest and the event bonus", "gift", function()
+		task.spawn(function()
+			local count = STATE.claimNow()
+			notify(count > 0 and ("Claimed " .. count) or "Nothing ready", "")
+		end)
+	end)
+	local activityInfo = info(homeTab, "Activity", "Waiting for the next thing the hub does.")
+
+	local huntInfo
+	do
+		local huntBox = section(huntTab, "Hunting", "crosshair")
+		toggle(huntBox, "Auto Hunt", "autoHunt", "Walks onto the shooting line and shoots the most valuable animal in your range, using all the zoom you've got")
+		toggle(huntBox, "Auto Tutorial", "autoTutorial", "New account? Does the game's tutorial for you (hunt, place, dummy, train, gun)")
+		huntInfo = info(huntBox, "Status", "Starting")
+
+		local trainBox = section(huntTab, "Training", "target")
+		toggle(trainBox, "Auto Train", "autoTrain", "Stands on your training dummy's circle so it shoots for you. Every shot is scope points = more range = way more money an animal")
+		toggle(trainBox, "Boost Training", "trainBoost", "Presses the boost button for you so training goes faster")
+		choice(trainBox, "Hunt For (minutes)", "With both on, the hub hunts this long, then trains", MINUTE_OPTIONS, function()
+			return tostring(STATE.huntMinutes)
+		end, function(option)
+			STATE.huntMinutes = tonumber(option) or 4
+		end)
+		choice(trainBox, "Train For (minutes)", "Then trains this long, then goes back to hunting", MINUTE_OPTIONS, function()
+			return tostring(STATE.trainMinutes)
+		end, function(option)
+			STATE.trainMinutes = tonumber(option) or 4
+		end)
+	end
+
+	local petInfo
+	do
+		local petBox = section(petTab, "Your Pen", "paw-print")
+		toggle(petBox, "Auto Equip Best", "autoEquip", "Puts your best earners in your pen whenever you catch a better one")
+		petInfo = info(petBox, "Pets", "Loading")
+
+		local sellBox = section(petTab, "Selling", "coins")
+		toggle(sellBox, "Auto Sell Spares", "autoSell", "Sells backpack pets that earn less than your worst one in the pen, so the backpack (60) never fills up")
+		choice(sellBox, "Sell When Backpack Has", nil, SELL_AT_OPTIONS, function()
+			return tostring(STATE.sellAt)
+		end, function(option)
+			STATE.sellAt = tonumber(option) or 45
+		end)
+		choice(sellBox, "Keep", "Rarity it never sells", SELL_KEEP_OPTIONS, function()
+			return STATE.sellKeep
+		end, function(option)
+			STATE.sellKeep = option
+		end)
+		toggle(sellBox, "Keep Mutated", "keepMutated", "Never sells Gold, Rainbow and other mutated pets")
+	end
+
+	local shopInfo
+	do
+		local buyBox = section(shopTab, "Upgrades", "trending-up")
+		toggle(buyBox, "Auto Upgrade Dummy", "autoDummy", "Buys the next training dummy: more scope points a shot")
+		toggle(buyBox, "Auto Upgrade Farm", "autoFarm", "Buys the next farm level: 2 more pets out earning each level")
+		toggle(buyBox, "Auto Buy Guns", "autoGuns", "Walks to the gun shop, buys the next gun and holds your best one")
+		shopInfo = info(buyBox, "Spending", "The hub buys the cheapest upgrade it can afford first.")
+
+		local claimBox = section(shopTab, "Free Rewards", "gift")
+		toggle(claimBox, "Auto Claim", "autoClaim", "Free chest and the event bonus when they're ready")
+	end
+
+	do
+		local moveBox = section(playerTab, "Movement", "footprints")
+		toggle(moveBox, "Custom Walk Speed", "walkSpeed")
+		choice(moveBox, "Walk Speed", "16 is the normal speed", SPEED_OPTIONS, function()
+			return tostring(STATE.speed)
+		end, function(option)
+			STATE.speed = tonumber(option) or STATE.speed
+		end)
+
+		local clientBox = section(playerTab, "Performance & AFK", "cpu")
+		toggle(clientBox, "Anti AFK", "antiAfk")
+		toggle(clientBox, "Auto Reconnect on Kick", "autoReconnect")
+		toggle(clientBox, "Hide Roblox Pause Popup", "noPausePopup")
+		toggle(clientBox, "Potato Mode", "fpsBoost", "Lowest graphics: plain materials, no decals, flat water, no shadows, fog, glow, particles or lights. Turn off to get it all back")
+		toggle(clientBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
+
+		local serverBox = section(playerTab, "Server", "server")
+		info(serverBox, "This Server", "Job " .. string.sub(game.JobId, 1, 8) .. "... · Place " .. tostring(game.PlaceId))
+		button(serverBox, "Rejoin", nil, "rotate-ccw", function()
+			STATE.rejoin()
+		end)
+		button(serverBox, "Server Hop", nil, "shuffle", function()
+			if not STATE.hop(false) then
+				notify("No other server found", "Try again in a moment")
+			end
+		end)
+		button(serverBox, "Lowest Player Server", nil, "users", function()
+			if not STATE.hop(true) then
+				notify("No other server found", "Try again in a moment")
+			end
+		end)
+		button(serverBox, "Copy Job ID", nil, "copy", function()
+			if typeof(setclipboard) == "function" and pcall(setclipboard, game.JobId) then
+				notify("Job ID copied", game.JobId)
+			else
+				notify("Copy is not available", game.JobId)
+			end
+		end)
+	end
+
+	do
+		local lookBox = section(settingsTab, "Look", "palette")
+		local themes = { "Zinoos" }
+		local okThemes, list = pcall(WindUI.GetThemes, WindUI)
+		if okThemes and type(list) == "table" then
+			for key, value in pairs(list) do
+				local name = type(key) == "string" and key or value
+				if type(name) == "string" and name ~= "Zinoos" and not table.find(themes, name) then
+					table.insert(themes, name)
+				end
+			end
+			table.sort(themes, function(a, b)
+				if a == "Zinoos" then
+					return true
+				end
+				if b == "Zinoos" then
+					return false
+				end
+				return a < b
+			end)
+		end
+		choice(lookBox, "Theme", nil, themes, function()
+			return themeName
+		end, function(option)
+			themeName = option
+			STATE.windTheme = option
+			pcall(WindUI.SetTheme, WindUI, option)
+		end)
+		choice(lookBox, "Menu Size", nil, { "Compact", "Normal", "Large" }, function()
+			return STATE.hubSize or "Compact"
+		end, function(option)
+			STATE.hubSize = option
+			saveConfig()
+			rebuildMenu()
+		end)
+		choice(lookBox, "Open / Close Key (PC)", nil, KEY_OPTIONS, function()
+			return STATE.toggleKey
+		end, function(option)
+			STATE.toggleKey = option
+			pcall(Window.SetToggleKey, Window, Enum.KeyCode[option])
+		end)
+		toggle(lookBox, "Start Hidden", "hideOnStart", "Starts closed: open it with the key or the Zinoos button at the top")
+		toggle(lookBox, "Show FPS", "showFps", "A small FPS and ping counter at the top of your screen")
+		toggle(lookBox, "Streamer Mode", "streamerMode", "Hides your username and display name on the hub, the player list and your nametag")
+		toggle(lookBox, "Hub Notifications", "notifications")
+
+		local configBox = section(settingsTab, "Config", "save")
+		info(configBox, "Saving", "Changes save automatically for this Roblox account.")
+		button(configBox, "Save Now", nil, "save", function()
+			saveConfig()
+			notify("Saved", "Settings saved for " .. LocalPlayer.DisplayName)
+		end)
+
+		local communityBox = section(settingsTab, "Community", "message-circle")
+		button(communityBox, "Copy Discord Invite", "discord.gg/94pC3T6NZG", "copy", function()
+			local invite = "https://discord.gg/94pC3T6NZG"
+			if typeof(setclipboard) == "function" and pcall(setclipboard, invite) then
+				notify("Invite copied", "Paste it in your browser")
+			else
+				notify("Discord invite", invite)
+			end
+		end)
+		button(communityBox, "Unload Hub", "Stops everything and removes the menu", "log-out", function()
+			confirm("Unload Zinoos Hub?", "All automation stops until you run the loader again.", function()
+				task.defer(unloadHub)
+			end)
+		end)
+	end
+
+	pcall(Window.SelectTab, Window, 1)
+	for _, delay in ipairs({ 0.2, 0.6, 1.5 }) do
+		task.delay(delay, reflowShown)
+	end
+	local tabModule = Window.TabModule
+	if type(tabModule) == "table" and type(tabModule.OnChange) == "function" then
+		local previous = tabModule.OnChangeFunc
+		pcall(tabModule.OnChange, tabModule, function(...)
+			if type(previous) == "function" then
+				pcall(previous, ...)
+			end
+			task.delay(0.15, reflowShown)
+			task.delay(0.5, reflowShown)
+		end)
+	end
+
+	local sessionStarted = os.time()
+	local function refresh()
+		local elapsed = math.max(0, os.time() - sessionStarted)
+		local clock = elapsed >= 3600
+			and string.format("%d:%02d:%02d", elapsed // 3600, elapsed % 3600 // 60, elapsed % 60)
+			or string.format("%d:%02d", elapsed // 60, elapsed % 60)
+		elevate()
+		local list = STATE.petList()
+		local out, income = 0, 0
+		for _, pet in ipairs(list) do
+			if pet.Equipped then
+				out += 1
+				income += tonumber(pet.Cash) or 0
+			end
+		end
+		setInfo(overview, string.format(
+			"%s\n$%s  ·  $%s/s from %d pets\nRange Stage %s  ·  Zoom x%.2f  ·  %s scope points\nSession %s",
+			tostring(STATE.status or "Waiting"),
+			shortNumber(cash()),
+			shortNumber(income),
+			out,
+			tostring(STATE.reachStage()),
+			tonumber(attr("ScopeZoom")) or 1,
+			shortNumber(attr("ScopePoints") or 0),
+			clock
+		))
+		local lines = {
+			string.format("Shots %d  ·  Caught %d (%d mutated)", stats.shots, stats.kills, stats.mutated),
+			string.format("Sold %d  ·  Bought %d  ·  Claimed %d", stats.sold, stats.bought, stats.claimed),
+		}
+		local step = STATE.tutorialStep()
+		if step then
+			lines[#lines + 1] = "Tutorial step: " .. tostring(step)
+		end
+		if STATE.antiAfk == true then
+			lines[#lines + 1] = STATE.antiAfkOperational == true and "Anti AFK active" or "Anti AFK waiting for idle"
+		end
+		for _, item in ipairs(STATE.activity) do
+			lines[#lines + 1] = tostring(item)
+		end
+		setInfo(activityInfo, table.concat(lines, "\n"))
+		local mode = STATE.cycle.mode
+		local left = ""
+		if STATE.autoHunt == true and STATE.autoTrain == true then
+			local limit = (mode == "hunt" and STATE.huntMinutes or STATE.trainMinutes) * 60
+			local remain = math.max(0, math.floor(limit - (os.clock() - STATE.cycle.since)))
+			left = string.format("\n%s for %d:%02d more", mode == "hunt" and "Hunting" or "Training", remain // 60, remain % 60)
+		end
+		setInfo(huntInfo, tostring(STATE.status or "Waiting") .. left)
+		setInfo(petInfo, string.format("%d pets (backpack holds 60)  ·  %d in your pen\nPen earns $%s/s", #list, out, shortNumber(income)))
+		setInfo(shopInfo, "The hub buys the cheapest upgrade it can afford first.\n" .. tostring(STATE.shopText or ""))
+	end
+
+	task.spawn(function()
+		while running() and not windowGone do
+			pcall(refresh)
+			task.wait(1)
+		end
+	end)
+
+	if STATE.hideOnStart == true then
+		-- WindUI opens itself again just after it is made (with an animation),
+		-- so an immediate Close left the menu open. Close it once it settles,
+		-- and only while it is showing, so a close can never flip it open.
+		for _, delay in ipairs({ 0.8, 1.6, 3 }) do
+			task.delay(delay, function()
+				if windowGone or not running() then
+					return
+				end
+				elevate()
+				local frame = Window.UIElements and Window.UIElements.Main
+				if typeof(frame) == "Instance" and frame.Parent and frame:IsA("GuiObject") and frame.Visible then
+					pcall(Window.Close, Window)
+				end
+			end)
+		end
+	end
+end
+
+loadSaved()
+STATE.version = "1.0.0"
+
+if running() then
+	elevate()
+	local ok, err = xpcall(installHub, debug.traceback)
+	if not ok then
+		warn("[Zinoos hub] " .. tostring(err))
+	end
+end
+
+-- Hunting, training, tutorial and pets.
+task.spawn(function()
+	elevate()
+	while running() do
+		local ok, err = pcall(function()
+			stepMain()
+			stepPets()
+		end)
+		elevate()
+		if not ok then
+			STATE.detail = tostring(err)
+			warn("[Zinoos hub] " .. tostring(err))
+			task.wait(2)
+		else
+			task.wait(0.1)
+		end
+	end
+end)
+
+-- Shop and rewards.
+task.spawn(function()
+	elevate()
+	task.wait(3)
+	while running() do
+		pcall(stepShop)
+		STATE.shopText = shop.lastText
+		pcall(stepClaims)
+		elevate()
+		task.wait(1)
+	end
+end)
+
+task.spawn(function()
+	elevate()
+	while running() do
+		pcall(stepSpeed)
+		pcall(hidePausePopup)
+		task.wait(0.25)
+	end
+end)
+
+pcall(STATE.apply3d)
+pcall(STATE.applyFpsBoost)
+
+-- The game kicks you after 17 minutes idle; this stops that.
+task.spawn(function()
+	while running() do
+		task.wait(4 * 60)
+		pulseAntiAfk()
+	end
+end)
+
+-- Stop hunting/training cleanly when the hub is unloaded.
+hubCleanup(function()
+	task.spawn(function()
+		elevate()
+		pcall(leaveTraining)
+	end)
+end)
+
+-- FPS counter: a small "60 FPS · 45 ms" label at the top of the screen,
+-- next to the Zinoos button (Settings > Show FPS).
+task.spawn(function()
+	elevate()
+	local RunService_ = game:GetService("RunService")
+	local Stats = game:GetService("Stats")
+	local gui, label = nil, nil
+	local frames = 0
+	trackConnection(RunService_.RenderStepped:Connect(function()
+		frames += 1
+	end))
+	local function build()
+		local ok, parent = pcall(function()
+			return typeof(gethui) == "function" and gethui() or game:GetService("CoreGui")
+		end)
+		if not ok or not parent then
+			return
+		end
+		gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosFps"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 50
+		label = Instance.new("TextLabel")
+		label.AnchorPoint = Vector2.new(0, 0)
+		label.Position = UDim2.new(0.5, 78, 0, 10)
+		label.Size = UDim2.fromOffset(118, 26)
+		label.BackgroundColor3 = Color3.fromRGB(13, 11, 20)
+		label.BackgroundTransparency = 0.25
+		label.TextColor3 = Color3.fromRGB(245, 247, 251)
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 13
+		label.Text = "-- FPS"
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = label
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromHex("8268FF")
+		stroke.Thickness = 1.5
+		stroke.Parent = label
+		label.Parent = gui
+		gui.Parent = parent
+		hubCleanup(function()
+			pcall(function()
+				gui:Destroy()
+			end)
+		end)
+	end
+	local last = os.clock()
+	while running() do
+		task.wait(0.5)
+		elevate()
+		if STATE.showFps == true then
+			if not gui or not gui.Parent then
+				pcall(build)
+			end
+			local now = os.clock()
+			local fps = frames / math.max(now - last, 0.001)
+			frames, last = 0, now
+			local ping = 0
+			pcall(function()
+				ping = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
+			end)
+			if label then
+				label.Text = string.format("%d FPS · %d ms", math.floor(fps + 0.5), ping)
+				label.TextColor3 = fps >= 45 and Color3.fromRGB(140, 255, 170) or (fps >= 25 and Color3.fromRGB(255, 214, 102) or Color3.fromRGB(255, 110, 110))
+			end
+			if gui then
+				gui.Enabled = true
+			end
+		else
+			frames, last = 0, os.clock()
+			if gui then
+				gui.Enabled = false
+			end
+		end
+	end
+end)
+
