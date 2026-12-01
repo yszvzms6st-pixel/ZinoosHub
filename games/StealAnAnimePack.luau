@@ -75,6 +75,10 @@ local STATE = {
 	towerChoice = "Best open",
 	towerMinutes = "5",
 	towerEvery = "30",
+	autoDungeon = false,
+	dungeonChoice = "Double Dungeon",
+	dungeonMinutes = "15",
+	dungeonEvery = "60",
 	traitTarget = "Income x2 or better",
 	autoPotions = true,
 	autoCodes = true,
@@ -171,6 +175,7 @@ local FLAG_KEYS = {
 	AutoGrades = "autoGrades",
 	AutoTraits = "autoTraits",
 	AutoTowers = "autoTowers",
+	AutoDungeon = "autoDungeon",
 	AutoPotions = "autoPotions",
 	AutoCodes = "autoCodes",
 	AntiAfk = "antiAfk",
@@ -198,6 +203,10 @@ for index = 1, 11 do
 end
 local TOWER_MINUTE_OPTIONS = { "3", "5", "10", "20" }
 local TOWER_EVERY_OPTIONS = { "15", "30", "60", "120" }
+local DUNGEON_OPTIONS = { "Double Dungeon", "Infinity Castle" }
+local DUNGEON_LABELS = { ["Double Dungeon"] = "Double Dugeons", ["Infinity Castle"] = "Infinity Castle" }
+local DUNGEON_MINUTE_OPTIONS = { "10", "15", "30", "60", "Until my team falls" }
+local DUNGEON_EVERY_OPTIONS = { "30", "60", "120", "240" }
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
 local CHOICES = {
 	Stage = { key = "stage", options = STAGE_OPTIONS },
@@ -210,6 +219,9 @@ local CHOICES = {
 	TowerChoice = { key = "towerChoice", options = TOWER_OPTIONS },
 	TowerMinutes = { key = "towerMinutes", options = TOWER_MINUTE_OPTIONS },
 	TowerEvery = { key = "towerEvery", options = TOWER_EVERY_OPTIONS },
+	DungeonChoice = { key = "dungeonChoice", options = DUNGEON_OPTIONS },
+	DungeonMinutes = { key = "dungeonMinutes", options = DUNGEON_MINUTE_OPTIONS },
+	DungeonEvery = { key = "dungeonEvery", options = DUNGEON_EVERY_OPTIONS },
 }
 
 local function loadSaved()
@@ -310,6 +322,140 @@ local function character()
 	return nil
 end
 
+-- Dungeons ---------------------------------------------------------------------
+-- A Dungeon is its own server: the game teleports you there and back. The main
+-- game hub writes a small ticket file before it starts one, so this same script,
+-- loaded again in the dungeon server, knows the hub sent you and for how long.
+-- A dungeon you start yourself (no fresh ticket) is left alone.
+local DUNGEON_PLACE = 135412798316370
+local DUNGEON_TICKET = "ZinoosHub/AnimeDungeon.json"
+local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/yszvzms6st-pixel/ZinoosHub/main/ZinoosHub.luau"))()'
+local function readTicket()
+	if typeof(readfile) ~= "function" or typeof(isfile) ~= "function" then
+		return nil
+	end
+	local ok, data = pcall(function()
+		if not isfile(DUNGEON_TICKET) then
+			return nil
+		end
+		return HttpService:JSONDecode(readfile(DUNGEON_TICKET))
+	end)
+	return ok and type(data) == "table" and data or nil
+end
+local function writeTicket(data)
+	if typeof(writefile) ~= "function" then
+		return
+	end
+	if typeof(makefolder) == "function" then
+		pcall(makefolder, "ZinoosHub")
+	end
+	pcall(function()
+		writefile(DUNGEON_TICKET, HttpService:JSONEncode(data))
+	end)
+end
+-- Load the hub again after the teleport (to the dungeon and back).
+local function queueHub()
+	local queue = typeof(queue_on_teleport) == "function" and queue_on_teleport
+		or (typeof(syn) == "table" and typeof(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+	if queue then
+		pcall(queue, HUB_LOADER)
+	end
+end
+
+if game.PlaceId == DUNGEON_PLACE then
+	STATE.dungeonMode = true
+	STATE.status = "In the Dungeon"
+	local ticket = readTicket()
+	local fresh = ticket and ticket.state == "going" and os.time() - (tonumber(ticket.startedAt) or 0) <= 300
+	-- Already inside (the hub got loaded a second time here): carry on with the
+	-- same timer instead of treating it as your own dungeon.
+	local resumed = ticket and ticket.state == "inside" and os.time() - (tonumber(ticket.arrivedAt) or 0) < 3 * 3600
+	if not fresh and not resumed then
+		STATE.status = "In a Dungeon you started (the hub leaves it to you)"
+		return
+	end
+	local remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
+	local towers = remotes and remotes:WaitForChild("Towers", 30)
+	local function towerFire(name, ...)
+		local target = towers and towers:FindFirstChild(name)
+		if target and target:IsA("RemoteEvent") then
+			pcall(target.FireServer, target, ...)
+		end
+	end
+	local function gems()
+		local ok, value = pcall(function()
+			local receiver = require(ReplicatedStorage:WaitForChild("Shared").Modules.DataReceiver)
+			return receiver.Data.Player.Gems
+		end)
+		elevate()
+		return ok and tonumber(value) or 0
+	end
+	local function defeated()
+		local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		local hud = gui and gui:FindFirstChild("DungeonHud")
+		local frame = hud and hud:FindFirstChild("Defeat", true)
+		return frame ~= nil and frame:IsA("GuiObject") and frame.Visible
+	end
+	-- This run's wave, from the banner ("Wave 12  •  BOSS"); the BestWave
+	-- attribute is your all-time best, not the current run.
+	local function wave()
+		local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		local hud = gui and gui:FindFirstChild("DungeonHud")
+		local label = hud and hud:FindFirstChild("wAVE", true)
+		return label and label:IsA("TextLabel") and tonumber(string.match(label.Text, "%d+")) or 0
+	end
+	local untilFall = ticket.untilFall == true
+	local minutes = untilFall and 60 or math.clamp(tonumber(ticket.minutes) or 15, 1, 120)
+	if not resumed then
+		ticket.state = "inside"
+		ticket.arrivedAt = os.time()
+		ticket.gemsBefore = gems()
+		writeTicket(ticket)
+	end
+	local endsAt = (tonumber(ticket.arrivedAt) or os.time()) + minutes * 60
+	local gemsBefore = tonumber(ticket.gemsBefore) or gems()
+	local bestWave = tonumber(ticket.bestWave) or 0
+	task.wait(4)
+	-- The game's own Auto battle and Auto Ult, and its AFK mode so you aren't kicked.
+	towerFire("SetAuto", true)
+	towerFire("SetAutoUlt", true)
+	towerFire("SetAfk", true)
+	local runs = 1
+	while running() and os.time() < endsAt do
+		task.wait(1)
+		bestWave = math.max(bestWave, wave())
+		if defeated() then
+			if untilFall or endsAt - os.time() < 45 then
+				break
+			end
+			task.wait(2)
+			towerFire("Replay")
+			runs += 1
+			task.wait(4)
+			towerFire("SetAuto", true)
+			towerFire("SetAutoUlt", true)
+		end
+		STATE.status = string.format("In the Dungeon · wave %d · run %d · %s left", wave(), runs, untilFall and "until your team falls" or (math.max(0, endsAt - os.time()) // 60 .. " min"))
+	end
+	if not running() then
+		return
+	end
+	ticket.state = "done"
+	ticket.leftAt = os.time()
+	ticket.gems = math.max(0, gems() - gemsBefore)
+	ticket.wave = bestWave
+	ticket.runs = runs
+	ticket.reported = false
+	writeTicket(ticket)
+	STATE.status = "Leaving the Dungeon"
+	queueHub()
+	while running() do
+		towerFire("Exit")
+		task.wait(20)
+	end
+	return
+end
+
 -- Game modules ----------------------------------------------------------------
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local RemoteRoot = ReplicatedStorage:WaitForChild("Remotes")
@@ -339,6 +485,9 @@ local Extra = {
 	Grades = gameModule(Shared.Configs.GradeConfig),
 	Traits = gameModule(Shared.Configs.TraitConfig),
 	Towers = gameModule(Shared.Configs.TowerConfig),
+	TowerUtil = gameModule(Shared.Utilities.TowerUtil),
+	DungeonUtil = gameModule(Shared.Utilities.DungeonUtil),
+	Characters = gameModule(Shared.Configs.CharacterConfig),
 }
 elevate()
 
@@ -2209,6 +2358,158 @@ local function stepTower()
 	return true
 end
 
+-- Dungeons (50B+ Speed): the real Gem source (Gems roll Grades), plus potions,
+-- gear, Lucky Spins and units. The hub picks the same team as the game's
+-- "Equip Best" (Cosmic or better, strongest first), opens a party, starts it and
+-- the game teleports you in. The dungeon side of this script fights with the
+-- game's Auto battle, replays when your team falls, and brings you back.
+local dungeon = { nextTry = os.clock() + 45 }
+do
+	local ticket = readTicket()
+	if ticket and ticket.state == "done" and ticket.reported == false then
+		ticket.reported = true
+		writeTicket(ticket)
+		task.defer(function()
+			noteActivity(string.format("Dungeon: +%s Gems, reached wave %s", tostring(ticket.gems or 0), tostring(ticket.wave or 0)))
+		end)
+	elseif ticket and (ticket.state == "going" or ticket.state == "inside") then
+		-- Came back without the dungeon side finishing (kicked, rejoined): count
+		-- it as a run so the hub doesn't go straight back in.
+		ticket.state = "done"
+		ticket.leftAt = os.time()
+		ticket.reported = true
+		writeTicket(ticket)
+	end
+end
+local function dungeonTeam()
+	local util, characters = Extra.TowerUtil, Extra.Characters
+	local ranks = PacksConfig and PacksConfig.RarityRank or {}
+	local floor = ranks.Cosmic or 7
+	local units = {}
+	for _, list in ipairs({ backpack(), placedList() }) do
+		for _, entry in pairs(list) do
+			if type(entry) == "table" and entry.Kind == "Character" and entry.OpeningCommittedAt == nil and type(entry.CharacterName) == "string" then
+				local info = characters and characters.Get and characters.Get(entry.CharacterName)
+				local stage = info and tostring(info.Stage)
+				local never = util and type(util.NeverPlayable) == "table" and util.NeverPlayable[entry.CharacterName]
+				if info and not never and stage ~= "CraftMachine" and stage ~= "Dungeons" and stage ~= "DungeonPack" and stage ~= "InfinityCastle" then
+					local rank = ranks[entry.Rarity or info.Rarity]
+					if rank and rank >= floor then
+						local okStats, statsOf = pcall(util.GetStats, entry)
+						units[#units + 1] = { id = entry.Id, name = entry.CharacterName, damage = okStats and type(statsOf) == "table" and tonumber(statsOf.Damage) or 0 }
+					end
+				end
+			end
+		end
+	end
+	elevate()
+	table.sort(units, function(a, b)
+		return a.damage > b.damage
+	end)
+	local size = 3
+	if util and type(util.GetTeamSize) == "function" then
+		local okSize, value = pcall(util.GetTeamSize, playerData().Tower)
+		size = okSize and tonumber(value) or size
+	end
+	local ids, names = {}, {}
+	for index = 1, math.min(size, #units) do
+		ids[index] = units[index].id
+		names[index] = units[index].name
+	end
+	return ids, names
+end
+STATE.dungeonTeam = dungeonTeam
+local function dungeonWait()
+	local ticket = readTicket()
+	local last = ticket and tonumber(ticket.leftAt or ticket.startedAt) or 0
+	return math.max(0, last + (tonumber(STATE.dungeonEvery) or 60) * 60 - os.time())
+end
+STATE.dungeonWait = dungeonWait
+local function stepDungeon()
+	if STATE.autoDungeon ~= true or os.clock() < dungeon.nextTry or carrying() then
+		return false
+	end
+	dungeon.nextTry = os.clock() + 60
+	local portal = Extra.Towers and Extra.Towers.Portal
+	local minimum = portal and tonumber(portal.MinimumSpeed) or 50e9
+	if speedStat() < minimum then
+		dungeon.nextTry = os.clock() + 300
+		return false
+	end
+	if dungeonWait() > 0 then
+		return false
+	end
+	if Extra.DungeonUtil and type(Extra.DungeonUtil.GetPortal) == "function" then
+		local okPortal, open = pcall(Extra.DungeonUtil.GetPortal, Workspace:GetServerTimeNow())
+		elevate()
+		if okPortal and open == false then
+			return false
+		end
+	end
+	local ids, names = dungeonTeam()
+	if #ids == 0 then
+		STATE.detail = "No Cosmic or better character for the Dungeon yet"
+		dungeon.nextTry = os.clock() + 600
+		return false
+	end
+	leaveTreadmill()
+	local label = DUNGEON_LABELS[STATE.dungeonChoice] or "Double Dugeons"
+	-- The party remotes answer "Slow down!" when pressed back to back, like a
+	-- player clicking through the window too fast.
+	local function partyCall(name, ...)
+		local ok, result
+		for _ = 1, 4 do
+			ok, result = invoke("DungeonParty", name, ...)
+			if succeeded(ok, result) or reasonOf(ok, result) ~= "Slow down!" then
+				break
+			end
+			task.wait(2.5)
+		end
+		task.wait(1.2)
+		return ok, result
+	end
+	local ok, result = partyCall("SetTeam", ids)
+	if succeeded(ok, result) then
+		ok, result = partyCall("Open", label)
+	end
+	if not succeeded(ok, result) then
+		noteActivity("Dungeon: " .. reasonOf(ok, result))
+		fire("DungeonParty", "Leave")
+		dungeon.nextTry = os.clock() + 300
+		return false
+	end
+	local previous = readTicket()
+	local untilFall = STATE.dungeonMinutes == "Until my team falls"
+	writeTicket({
+		state = "going",
+		startedAt = os.time(),
+		dungeon = label,
+		minutes = tonumber(STATE.dungeonMinutes) or 15,
+		untilFall = untilFall,
+	})
+	queueHub()
+	STATE.status = "Going to the " .. tostring(STATE.dungeonChoice)
+	noteActivity("Dungeon " .. tostring(STATE.dungeonChoice) .. " with " .. table.concat(names, ", "))
+	ok, result = partyCall("Start")
+	if succeeded(ok, result) then
+		-- The game teleports you a few seconds after the start.
+		local started = os.clock()
+		while running() and os.clock() - started < 45 do
+			STATE.status = "Teleporting to the " .. tostring(STATE.dungeonChoice)
+			task.wait(1)
+		end
+	end
+	if not running() then
+		return true
+	end
+	-- Still here: the start or the teleport didn't go through.
+	writeTicket(previous or { state = "done", leftAt = 0, reported = true })
+	fire("DungeonParty", "Leave")
+	noteActivity("Dungeon didn't start: " .. reasonOf(ok, result))
+	dungeon.nextTry = os.clock() + 300
+	return true
+end
+
 -- Codes: each gives a short potion. Tried once per account (the game remembers).
 local CODES = { "KaidoBossBug", "Buubles", "Update3", "ThanksGuys", "FreeAcy", "ThanksFor500K", "BuubWasHere", "StealAnAnimePack", "BestCommunity", "AdminAbuse" }
 local codeTried = {}
@@ -2430,6 +2731,9 @@ local function stepMain()
 	stepTraits()
 	stepUpgrades()
 	stepRebirth()
+	if stepDungeon() then
+		return
+	end
 	if stepTower() then
 		return
 	end
@@ -3642,6 +3946,23 @@ local function installHub()
 		end, function(option)
 			STATE.gradeTarget = option
 		end)
+		local dungeonBox = section(farmTab, "Dungeons", "swords")
+		toggle(dungeonBox, "Auto Dungeon", "autoDungeon", "Needs 50B Speed. Every so often, takes your strongest Cosmic+ characters into a Dungeon (the game teleports you there and back). The game's Auto battle fights, the hub replays when your team falls. Best way to get Gems for Grades, plus potions, gear and units")
+		choice(dungeonBox, "Dungeon", "Which Dungeon to go to", DUNGEON_OPTIONS, function()
+			return STATE.dungeonChoice
+		end, function(option)
+			STATE.dungeonChoice = option
+		end)
+		choice(dungeonBox, "Dungeon Minutes", "How long to stay each time (no stealing while you're in there)", DUNGEON_MINUTE_OPTIONS, function()
+			return STATE.dungeonMinutes
+		end, function(option)
+			STATE.dungeonMinutes = option
+		end)
+		choice(dungeonBox, "Dungeon Every (min)", "How long to steal and train between Dungeon trips", DUNGEON_EVERY_OPTIONS, function()
+			return STATE.dungeonEvery
+		end, function(option)
+			STATE.dungeonEvery = option
+		end)
 		local towerBox = section(farmTab, "Towers", "castle")
 		toggle(towerBox, "Auto Towers", "autoTowers", "Every so often, fights a tower with your best 4 characters using the game's auto battle. Floors can drop Gems, potions, gear, Lucky Spins and units (rare, about 1% each on early towers)")
 		choice(towerBox, "Tower", "Best open = the highest stage tower you can enter", TOWER_OPTIONS, function()
@@ -3905,7 +4226,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.0"
+STATE.version = "1.5.0"
 
 if running() then
 	elevate()
