@@ -690,7 +690,7 @@ local function stepQuests()
 		fire("Bounty", "Reward", claimed + 1)
 		stats.quests += 1
 		local names = { "10 minutes of money", "10 minutes of training boost", "a free egg" }
-		noteActivity("Quest reward: " .. tostring(names[claimed + 1] or ("reward " .. (claimed + 1))))
+		notify("Quest reward", tostring(names[claimed + 1] or ("reward " .. (claimed + 1))))
 	end
 end
 STATE.questText = function()
@@ -749,7 +749,7 @@ local function stepTrails()
 		if can and STATE.autoTrails == true then
 			fire("ClaimTrail", stage)
 			stats.trails += 1
-			noteActivity("Claimed the " .. tostring(AnimalIndex.Trails and AnimalIndex.Trails[stage] or stage) .. " (" .. tostring(stage) .. " Index)")
+			notify("New trail", tostring(AnimalIndex.Trails and AnimalIndex.Trails[stage] or stage) .. " (" .. tostring(stage) .. " Index complete)")
 			task.wait(0.5)
 		end
 	end
@@ -773,7 +773,7 @@ local function stepTrails()
 	elevate()
 	if best and tostring(attr("EquippedTrail") or "") ~= best then
 		fire("EquipTrail", best)
-		noteActivity("Wearing your best trail: " .. tostring(bestName))
+		notify("Wearing your best trail", tostring(bestName))
 	end
 end
 
@@ -837,7 +837,7 @@ do
 			playShot(id, name, scale, mutation, { ... })
 			if index.missing[name] then
 				stats.indexed += 1
-				noteActivity("New in your Index: " .. tostring(name) .. " (" .. tostring(index.missing[name]) .. ")")
+				notify("New in your Index", tostring(name) .. " (" .. tostring(index.missing[name]) .. ")")
 				index.missing[name] = nil
 			end
 			stats.kills += 1
@@ -861,7 +861,16 @@ do
 			if tonumber(scale) and tonumber(scale) > 1 then
 				text = text .. " x" .. tostring(scale)
 			end
-			noteActivity("Caught " .. text)
+			local rank = 0
+			if Eggs and type(Eggs.tierOf) == "function" and type(Eggs.TierRank) == "table" then
+				local okTier, tier = pcall(Eggs.tierOf, name)
+				rank = okTier and tonumber(Eggs.TierRank[tier]) or 0
+			end
+			if mutation or (tonumber(scale) or 1) >= 10 or (rank >= 8 and reachStage() <= 8) then
+				notify("Caught " .. text, "")
+			else
+				noteActivity("Caught " .. text)
+			end
 		end))
 	end
 end
@@ -1192,7 +1201,7 @@ local function stepShop()
 	if cheapest and money() >= cheapest.price then
 		if cheapest.buy() then
 			stats.bought += 1
-			noteActivity("Bought " .. cheapest.label .. " for $" .. shortNumber(cheapest.price))
+			notify("Bought " .. cheapest.label, "$" .. shortNumber(cheapest.price))
 		end
 	end
 	-- Always hold your best gun.
@@ -1491,7 +1500,7 @@ local function stepEggs()
 		conn:Disconnect()
 	end
 	if placed > 0 then
-		noteActivity(string.format("Hatched %d egg%s", placed, placed == 1 and "" or "s"))
+		notify(string.format("Hatched %d egg%s", placed, placed == 1 and "" or "s"), "Your best pets are back in your pen")
 		task.wait(6)
 		pcall(Inventory.send, "EquipBest")
 		elevate()
@@ -1561,7 +1570,7 @@ local function stepMain()
 	if name ~= weather.last then
 		weather.last = name
 		if name then
-			noteActivity("Weather: " .. name .. " (" .. tostring(current.Says or "") .. ")")
+			notify("Weather: " .. name, tostring(current.Says or current.Tip or ""))
 		end
 	end
 	local board = STATE.boardMode
@@ -3050,7 +3059,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.1"
+STATE.version = "1.4.2"
 
 if running() then
 	elevate()
