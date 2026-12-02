@@ -556,6 +556,18 @@ local function reachStage()
 	return ok and number or tonumber(attr("ReachStage")) or 1
 end
 STATE.reachStage = reachStage
+local lastStage = nil
+STATE.atMaxStage = function()
+	if not lastStage then
+		lastStage = 0
+		for number in pairs(Eggs and type(Eggs.StageCash) == "table" and Eggs.StageCash or {}) do
+			if tonumber(number) and number > lastStage then
+				lastStage = number
+			end
+		end
+	end
+	return lastStage > 0 and (tonumber(reachStage()) or 0) >= lastStage
+end
 
 -- Hunting -----------------------------------------------------------------------
 local hunt = { lastShot = 0, lockUntil = 0, shots = {} }
@@ -1584,6 +1596,10 @@ local function stepMain()
 	elseif board == "Range" and wantTrain then
 		-- Leaderboard mode: train nonstop.
 		cycle.mode = "train"
+		cycle.since = os.clock()
+	elseif wantHunt and STATE.atMaxStage() then
+		-- You're on the last stage: more range unlocks nothing, so hunt nonstop.
+		cycle.mode = "hunt"
 		cycle.since = os.clock()
 	elseif wantHunt and wantTrain then
 		local limit = (cycle.mode == "hunt" and huntMinutes or trainMinutes) * 60
@@ -3017,7 +3033,7 @@ local function installHub()
 		setInfo(activityInfo, table.concat(lines, "\n"))
 		local mode = STATE.cycle.mode
 		local left = ""
-		if STATE.autoHunt == true and STATE.autoTrain == true and STATE.boardMode == "Balanced (Money)" and not STATE.weatherNow() then
+		if STATE.autoHunt == true and STATE.autoTrain == true and STATE.boardMode == "Balanced (Money)" and not STATE.weatherNow() and not STATE.atMaxStage() then
 			local limit = (mode == "hunt" and STATE.huntMinutes or STATE.trainMinutes) * 60
 			local remain = math.max(0, math.floor(limit - (os.clock() - STATE.cycle.since)))
 			left = string.format("\n%s for %d:%02d more", mode == "hunt" and "Hunting" or "Training", remain // 60, remain % 60)
@@ -3059,7 +3075,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.2"
+STATE.version = "1.4.3"
 
 if running() then
 	elevate()
