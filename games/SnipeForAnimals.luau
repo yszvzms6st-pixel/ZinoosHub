@@ -44,6 +44,7 @@ end
 local STATE = {
 	_gen = token,
 	autoHunt = true,
+	freeMouse = true,
 	boardMode = "Balanced (Money)",
 	autoTrain = true,
 	trainBoost = true,
@@ -129,6 +130,7 @@ local CONFIG_PATH = "Rayfield/Configurations/ZinoosHub/SnipeForAnimals_" .. tost
 
 local FLAG_KEYS = {
 	AutoHunt = "autoHunt",
+	FreeMouse = "freeMouse",
 	AutoTrain = "autoTrain",
 	TrainBoost = "trainBoost",
 	AutoTutorial = "autoTutorial",
@@ -567,6 +569,27 @@ STATE.atMaxStage = function()
 		end
 	end
 	return lastStage > 0 and (tonumber(reachStage()) or 0) >= lastStage
+end
+
+-- Free mouse while scoped in ----------------------------------------------------
+do
+	local name = "ZinoosSnipeFreeMouse"
+	local bound = false
+	local function unbind()
+		if bound then
+			bound = false
+			pcall(RunService.UnbindFromRenderStep, RunService, name)
+		end
+	end
+	local function frame()
+		if STATE.freeMouse == true and running() and scoped() then
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+			UserInputService.MouseIconEnabled = true
+		end
+	end
+	pcall(RunService.BindToRenderStep, RunService, name, Enum.RenderPriority.Last.Value + 10, frame)
+	bound = true
+	hubCleanup(unbind)
 end
 
 -- Hunting -----------------------------------------------------------------------
@@ -2975,6 +2998,8 @@ local function installHub()
 			STATE.speed = tonumber(option) or STATE.speed
 		end)
 
+		toggle(moveBox, "Free Mouse While Sniping", "freeMouse", "The scope locks your mouse to the middle of the screen. This keeps it free so you can click the hub, other windows and so on while it snipes")
+
 		local clientBox = section(playerTab, "Performance & AFK", "cpu")
 		toggle(clientBox, "Anti AFK", "antiAfk")
 		toggle(clientBox, "Auto Reconnect on Kick", "autoReconnect")
@@ -3196,7 +3221,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.0"
+STATE.version = "1.5.1"
 
 if running() then
 	elevate()
