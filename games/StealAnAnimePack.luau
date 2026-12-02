@@ -365,7 +365,9 @@ end
 local function queueHub()
 	local queue = typeof(queue_on_teleport) == "function" and queue_on_teleport
 		or (typeof(syn) == "table" and typeof(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
-	if queue then
+	if queue and not getgenv().ZinoosHubQueued then
+		-- The loader also queues itself on teleport; only one of them may.
+		getgenv().ZinoosHubQueued = true
 		pcall(queue, HUB_LOADER)
 	end
 end
@@ -4929,7 +4931,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.6"
+STATE.version = "1.6.7"
 
 if running() then
 	elevate()

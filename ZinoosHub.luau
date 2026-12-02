@@ -42,6 +42,18 @@ if not ok or type(source) ~= "string" or source == "" then
 	return
 end
 
+-- After a rejoin, server hop or auto reconnect, load the hub again by itself:
+-- queue this loader for the next teleport, once per server.
+do
+	local genv = getgenv()
+	local queue = typeof(queue_on_teleport) == "function" and queue_on_teleport
+		or (typeof(syn) == "table" and typeof(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+	if queue and not genv.ZinoosHubQueued then
+		genv.ZinoosHubQueued = true
+		pcall(queue, 'loadstring(game:HttpGet("https://raw.githubusercontent.com/yszvzms6st-pixel/ZinoosHub/main/ZinoosHub.luau"))()')
+	end
+end
+
 local chunk, err = loadstring(source, "=ZinoosHub/" .. entry.file)
 if not chunk then
 	warn("[Zinoos hub] The " .. entry.name .. " hub did not compile: " .. tostring(err))
