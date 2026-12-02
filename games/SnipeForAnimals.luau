@@ -1061,6 +1061,35 @@ local function stepPets()
 			end
 			local keepRank = ({ ["Never sell Legendary+"] = 5, ["Never sell Mythic+"] = 6, ["Never sell Epic+"] = 4, ["Sell anything spare"] = 99 })[STATE.sellKeep] or 5
 			local sold, earned = 0, 0
+			-- Keeping nothing spare: put your best in the pen, then sell the whole
+			-- backpack in one go (one by one takes minutes with big backpacks).
+			if keepRank == 99 and STATE.keepMutated ~= true then
+				local better = false
+				for _, pet in ipairs(list) do
+					if not pet.Equipped and (tonumber(pet.Cash) or 0) > worstEquipped then
+						better = true
+						break
+					end
+				end
+				if better then
+					pcall(Inventory.send, "EquipBest")
+					elevate()
+					task.wait(1.5)
+				end
+				for _, pet in ipairs(list) do
+					if not pet.Equipped then
+						sold += 1
+						earned += tonumber(pet.Sell) or 0
+					end
+				end
+				if sold > 0 then
+					pcall(Inventory.send, "SellAll")
+					elevate()
+					stats.sold += sold
+					noteActivity(string.format("Sold %d spare pets for $%s", sold, shortNumber(earned)))
+				end
+				return
+			end
 			for _, pet in ipairs(list) do
 				local rank = tierRank(pet.Animal or "")
 				local keep = pet.Equipped or pet.Locked or (pet.Mutation and STATE.keepMutated == true)
@@ -3075,7 +3104,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.3"
+STATE.version = "1.4.4"
 
 if running() then
 	elevate()
