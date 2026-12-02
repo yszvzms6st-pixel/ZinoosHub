@@ -2593,7 +2593,53 @@ local function installHub()
 	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
 	elevate()
 
-	local overview = info(homeTab, "Overview", "Loading your stats...")
+	-- Home dashboard: a status card on top (with Recommended Settings), then the
+	-- stats and activity as cards.
+	local function card(parent, title, text, icon, color, buttons)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({
+				Title = title,
+				Desc = text,
+				Image = icon,
+				ImageSize = 22,
+				Color = color,
+				Buttons = buttons,
+			})
+		end)
+		if not ok or type(paragraph) ~= "table" then
+			return info(parent, title, text)
+		end
+		liveText[paragraph] = text
+		return paragraph
+	end
+	local function setCardTitle(paragraph, title)
+		if paragraph and paragraph.__zTitle ~= title then
+			paragraph.__zTitle = title
+			elevate()
+			pcall(paragraph.SetTitle, paragraph, title)
+		end
+	end
+	local overview = card(homeTab, "Starting", "Loading your stats...", "activity", Color3.fromHex("#8268FF"), {
+		{
+			Title = "Recommended Settings",
+			Icon = "sparkles",
+			Callback = function()
+				elevate()
+				confirm("Use the recommended settings?", "Puts every feature back to the hub's recommended setup. Your sell and keep settings, walk speed and look settings stay as they are.", function()
+					for key, value in pairs(STATE.recommended or {}) do
+						STATE[key] = value
+					end
+					saveConfig()
+					notify("Recommended settings on", "")
+					rebuildMenu()
+				end)
+			end,
+		},
+	})
 	button(homeTab, "Start / Stop Cutting", "Turns Auto Cut on or off", "power", function()
 		local on = STATE.autoCut ~= true
 		onToggle("autoCut", on)
@@ -2606,7 +2652,7 @@ local function installHub()
 			notify(count > 0 and ("Claimed " .. count) or "Nothing ready", "")
 		end)
 	end)
-	local activityInfo = info(homeTab, "Activity", "Waiting for the next thing the hub does.")
+	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
 
 	local cutInfo
 	do
@@ -2825,6 +2871,7 @@ local function installHub()
 	task.spawn(function()
 		while running() and not windowGone do
 			pcall(refresh)
+			setCardTitle(overview, tostring(STATE.status or "Running"))
 			task.wait(1)
 		end
 	end)
@@ -2848,8 +2895,23 @@ local function installHub()
 	end
 end
 
+-- Recommended settings = this hub's own defaults, saved before your settings
+-- load. Your sell/keep, walk speed and look settings are never part of it.
+do
+	local personal = { walkSpeed = true, streamerMode = true, hideOnStart = true, notifications = true, fpsBoost = true, disable3d = true, showFps = true, admin = true }
+	local snapshot = {}
+	for key, value in pairs(STATE) do
+		if type(key) == "string" and type(value) == "boolean" and not personal[key] and string.sub(key, 1, 1) ~= "_" then
+			local lower = string.lower(key)
+			if not string.find(lower, "sell", 1, true) and not string.find(lower, "keep", 1, true) then
+				snapshot[key] = value
+			end
+		end
+	end
+	STATE.recommended = snapshot
+end
 loadSaved()
-STATE.version = "1.1.4"
+STATE.version = "1.2.0"
 
 if running() then
 	elevate()
