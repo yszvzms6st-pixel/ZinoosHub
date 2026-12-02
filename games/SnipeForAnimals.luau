@@ -2804,20 +2804,94 @@ local function installHub()
 	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
 	elevate()
 
-	local overview = info(homeTab, "Overview", "Loading your stats...")
-	button(homeTab, "Start / Stop Hunting", "Turns Auto Hunt on or off", "power", function()
-		local on = STATE.autoHunt ~= true
-		onToggle("autoHunt", on)
-		syncToggle("autoHunt")
-		notify(on and "Hunting started" or "Hunting stopped", "")
-	end)
-	button(homeTab, "Claim Now", "Free chest and the event bonus", "gift", function()
-		task.spawn(function()
-			local count = STATE.claimNow()
-			notify(count > 0 and ("Claimed " .. count) or "Nothing ready", "")
+	-- Home dashboard: a status card with the main buttons, then live stat cards.
+	local function card(parent, title, text, icon, color, buttons)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({
+				Title = title,
+				Desc = text,
+				Image = icon,
+				ImageSize = 22,
+				Color = color,
+				Buttons = buttons,
+			})
 		end)
-	end)
-	local activityInfo = info(homeTab, "Activity", "Waiting for the next thing the hub does.")
+		if not ok or type(paragraph) ~= "table" then
+			return info(parent, title, text)
+		end
+		liveText[paragraph] = text
+		return paragraph
+	end
+	local function setCardTitle(paragraph, title)
+		if paragraph and paragraph.__zTitle ~= title then
+			paragraph.__zTitle = title
+			elevate()
+			pcall(paragraph.SetTitle, paragraph, title)
+		end
+	end
+
+	-- One click to the fastest setup (your sell settings are left as they are).
+	local BEST = {
+		autoHunt = true, autoTrain = true, trainBoost = true, huntWeather = true,
+		autoQuests = true, completeIndex = true, autoTrails = true, bestTrail = true,
+		autoHatch = true, skipPopups = true, autoTutorial = true, autoEquip = true,
+		autoDummy = true, autoFarm = true, autoGuns = true, autoClaim = true,
+		antiAfk = true, autoReconnect = true, noPausePopup = true,
+		shotAnimation = false,
+	}
+	local function applyBest()
+		for key, value in pairs(BEST) do
+			STATE[key] = value
+		end
+		STATE.boardMode = "Balanced (Money)"
+		STATE.cycle.since = os.clock()
+		saveConfig()
+		notify("Best settings on", "Everything set for the fastest progress. Your sell settings were left alone")
+		rebuildMenu()
+	end
+
+	local statusCard = card(homeTab, "Starting", "Loading your stats...", "activity", Color3.fromHex("#8268FF"), {
+		{
+			Title = "Start / Stop",
+			Icon = "power",
+			Callback = function()
+				elevate()
+				local on = STATE.autoHunt ~= true
+				onToggle("autoHunt", on)
+				syncToggle("autoHunt")
+				notify(on and "Hunting started" or "Hunting stopped", "")
+			end,
+		},
+		{
+			Title = "Best Settings",
+			Icon = "sparkles",
+			Callback = function()
+				elevate()
+				confirm("Use the best settings?", "Turns on everything for the fastest progress (hunting, training, quests, Index, eggs, upgrades, anti AFK) and turns the shot animation off. Your sell settings stay as they are.", applyBest)
+			end,
+		},
+		{
+			Title = "Claim",
+			Icon = "gift",
+			Callback = function()
+				task.spawn(function()
+					elevate()
+					local count = STATE.claimNow()
+					notify(count > 0 and ("Claimed " .. count) or "Nothing ready", "")
+				end)
+			end,
+		},
+	})
+	local moneyCard = card(homeTab, "Money", "Loading...", "wallet", Color3.fromHex("#3BCB6B"))
+	local catchCard = card(homeTab, "Catches", "Loading...", "crosshair", Color3.fromHex("#F2994A"))
+	local rangeCard = card(homeTab, "Range", "Loading...", "target", Color3.fromHex("#4AA8F2"))
+	local boardCard = card(homeTab, "Leaderboards", "Loading...", "trophy", Color3.fromHex("#F6BE3A"))
+	local sessionCard = card(homeTab, "This Session", "Loading...", "clock", Color3.fromHex("#6B7280"))
+	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
 
 	local huntInfo, questInfo, boardInfo
 	do
@@ -3032,18 +3106,36 @@ local function installHub()
 				income += tonumber(pet.Cash) or 0
 			end
 		end
-		setInfo(overview, string.format(
-			"%s\n$%s  ·  $%s/s from %d pets\nRange Stage %s  ·  Zoom x%.2f  ·  %s scope points\n%s\nSession %s",
-			tostring(STATE.status or "Waiting"),
-			shortNumber(cash()),
-			shortNumber(income),
-			out,
-			tostring(STATE.reachStage()),
+		STATE.session = STATE.session or { earned = tonumber(attr("Earned")) or 0, caught = tonumber(attr("Caught")) or 0, at = os.clock() }
+		local session = STATE.session
+		local hours = math.max((os.clock() - session.at) / 3600, 1 / 60)
+		local earnedNow = math.max(0, (tonumber(attr("Earned")) or 0) - session.earned)
+		local caughtNow = math.max(0, (tonumber(attr("Caught")) or 0) - session.caught)
+		setCardTitle(statusCard, tostring(STATE.status or "Waiting"))
+		setInfo(statusCard, string.format("v%s  ·  %s mode  ·  %s\n%s",
+			tostring(STATE.version),
+			tostring(STATE.boardMode),
+			STATE.autoHunt == true and "running" or "paused",
+			STATE.weatherText()))
+		setInfo(moneyCard, string.format("$%s cash\n$%s/s from %d pets in your pen", shortNumber(cash()), shortNumber(income), out))
+		setInfo(catchCard, string.format("%s caught in total\nRarest catch: 1 in %s", shortNumber(attr("Caught") or 0), shortNumber(attr("BestCatch") or 0)))
+		local stage = tonumber(STATE.reachStage()) or 0
+		setInfo(rangeCard, string.format("Stage %d%s  ·  Zoom x%.1f\n%s scope points",
+			stage,
+			STATE.atMaxStage() and " (last stage, maxed)" or "",
 			tonumber(attr("ScopeZoom")) or 1,
-			shortNumber(attr("ScopePoints") or 0),
-			STATE.weatherText(),
-			clock
-		))
+			shortNumber(attr("ScopePoints") or 0)))
+		setInfo(boardCard, STATE.boardText())
+		if os.clock() - session.at < 120 then
+			setInfo(sessionCard, string.format("Running %s\n+$%s earned  ·  %d caught\nHourly rates show after 2 minutes", clock, shortNumber(earnedNow), caughtNow))
+		else
+			setInfo(sessionCard, string.format("Running %s\n+$%s earned  ·  $%s an hour\n%d caught  ·  %d an hour",
+				clock,
+				shortNumber(earnedNow),
+				shortNumber(earnedNow / hours),
+				caughtNow,
+				math.floor(caughtNow / hours + 0.5)))
+		end
 		local lines = {
 			string.format("Shots %d  ·  Caught %d (%d mutated)", stats.shots, stats.kills, stats.mutated),
 			string.format("Sold %d  ·  Bought %d  ·  Claimed %d", stats.sold, stats.bought, stats.claimed),
@@ -3104,7 +3196,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.4"
+STATE.version = "1.5.0"
 
 if running() then
 	elevate()
