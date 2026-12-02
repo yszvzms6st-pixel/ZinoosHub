@@ -44,6 +44,7 @@ end
 local STATE = {
 	_gen = token,
 	autoHunt = true,
+	boardMode = "Balanced (Money)",
 	autoTrain = true,
 	trainBoost = true,
 	huntMinutes = 4,
@@ -162,12 +163,14 @@ local MINUTE_OPTIONS = { "2", "4", "6", "10", "15" }
 local SELL_AT_OPTIONS = { "30", "45", "55" }
 local SELL_KEEP_OPTIONS = { "Never sell Epic+", "Never sell Legendary+", "Never sell Mythic+", "Sell anything spare" }
 local SPEED_OPTIONS = { "16", "24", "32", "50", "75", "100" }
+local BOARD_OPTIONS = { "Balanced (Money)", "Range", "Animals Caught", "Luck" }
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
 local CHOICES = {
 	HuntMinutes = { key = "huntMinutes", options = MINUTE_OPTIONS, number = true },
 	TrainMinutes = { key = "trainMinutes", options = MINUTE_OPTIONS, number = true },
 	SellAt = { key = "sellAt", options = SELL_AT_OPTIONS, number = true },
 	SellKeep = { key = "sellKeep", options = SELL_KEEP_OPTIONS },
+	BoardMode = { key = "boardMode", options = BOARD_OPTIONS },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	WindTheme = { key = "windTheme" },
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
@@ -790,6 +793,12 @@ local function bestTarget()
 				if okShoot and can then
 					local name = model.Name
 					local value = animalValue(name)
+					if STATE.boardMode == "Luck" and Herd and type(Herd.catchOdds) == "function" then
+						local okOdds, odds = pcall(Herd.catchOdds, name, 1, 1)
+						if okOdds and tonumber(odds) then
+							value = tonumber(odds)
+						end
+					end
 					local rank, why = 0, nil
 					if wants[name] then
 						rank, why = 3, "quest"
@@ -1145,7 +1154,7 @@ local function stepShop()
 	if STATE.autoDummy == true then
 		local price, name = nextDummy()
 		if price then
-			options[#options + 1] = { price = price, weight = 0.5, label = "dummy " .. tostring(name), buy = function()
+			options[#options + 1] = { price = price, weight = STATE.boardMode == "Range" and 0.25 or STATE.boardMode == "Luck" and 1 or 0.5, label = "dummy " .. tostring(name), buy = function()
 				fire("AfkUpgrade")
 				return true
 			end }
@@ -1163,7 +1172,7 @@ local function stepShop()
 	if STATE.autoGuns == true then
 		local gun = nextGun()
 		if gun then
-			options[#options + 1] = { price = gun.price, label = "gun " .. tostring(gun.name), buy = function()
+			options[#options + 1] = { price = gun.price, weight = STATE.boardMode == "Luck" and 0.5 or STATE.boardMode == "Range" and 2 or 1, label = "gun " .. tostring(gun.name), buy = function()
 				return buyGun(gun)
 			end }
 		end
@@ -1311,6 +1320,52 @@ local function weatherText()
 end
 STATE.weatherNow = weatherNow
 STATE.weatherText = weatherText
+
+-- The game's global leaderboards (top 50): Money (all you've ever earned),
+-- Animals (how many you've caught) and Luck (your rarest catch).
+local BOARDS = {
+	{ key = "money", label = "Money", attr = "Earned", money = true },
+	{ key = "animals", label = "Animals", attr = "Caught" },
+	{ key = "luck", label = "Luck", attr = "BestCatch", odds = true },
+}
+STATE.boardText = function()
+	local folder = ReplicatedStorage:FindFirstChild("Leaderboards")
+	local lines = {}
+	for _, board in ipairs(BOARDS) do
+		local holder = folder and folder:FindFirstChild(board.key)
+		local ok, rows = pcall(function()
+			return HttpService:JSONDecode(holder.Value)
+		end)
+		local mine = tonumber(attr(board.attr)) or 0
+		local function show(value)
+			if board.money then
+				return "$" .. shortNumber(value)
+			elseif board.odds then
+				return "1 in " .. shortNumber(value)
+			end
+			return shortNumber(value)
+		end
+		if ok and type(rows) == "table" and #rows > 0 then
+			local rank = nil
+			for index, row in ipairs(rows) do
+				if type(row) == "table" and tonumber(row.id) == LocalPlayer.UserId then
+					rank = index
+					break
+				end
+			end
+			if rank then
+				lines[#lines + 1] = string.format("%s: #%d (%s)", board.label, rank, show(mine))
+			else
+				local last = rows[#rows]
+				local need = type(last) == "table" and tonumber(last.value) or 0
+				lines[#lines + 1] = string.format("%s: %s · top 50 needs %s", board.label, show(mine), show(need))
+			end
+		else
+			lines[#lines + 1] = string.format("%s: %s", board.label, show(mine))
+		end
+	end
+	return table.concat(lines, "\n")
+end
 
 local cutscene = { since = nil, promptAt = nil }
 local function stepCutscene()
@@ -1504,8 +1559,17 @@ local function stepMain()
 			noteActivity("Weather: " .. name .. " (" .. tostring(current.Says or "") .. ")")
 		end
 	end
+	local board = STATE.boardMode
 	if current and wantHunt and STATE.huntWeather == true then
 		cycle.mode = "hunt"
+		cycle.since = os.clock()
+	elseif (board == "Animals Caught" or board == "Luck") and wantHunt then
+		-- Leaderboard mode: hunt nonstop.
+		cycle.mode = "hunt"
+		cycle.since = os.clock()
+	elseif board == "Range" and wantTrain then
+		-- Leaderboard mode: train nonstop.
+		cycle.mode = "train"
 		cycle.since = os.clock()
 	elseif wantHunt and wantTrain then
 		local limit = (cycle.mode == "hunt" and huntMinutes or trainMinutes) * 60
@@ -2696,7 +2760,7 @@ local function installHub()
 	end)
 	local activityInfo = info(homeTab, "Activity", "Waiting for the next thing the hub does.")
 
-	local huntInfo, questInfo
+	local huntInfo, questInfo, boardInfo
 	do
 		local huntBox = section(huntTab, "Hunting", "crosshair")
 		toggle(huntBox, "Auto Hunt", "autoHunt", "Walks onto the shooting line and shoots the most valuable animal in your range, using all the zoom you've got")
@@ -2710,6 +2774,15 @@ local function installHub()
 		toggle(huntBox, "Auto Tutorial", "autoTutorial", "New account? Does the game's tutorial for you (hunt, place, dummy, train, gun)")
 		huntInfo = info(huntBox, "Status", "Starting")
 		questInfo = info(huntBox, "Quests & Index", "Loading")
+
+		local boardBox = section(huntTab, "Leaderboard Mode", "trophy")
+		choice(boardBox, "Leaderboard Mode", "Balanced: hunt and train in turns (best for the Money board). Range: train nonstop, dummies first. Animals Caught: hunt nonstop. Luck: hunt nonstop, shoot the rarest animal, guns first", BOARD_OPTIONS, function()
+			return STATE.boardMode
+		end, function(option)
+			STATE.boardMode = option
+			STATE.cycle.since = os.clock()
+		end)
+		boardInfo = info(boardBox, "Your Leaderboards", "Loading")
 
 		local trainBox = section(huntTab, "Training", "target")
 		toggle(trainBox, "Auto Train", "autoTrain", "Stands on your training dummy's circle so it shoots for you. Every shot is scope points = more range = way more money an animal")
@@ -2930,12 +3003,13 @@ local function installHub()
 		setInfo(activityInfo, table.concat(lines, "\n"))
 		local mode = STATE.cycle.mode
 		local left = ""
-		if STATE.autoHunt == true and STATE.autoTrain == true then
+		if STATE.autoHunt == true and STATE.autoTrain == true and STATE.boardMode == "Balanced (Money)" and not STATE.weatherNow() then
 			local limit = (mode == "hunt" and STATE.huntMinutes or STATE.trainMinutes) * 60
 			local remain = math.max(0, math.floor(limit - (os.clock() - STATE.cycle.since)))
 			left = string.format("\n%s for %d:%02d more", mode == "hunt" and "Hunting" or "Training", remain // 60, remain % 60)
 		end
 		setInfo(huntInfo, tostring(STATE.status or "Waiting") .. left)
+		setInfo(boardInfo, "Mode: " .. tostring(STATE.boardMode) .. "\n" .. STATE.boardText())
 		setInfo(questInfo, STATE.questText() .. string.format("\nIndex: %d animals still to catch", STATE.indexMissing()))
 		setInfo(petInfo, string.format("%d pets  ·  %d in your pen  ·  %d eggs\nPen earns $%s/s", #list, out, STATE.eggCount(), shortNumber(income)))
 		setInfo(shopInfo, "The hub buys the cheapest upgrade it can afford first.\n" .. tostring(STATE.shopText or ""))
@@ -2968,7 +3042,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.3.3"
+STATE.version = "1.4.0"
 
 if running() then
 	elevate()
