@@ -973,7 +973,11 @@ local function petState()
 	local state = Inventory and Inventory.state
 	return type(state) == "table" and state or { Pets = {}, MaxEquipped = 8 }
 end
+local petCache = { at = -1, list = {} }
 local function petList()
+	if os.clock() - petCache.at < 1 then
+		return petCache.list
+	end
 	local list = {}
 	for id, pet in pairs(petState().Pets or {}) do
 		if type(pet) == "table" then
@@ -981,6 +985,7 @@ local function petList()
 			list[#list + 1] = pet
 		end
 	end
+	petCache.at, petCache.list = os.clock(), list
 	return list
 end
 STATE.petList = petList
@@ -3017,7 +3022,10 @@ local function installHub()
 
 	task.spawn(function()
 		while running() and not windowGone do
-			pcall(refresh)
+			local frame = Window.UIElements and Window.UIElements.Main
+			if typeof(frame) ~= "Instance" or not frame:IsA("GuiObject") or frame.Visible then
+				pcall(refresh)
+			end
 			task.wait(1)
 		end
 	end)
@@ -3042,7 +3050,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.4.0"
+STATE.version = "1.4.1"
 
 if running() then
 	elevate()
@@ -3058,7 +3066,10 @@ task.spawn(function()
 	while running() do
 		local ok, err = pcall(function()
 			stepMain()
-			stepPets()
+			if os.clock() - (STATE.petsAt or 0) > 1 then
+				STATE.petsAt = os.clock()
+				stepPets()
+			end
 		end)
 		elevate()
 		if not ok then
