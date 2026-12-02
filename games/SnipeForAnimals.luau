@@ -594,6 +594,7 @@ end
 
 -- Hunting -----------------------------------------------------------------------
 local hunt = { lastShot = 0, lockUntil = 0, shots = {} }
+local far = { cache = {}, next = 1, misses = {}, skip = {} }
 STATE.hunt = hunt
 local function cutscenePlaying()
 	if not ShotCutscene or type(ShotCutscene.isPlaying) ~= "function" then
@@ -870,6 +871,13 @@ do
 				return
 			end
 			playShot(id, name, scale, mutation, { ... })
+			for _, entry in pairs(far.cache) do
+				for index2 = #entry.list, 1, -1 do
+					if type(entry.list[index2]) == "table" and entry.list[index2].Id == id then
+						table.remove(entry.list, index2)
+					end
+				end
+			end
 			if index.missing[name] then
 				stats.indexed += 1
 				notify("New in your Index", tostring(name) .. " (" .. tostring(index.missing[name]) .. ")")
@@ -909,6 +917,76 @@ do
 		end))
 	end
 end
+-- Far targets: the game only loads the stages around where your camera looks
+-- (Stages 13-18 at full zoom), so Index and quest animals from earlier stages
+-- (Desert, Snow, Spooky...) never show up. The server still lists every stage's
+-- animals, so the hub asks for the stages it needs and shoots them by id.
+local function farWanted()
+	local names = {}
+	local wants = questWants()
+	for name in pairs(wants) do
+		names[name] = "quest"
+	end
+	if STATE.completeIndex == true then
+		for name in pairs(refreshIndex()) do
+			names[name] = names[name] or "index"
+		end
+	end
+	return names
+end
+local function farStages(names)
+	local list, seen = {}, {}
+	for name in pairs(names) do
+		local stage = animalStage(name)
+		if stage and stage > 0 and not seen[stage] then
+			seen[stage] = true
+			list[#list + 1] = stage
+		end
+	end
+	table.sort(list)
+	return list
+end
+STATE.farWanted = farWanted
+task.spawn(function()
+	elevate()
+	local remote = Remotes:WaitForChild("HerdList", 30)
+	while running() do
+		if remote and STATE.autoHunt == true and (STATE.completeIndex == true or STATE.autoQuests == true) then
+			local stages = farStages(farWanted())
+			if #stages > 0 then
+				far.next = far.next > #stages and 1 or far.next
+				local stage = stages[far.next]
+				far.next += 1
+				local ok, list = pcall(remote.InvokeServer, remote, stage)
+				elevate()
+				if ok and type(list) == "table" then
+					far.cache[stage] = { at = os.clock(), list = list }
+				end
+			end
+		end
+		task.wait(1.5)
+	end
+end)
+local function farTarget()
+	if STATE.completeIndex ~= true and STATE.autoQuests ~= true then
+		return nil
+	end
+	local names = farWanted()
+	local best, bestWhy = nil, nil
+	for _, entry in pairs(far.cache) do
+		if os.clock() - entry.at < 20 then
+			for _, herd in ipairs(entry.list) do
+				local why = type(herd) == "table" and names[herd.Name]
+				if why and not far.skip[herd.Id] and (not best or (why == "quest" and bestWhy ~= "quest")) then
+					best, bestWhy = herd, why
+				end
+			end
+		end
+	end
+	return best, bestWhy
+end
+STATE.farTarget = farTarget
+
 local function stepHunt()
 	if not enterScope() then
 		STATE.status = "Couldn't get onto the shooting line"
@@ -925,6 +1003,21 @@ local function stepHunt()
 	end
 	local cooldown = ((Herd and tonumber(Herd.ShotCooldown)) or 0.3) + 0.05
 	if os.clock() - hunt.lastShot < cooldown then
+		return
+	end
+	local farHerd, farWhy = farTarget()
+	if farHerd then
+		hunt.lastShot = os.clock()
+		fire("ShotFx", Vector3.new(0, tonumber(farHerd.Y) or 0, tonumber(farHerd.Z) or 0))
+		fire("HerdShoot", farHerd.Id)
+		stats.shots += 1
+		hunt.target = farHerd.Name
+		-- An animal that won't go down after a few shots gets skipped for a bit.
+		far.misses[farHerd.Id] = (far.misses[farHerd.Id] or 0) + 1
+		if far.misses[farHerd.Id] >= 4 then
+			far.skip[farHerd.Id] = true
+		end
+		STATE.status = string.format("Hunting · %s · %s (Stage %s)", farHerd.Name, farWhy == "quest" and "for your quest" or "new for your Index", tostring(farHerd.Stage))
 		return
 	end
 	local target, value = bestTarget()
@@ -3221,7 +3314,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.5.1"
+STATE.version = "1.6.0"
 
 if running() then
 	elevate()
