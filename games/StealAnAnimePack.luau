@@ -3069,9 +3069,11 @@ end
 
 -- Dungeons (50B+ Speed): the real Gem source (Gems roll Grades), plus potions,
 -- gear, Lucky Spins and units. The hub picks the same team as the game's
--- "Equip Best" (Cosmic or better, strongest first), opens a party, starts it and
--- the game teleports you in. The dungeon side of this script fights with the
--- game's Auto battle, replays when your team falls, and brings you back.
+-- Equip Best: anyone the game will fight with, Cosmic or better, strongest
+-- first. Craft machine units count. Dungeon and Infinity Castle units still
+-- don't. It opens a party, starts it, and the game teleports you in. The
+-- dungeon side of this script fights with the game's Auto battle, replays
+-- when your team falls, and brings you back.
 local dungeon = { nextTry = os.clock() + 45 }
 do
 	local ticket = readTicket()
@@ -3099,10 +3101,19 @@ local function dungeonTeam()
 		for _, entry in pairs(list) do
 			if type(entry) == "table" and entry.Kind == "Character" and entry.OpeningCommittedAt == nil and type(entry.CharacterName) == "string" then
 				local info = characters and characters.Get and characters.Get(entry.CharacterName)
-				local stage = info and tostring(info.Stage)
-				local never = util and type(util.NeverPlayable) == "table" and util.NeverPlayable[entry.CharacterName]
-				if info and not never and stage ~= "CraftMachine" and stage ~= "Dungeons" and stage ~= "DungeonPack" and stage ~= "InfinityCastle" then
-					local rank = ranks[entry.Rarity or info.Rarity]
+				-- The game's own IsPlayable list. Craft machine units are on it
+				-- now; dungeon, dungeon-pack and Infinity Castle units are not.
+				local playable = false
+				if util and type(util.IsPlayable) == "function" then
+					local okPlay, result = pcall(util.IsPlayable, entry.CharacterName)
+					playable = okPlay and result == true
+				else
+					local stage = info and tostring(info.Stage)
+					local never = util and type(util.NeverPlayable) == "table" and util.NeverPlayable[entry.CharacterName]
+					playable = info ~= nil and not never and stage ~= "Dungeons" and stage ~= "DungeonPack" and stage ~= "InfinityCastle"
+				end
+				if playable then
+					local rank = ranks[entry.Rarity or (info and info.Rarity)]
 					if rank and rank >= floor then
 						local okStats, statsOf = pcall(util.GetStats, entry)
 						units[#units + 1] = { id = entry.Id, name = entry.CharacterName, damage = okStats and type(statsOf) == "table" and tonumber(statsOf.Damage) or 0 }
@@ -5002,7 +5013,7 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-STATE.version = "1.7.1"
+STATE.version = "1.7.2"
 
 if running() then
 	elevate()
