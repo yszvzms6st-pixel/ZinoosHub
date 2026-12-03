@@ -1743,6 +1743,80 @@ function traps.placeOnWay(stageKey, packSpot)
 	end
 end
 
+-- During a mutation event, leave the treadmill only for an event pack that
+-- earns more than your best character and is close enough to the exit to
+-- get home. Anything else keeps the normal train timer.
+function STATE.eventTarget()
+	if not STATE._mutEvent then
+		STATE._mutEvent = gameModule(Shared.Configs.MutationEventConfig)
+		STATE._mutConfig = gameModule(Shared.Configs.MutationConfig)
+	end
+	local eventCfg, mutCfg = STATE._mutEvent, STATE._mutConfig
+	if not eventCfg or type(eventCfg.GetActive) ~= "function" then
+		return nil
+	end
+	local ok, event = pcall(eventCfg.GetActive)
+	if not ok or type(event) ~= "string" then
+		return nil
+	end
+	local mutations = mutCfg and mutCfg.Mutations
+	local characters = Extra.Characters
+	local function cashScore(name, mutation)
+		local info = characters and characters.Get and characters.Get(name)
+		local perSecond = info and tonumber(info.MoneyPerSecond) or 0
+		local mult = 1
+		if mutation and mutations and type(mutations[mutation]) == "table" then
+			mult = tonumber(mutations[mutation].CashMult) or 1
+		end
+		return perSecond * mult
+	end
+	if not STATE._ownedCashAt or os.clock() - STATE._ownedCashAt > 8 then
+		local best = 0
+		for _, list in ipairs({ backpack(), placedList() }) do
+			for _, entry in pairs(list) do
+				if type(entry) == "table" and entry.Kind == "Character" and type(entry.CharacterName) == "string" then
+					best = math.max(best, cashScore(entry.CharacterName, entry.Mutation))
+				end
+			end
+		end
+		STATE._ownedCash = best
+		STATE._ownedCashAt = os.clock()
+	end
+	local bestOwned = STATE._ownedCash or 0
+	local bestPrompt, bestStage, bestScore = nil, nil, bestOwned
+	local top = tonumber(string.match(bestStage(), "%d+")) or 1
+	for _, inst in ipairs(game:GetService("CollectionService"):GetTagged("MutatedCharacter")) do
+		if inst:GetAttribute("Mutation") == event then
+			local prompt = inst:FindFirstChild("StealPrompt", true)
+			if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent and prompt.Parent:IsA("Attachment")
+				and os.clock() >= (failedPacks[packKey(prompt)] or 0)
+				and not (STATE.dodgeTraps == true and traps.near(prompt.Parent.WorldPosition, 2)) then
+				local stage = inst
+				while stage and stage.Parent and stage.Parent.Name ~= "Packs" do
+					stage = stage.Parent
+				end
+				local stageKey = stage and stage.Name
+				local index = tonumber(stageKey and string.match(stageKey, "%d+"))
+				if stage and index and index <= top + STAGE_STRETCH then
+					local entry = stageLosses[stageKey]
+					if not (entry and os.clock() < entry.blockedUntil) then
+						local spot = prompt.Parent.WorldPosition
+						local stretch = index > top
+						local boldness = (entry and entry.scale or 1) * (STATE.safeSeconds / 1.25) * (stretch and STRETCH_REACH or 1)
+						local dist = escape.distance(stage, spot)
+						local allowed = escape.guardDistance(stage, spot) * 2 * boldness
+						local score = cashScore(inst.Name, event)
+						if dist <= allowed and score > bestScore then
+							bestPrompt, bestStage, bestScore = prompt, stageKey, score
+						end
+					end
+				end
+			end
+		end
+	end
+	return bestPrompt, bestStage, event
+end
+
 local function stepSteal()
 	if STATE.autoSteal ~= true or not running() then
 		return false
@@ -1816,8 +1890,15 @@ local function stepSteal()
 				end
 			end
 		end
+		if not prompt and not tutorial then
+			local eventPrompt, eventStage, eventName = STATE.eventTarget()
+			if eventPrompt then
+				prompt, stageKey = eventPrompt, eventStage
+				STATE.detail = tostring(eventName) .. " event"
+			end
+		end
 		if prompt then
-			-- going back for the dropped pack
+			-- going back for the dropped pack, or an event pack worth more than what you have
 		elseif not tutorial and STATE.stage == STAGE_BEST then
 			-- A stage's "recommended speed" is only a guide: what matters is
 			-- getting back out before the guard catches you, which bestPackIn
@@ -1856,8 +1937,17 @@ local function stepSteal()
 		end
 		local label = tostring(prompt:GetAttribute("DetailText") or "a pack")
 		local rarity = tostring(prompt:GetAttribute("DetailRarity") or "")
-		STATE.status = "Going for " .. label .. " (" .. rarity .. ")"
-		STATE.detail = stageKey .. (tutorial and " (tutorial)" or "")
+		local mutation = nil
+		local node = prompt
+		while node and node ~= Workspace do
+			mutation = node:GetAttribute("Mutation") or mutation
+			if mutation then
+				break
+			end
+			node = node.Parent
+		end
+		STATE.status = "Going for " .. label .. " (" .. (mutation or rarity) .. ")"
+		STATE.detail = mutation and (stageKey .. " · " .. mutation .. " event") or (stageKey .. (tutorial and " (tutorial)" or ""))
 		leaveTreadmill()
 		-- Auto Traps: on the way in, drop one of your traps just inside this
 		-- stage's exit, where other thieves run out with their packs.
@@ -3468,7 +3558,13 @@ local function stepMain()
 	end
 	local backlog = waiting >= 6 and STATE.autoTrain == true and tutorialStage() == nil
 	local recovering = STATE.recover ~= nil and os.clock() < STATE.recover.untilT
-	local stealDue = STATE.autoSteal == true and (recovering or (not backlog
+	local eventPrompt, _, eventName = nil, nil, nil
+	if STATE.autoSteal == true and not recovering then
+		eventPrompt, _, eventName = STATE.eventTarget()
+	end
+	-- An event pack that beats what you already own skips the train timer.
+	-- If the event is up and nothing spawned is better, keep training.
+	local stealDue = STATE.autoSteal == true and (eventPrompt or recovering or (not backlog
 		and (STATE.autoTrain ~= true or os.clock() - lastSteal >= trainFor or tutorialStage() ~= nil)))
 	if stealDue then
 		lastSteal = os.clock()
@@ -3485,6 +3581,9 @@ local function stepMain()
 			local left = math.max(0, math.ceil(trainFor - (os.clock() - lastSteal)))
 			STATE.status = backlog and ("Training · " .. waiting .. " packs waiting for room on your plot")
 				or (STATE.autoSteal == true and ("Training · next steal in " .. left .. "s") or "Training on the treadmill")
+		end
+		if eventName and not eventPrompt then
+			STATE.detail = eventName .. " event · nothing better than what you have"
 		end
 	elseif STATE.autoSteal ~= true then
 		STATE.status = "Idle"
@@ -5013,7 +5112,7 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-STATE.version = "1.7.2"
+STATE.version = "1.7.3"
 
 if running() then
 	elevate()
