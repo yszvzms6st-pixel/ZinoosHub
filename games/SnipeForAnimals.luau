@@ -1293,27 +1293,52 @@ local function gunPad()
 	return pad and pad:IsA("BasePart") and pad or nil
 end
 local function buyGun(gun)
+	if STATE.buying == true then
+		return false
+	end
 	local pad = gunPad()
 	local _, root = character()
 	if not pad or not root then
 		return false
 	end
-	leaveScope()
-	leaveTraining()
-	STATE.status = "Buying the " .. tostring(gun.name)
-	local reach = (GunShop and tonumber(GunShop.ServerReach) or 20) - 6
-	walkTo(Vector3.new(pad.Position.X + 8, root.Position.Y, pad.Position.Z), 20, function(r)
-		return flat(r.Position, pad.Position) < reach
+	-- Training and hunting run on another thread and will walk the character
+	-- back if this flag is not set first. The server only accepts the buy
+	-- inside GunShop.ServerReach (20 studs), so a shot from the dummy or the
+	-- scope line is ignored.
+	STATE.buying = true
+	local bought = false
+	local ok, err = pcall(function()
+		leaveScope()
+		leaveTraining()
+		local _, rootNow = character()
+		if not rootNow then
+			return
+		end
+		STATE.status = "Buying the " .. tostring(gun.name)
+		local limit = math.max(4, (GunShop and tonumber(GunShop.ServerReach) or 20) - 3)
+		local arrived = walkTo(Vector3.new(pad.Position.X, rootNow.Position.Y, pad.Position.Z), 25, function(r)
+			return flat(r.Position, pad.Position) <= limit
+		end)
+		local _, here = character()
+		if not arrived or not here or flat(here.Position, pad.Position) > limit then
+			STATE.status = "Couldn't reach the gun shop"
+			return
+		end
+		fire("GunShopBuy", gun.id)
+		task.wait(1)
+		if ownedGuns()[gun.id] then
+			fire("GunShopEquip", gun.id)
+			task.wait(0.5)
+			notify("New gun", tostring(gun.name))
+			bought = true
+		end
 	end)
-	fire("GunShopBuy", gun.id)
-	task.wait(1)
-	if ownedGuns()[gun.id] then
-		fire("GunShopEquip", gun.id)
-		task.wait(0.5)
-		notify("New gun", tostring(gun.name))
-		return true
+	STATE.buying = false
+	if not ok then
+		STATE.detail = tostring(err)
+		return false
 	end
-	return false
+	return bought
 end
 local shop = { at = 0 }
 local function stepShop()
@@ -1759,7 +1784,9 @@ local function stepMain()
 	else
 		cycle.mode = "idle"
 	end
-	if cycle.mode == "hunt" then
+	if STATE.buying == true then
+		-- Gun purchase owns the walk until it is standing on the pad.
+	elseif cycle.mode == "hunt" then
 		stepHunt()
 	elseif cycle.mode == "train" then
 		stepTrain()
@@ -2276,6 +2303,40 @@ local ZINOOS_THEME = {
 	ElementBackground = Color3.fromHex("#1a1628"),
 	ElementBackgroundTransparency = 0,
 }
+
+-- This session's cash and catches. Snapshot only after the save is in, then
+-- add money when the wallet goes up (a purchase does not wipe it) and add
+-- catches when the Caught attribute goes up. Runs while the menu is closed,
+-- so opening it shows the real totals instead of the first empty paint.
+local function trackSession()
+	if attr("DataLoaded") ~= true then
+		return
+	end
+	local wallet = money()
+	local caught = tonumber(attr("Caught")) or 0
+	local session = STATE.session
+	if type(session) ~= "table" or session.ready ~= true then
+		STATE.session = {
+			ready = true,
+			at = os.clock(),
+			wallet = wallet,
+			caughtAt = caught,
+			earned = 0,
+			caught = 0,
+		}
+		return
+	end
+	local gain = wallet - (tonumber(session.wallet) or wallet)
+	if gain > 0.5 then
+		session.earned += gain
+	end
+	session.wallet = wallet
+	local more = caught - (tonumber(session.caughtAt) or caught)
+	if more > 0 then
+		session.caught += more
+	end
+	session.caughtAt = caught
+end
 
 local function installHub()
 	elevate()
@@ -3224,11 +3285,11 @@ local function installHub()
 				income += tonumber(pet.Cash) or 0
 			end
 		end
-		STATE.session = STATE.session or { earned = tonumber(attr("Earned")) or 0, caught = tonumber(attr("Caught")) or 0, at = os.clock() }
-		local session = STATE.session
-		local hours = math.max((os.clock() - session.at) / 3600, 1 / 60)
-		local earnedNow = math.max(0, (tonumber(attr("Earned")) or 0) - session.earned)
-		local caughtNow = math.max(0, (tonumber(attr("Caught")) or 0) - session.caught)
+		trackSession()
+		local session = STATE.session or {}
+		local hours = math.max((os.clock() - (tonumber(session.at) or os.clock())) / 3600, 1 / 60)
+		local earnedNow = tonumber(session.earned) or 0
+		local caughtNow = tonumber(session.caught) or 0
 		setCardTitle(statusCard, tostring(STATE.status or "Waiting"))
 		setInfo(statusCard, string.format("v%s  ·  %s mode  ·  %s\n%s",
 			tostring(STATE.version),
@@ -3314,7 +3375,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.0"
+STATE.version = "1.6.1"
 
 if running() then
 	elevate()
@@ -3351,6 +3412,7 @@ task.spawn(function()
 	elevate()
 	task.wait(3)
 	while running() do
+		pcall(trackSession)
 		pcall(stepShop)
 		STATE.shopText = shop.lastText
 		pcall(stepClaims)
