@@ -716,8 +716,10 @@ trackConnection(RunService.RenderStepped:Connect(function()
 	end
 	local last = aimWatch.last
 	aimWatch.last = value
-	-- Only trust a bar seen rising for a few frames in a row (a fresh bar can
-	-- show the last cast's position for a frame).
+	-- Only trust a bar seen rising (a fresh bar can show the last cast's
+	-- position for a frame). The top of the sweep only lasts about 0.04 s,
+	-- which is two frames, so waiting for a third rising frame missed the
+	-- peak and the cast sat until the fallback.
 	if last and value > last then
 		aimWatch.rising += 1
 	else
@@ -730,7 +732,7 @@ trackConnection(RunService.RenderStepped:Connect(function()
 	-- The game reads the bar about a frame after the press lands, which adds
 	-- ~0.007 on the way up; 0.978 lands it in the 0.98+ (25 points) window
 	-- (measured 0.980-0.986 sent, 25 every time but one 0.979 at 0.976).
-	if aimWatch.rising >= 3 and value >= 0.978 then
+	if aimWatch.rising >= 2 and value >= 0.978 then
 		aimWatch.firedAt = os.clock()
 		task.spawn(tap)
 	end
@@ -806,7 +808,7 @@ end)
 
 local fish = {
 	aimSince = nil,
-	aimDelay = 0.6,
+	aimDelay = 0.25,
 	nextTap = 0,
 	nextCast = 0,
 	wasBusy = false,
@@ -984,6 +986,13 @@ local function stepFillPen()
 	fish.lastFill = os.clock()
 end
 
+-- Rainbow Worm and Neptune Pearl always score 25 on the server, so holding
+-- the bar for them does not change the catch.
+local function equippedPerfect()
+	local info = Config.BaitById and Config.BaitById[tostring(attr("Bait") or "")]
+	return type(info) == "table" and info.PerfectCast == true
+end
+
 local function stepFish()
 	local busy = Cast.busy()
 	if busy then
@@ -991,15 +1000,20 @@ local function stepFish()
 		if Cast.aiming() then
 			fish.aimSince = fish.aimSince or os.clock()
 			fish.lastAim = os.clock()
-			-- With Perfect Cast the bar watcher presses release at the top; this is
-			-- only a fallback if the bar can't be read.
-			local wait = STATE.perfectCast and 8 or fish.aimDelay
-			if os.clock() - fish.aimSince >= wait and os.clock() >= fish.nextTap then
-				fish.nextTap = os.clock() + 0.5
+			-- Perfect bait: let go as soon as the bar is open. Other bait still
+			-- waits for the watcher to hit the top, and lets go after one full
+			-- sweep if the bar never got there.
+			local releaseAfter = 0.2
+			if not equippedPerfect() then
+				releaseAfter = STATE.perfectCast and 3.2 or fish.aimDelay
+			end
+			if os.clock() - fish.aimSince >= releaseAfter and os.clock() >= fish.nextTap then
+				fish.nextTap = os.clock() + 0.35
 				tap()
 			end
 			STATE.status = "Fishing"
-			STATE.detail = (STATE.perfectCast and "Locking a perfect cast" or "Aiming") .. (hunt.target and (" · Index hunting in " .. hunt.target.name) or "")
+			local aimingLabel = equippedPerfect() and "Casting" or (STATE.perfectCast and "Locking a perfect cast" or "Aiming")
+			STATE.detail = aimingLabel .. (hunt.target and (" · Index hunting in " .. hunt.target.name) or "")
 		else
 			fish.aimSince = nil
 			-- Skips the catch card the same way a tap would. Not in the first
@@ -1008,8 +1022,8 @@ local function stepFish()
 			local sinceAim = os.clock() - (fish.lastAim or 0)
 			local sinceStart = os.clock() - (fish.castStartedAt or 0)
 			local okAim, aimingNow = pcall(Cast.aiming)
-			if os.clock() >= fish.nextTap and sinceStart > 2.5 and sinceAim > 0.8 and not (okAim and aimingNow) then
-				fish.nextTap = os.clock() + 0.7
+			if os.clock() >= fish.nextTap and sinceStart > 1.6 and sinceAim > 0.45 and not (okAim and aimingNow) then
+				fish.nextTap = os.clock() + 0.35
 				tap()
 			end
 			STATE.status = "Fishing"
@@ -1021,13 +1035,13 @@ local function stepFish()
 	if fish.wasBusy then
 		fish.wasBusy = false
 		stats.casts += 1
-		fish.nextCast = os.clock() + 0.8
+		fish.nextCast = os.clock() + 0.2
 	end
 	if os.clock() < fish.nextCast then
 		return
 	end
 	if handleCatch() then
-		fish.nextCast = os.clock() + 0.6
+		fish.nextCast = os.clock() + 0.3
 		return
 	end
 	local char = LocalPlayer.Character
@@ -1088,7 +1102,7 @@ local function stepFish()
 			hunt.casts += 1
 		end
 		fish.castStartedAt = os.clock()
-		fish.aimDelay = 0.6 + math.random() * 0.9
+		fish.aimDelay = 0.25 + math.random() * 0.2
 		STATE.status = "Fishing"
 		STATE.detail = "Casting"
 	else
@@ -1555,7 +1569,7 @@ local function stepGhost()
 	end
 	local tier = tostring(result.Tier or "Common")
 	STATE.detail = "Waiting for a bite (" .. tier .. ")"
-	task.wait(result.BiteIn + 0.25)
+	task.wait(result.BiteIn + 0.08)
 	local info = Config.GhostSea.Tiers and Config.GhostSea.Tiers[tier]
 	local taps = math.ceil(tonumber(result.Taps) or (info and tonumber(info.Taps)) or 8)
 	STATE.detail = "Reeling (" .. taps .. " taps)"
@@ -1577,7 +1591,7 @@ local function stepGhost()
 	if STATE.pirateShop ~= "Off" and (ghost.eight >= 6000 or STATE.pirateShop ~= "Save for Kaiju") then
 		pcall(stepPirateShop, true)
 	end
-	task.wait(0.4)
+	task.wait(0.15)
 	return true
 end
 
@@ -3809,7 +3823,7 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-STATE.version = "1.6.0"
+STATE.version = "1.6.1"
 
 if running() then
 	elevate()
