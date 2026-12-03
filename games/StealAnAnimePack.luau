@@ -869,6 +869,16 @@ local function flat(a, b)
 	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
 end
 
+-- How early to let go so the coast ends on the target. A release of
+-- glideFactor x speed (it had learned ~0.3, about 90 studs) plus Slow Mode
+-- braking that coast left a long walk at speed 20 onto the pack and the spot.
+function STATE.glideReach(speed)
+	-- ~0.30 is a full-speed coast (about 90 studs at walk speed 292). Letting
+	-- go that early, then braking, is what made the last stretch a crawl.
+	local factor = math.clamp(tonumber(STATE.glideFactor) or 0.30, 0.12, 0.40)
+	return math.clamp((tonumber(speed) or 0) * factor, 12, 110)
+end
+
 -- The walk speed the game itself gives your Speed stat. After a guard ragdolls
 -- you, the game's ragdoll code puts WalkSpeed back to 50 and its speed code only
 -- fixes it once you stop and start walking again, which a non-stop walk never
@@ -1225,6 +1235,10 @@ end
 -- to close the gap. Run straight at the plot, while keeping the same real
 -- Humanoid input and server-owned walk speed used everywhere else.
 local function runHome(timeout, done)
+	if STATE.slowByHub then
+		invoke("Speed", "SetSlowMode", false)
+		STATE.slowByHub = nil
+	end
 	local started = os.clock()
 	local lastPos, stuckSince = nil, os.clock()
 	while running() and os.clock() - started < timeout do
@@ -1693,7 +1707,7 @@ function traps.placeOnWay(stageKey, packSpot)
 		return spot
 	end, 20, function(root)
 		local velocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
-		return flat(root.Position, spot) < math.max(6, velocity.Magnitude * (STATE.glideFactor or 0.3))
+		return flat(root.Position, spot) < math.max(6, STATE.glideReach(velocity.Magnitude))
 	end)
 	stopMoving()
 	if not reached then
@@ -1866,7 +1880,7 @@ local function stepSteal()
 				return false
 			end
 			local velocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
-			local glide = velocity.Magnitude * (STATE.glideFactor or 0.3)
+			local glide = STATE.glideReach(velocity.Magnitude)
 			if flat(root.Position, spot) < math.max(4, glide) then
 				stopSpeed = velocity.Magnitude
 				stopDir = velocity.Magnitude > 1 and velocity.Unit or nil
@@ -1883,22 +1897,16 @@ local function stepSteal()
 			return false
 		end
 		stopMoving()
-		-- At high speed you slide ~15 studs past the pack (steal reach is 10)
-		-- and the hold cancels. Switch on the game's own Slow Mode (walk speed
-		-- 20), stop dead, creep back onto the pack and hold while standing still.
-		local hadSlow = playerData().SlowMode == true
-		if not hadSlow then
-			STATE.slowByHub = true
-			invoke("Speed", "SetSlowMode", true)
-		end
+		-- Coast at full speed first. Slow Mode (walk speed 20) brakes that
+		-- coast, and the rest of the way was a crawl. Only use it if the
+		-- coast stops short of the pack.
 		local function speedNow()
 			local _, r = character()
 			return r and Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z).Magnitude or 0
 		end
-		-- Learn the slide: where you came to rest compared with the pack.
 		if stopDir and stopSpeed > 40 then
 			local waitRest = os.clock()
-			while speedNow() > 3 and os.clock() - waitRest < 2 and running() do
+			while speedNow() > 14 and os.clock() - waitRest < 1 and running() do
 				task.wait(0.05)
 			end
 			local _, restRoot = character()
@@ -1906,10 +1914,11 @@ local function stepSteal()
 			if restRoot and spotNow then
 				local offset = Vector3.new(restRoot.Position.X - spotNow.X, 0, restRoot.Position.Z - spotNow.Z)
 				local overshoot = offset:Dot(stopDir)
-				STATE.glideFactor = math.clamp((STATE.glideFactor or 0.3) + overshoot / stopSpeed * 0.7, 0.05, 0.8)
+				STATE.glideFactor = math.clamp((STATE.glideFactor or 0.30) + overshoot / stopSpeed * 0.7, 0.12, 0.40)
 			end
 		end
-		local settleEnds = os.clock() + 4
+		local hadSlow = playerData().SlowMode == true
+		local settleEnds = os.clock() + 2
 		while os.clock() < settleEnds and running() do
 			local char, root, hum = character()
 			local spot = promptPosition(prompt)
@@ -1917,18 +1926,26 @@ local function stepSteal()
 				break
 			end
 			local dist = flat(root.Position, spot)
-			if dist <= 3.5 then
+			if dist <= 4 then
 				stopMoving()
-				if speedNow() < 2 then
+				if speedNow() < 10 then
 					break
 				end
 			else
+				if not hadSlow and not STATE.slowByHub then
+					STATE.slowByHub = true
+					invoke("Speed", "SetSlowMode", true)
+				end
 				fixWalkSpeed(char, hum)
 				steer(root, hum, spot)
 			end
 			task.wait(0.05)
 		end
 		stopMoving()
+		if not hadSlow and STATE.slowByHub then
+			invoke("Speed", "SetSlowMode", false)
+			STATE.slowByHub = nil
+		end
 		-- The game switches every prompt off while a cinematic plays and back
 		-- on after. Two cinematics at once (rare pulls opening back to back)
 		-- leave them off for good, and then no steal works, by hand or hub.
@@ -1936,7 +1953,7 @@ local function stepSteal()
 			game:GetService("ProximityPromptService").Enabled = true
 		end)
 		pcall(prompt.InputHoldBegin, prompt)
-		task.wait(1.7)
+		task.wait((tonumber(prompt.HoldDuration) or 1.5) + 0.2)
 		pcall(prompt.InputHoldEnd, prompt)
 		local waited = os.clock()
 		while not carrying() and os.clock() - waited < 2 and running() do
@@ -2051,7 +2068,7 @@ local function freeSpot(area, pack, near)
 	local box = treadmill and treadmill:FindFirstChild("TreadmilBox", true)
 	local avoid = box and box:IsA("BasePart") and box.Position or nil
 	local half = area.Size / 2
-	local step = 3
+	local step = 4
 	-- You have to stand on the spot, and the game only counts you as on your
 	-- plot a little way in from its edge: an edge spot (next to the treadmill)
 	-- left the hub waiting there 12 s for "on your plot" and giving up.
@@ -2067,8 +2084,12 @@ local function freeSpot(area, pack, near)
 		return true
 	end
 	local best, bestScore = nil, math.huge
+	local row = 0
 	for x = -half.X + margin, half.X - margin, step do
-		task.wait() -- spread the scan over frames so the game doesn't stutter
+		row += 1
+		if row % 6 == 0 then
+			task.wait()
+		end
 		for z = -half.Z + margin, half.Z - margin, step do
 			local point = area.CFrame:PointToWorldSpace(Vector3.new(x, half.Y, z))
 			if not (avoid and flat(point, avoid) < 12) and spotIsFree(pack, point, area) and standable(point) then
@@ -2131,65 +2152,64 @@ local function stepPlace()
 	end
 	STATE.status = "Placing " .. tostring(pack.PackName or "a pack")
 	leaveTreadmill()
-	-- Last few studs at the game's Slow Mode walk speed: at full speed the
-	-- slide carried you off the back of the plot ("Couldn't get home") and
-	-- the hub went back to the treadmill without placing, over and over.
-	local function creepTo(target)
-		local hadSlow = playerData().SlowMode == true
-		if not hadSlow then
-			STATE.slowByHub = true
-			invoke("Speed", "SetSlowMode", true)
-		end
-		STATE.detail = "Stepping onto the spot"
-		walkTo(function()
+	if STATE.slowByHub then
+		invoke("Speed", "SetSlowMode", false)
+		STATE.slowByHub = nil
+	end
+	-- Same coast as a steal: let go one slide early and stop on the spot.
+	-- Slow Mode only if that coast finishes short of the plot, and only for
+	-- those last few studs. Braking the whole way in is what made placing crawl.
+	local hadSlow = playerData().SlowMode == true
+	local function speedNow()
+		local _, r = character()
+		return r and Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z).Magnitude or 0
+	end
+	local function approachSpot(target, timeout)
+		STATE.detail = "Running onto the spot"
+		local stopSpeed, stopDir = 0, nil
+		local reached = walkTo(function()
 			return target
-		end, 12, function(root)
-			return flat(root.Position, target) < 3
+		end, timeout, function(root)
+			local velocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
+			if flat(root.Position, target) < math.max(8, STATE.glideReach(velocity.Magnitude)) then
+				stopSpeed = velocity.Magnitude
+				stopDir = velocity.Magnitude > 1 and velocity.Unit or nil
+				return true
+			end
+			return false
 		end)
 		stopMoving()
-		local settle = os.clock()
-		while os.clock() - settle < 1 and running() do
-			local _, r = character()
-			if not r or Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z).Magnitude < 2 then
-				break
-			end
-			task.wait(0.05)
-		end
-		if not hadSlow then
-			invoke("Speed", "SetSlowMode", false)
-			STATE.slowByHub = nil
-		end
-	end
-	-- Stages are up to ~1,200 studs from home: run back first, with time for it.
-	if not inOwnPlot() then
-		STATE.detail = "Running home to place"
-		walkTo(function()
-			return spot
-		end, 90, function(root)
-			local velocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
-			return flat(root.Position, spot) < math.max(10, velocity.Magnitude * (STATE.glideFactor or 0.3))
-		end)
-		do
+		if stopDir and stopSpeed > 40 then
 			local waitRest = os.clock()
-			while os.clock() - waitRest < 1.5 and running() do
-				local _, r = character()
-				if not r or Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z).Magnitude < 3 then
-					break
-				end
+			while speedNow() > 14 and os.clock() - waitRest < 0.8 and running() do
 				task.wait(0.05)
 			end
-		end
-		if not inOwnPlot() then
-			local _, rootHere = character()
-			if rootHere and flat(rootHere.Position, spot) < 250 then
-				creepTo(spot)
+			local _, restRoot = character()
+			if restRoot then
+				local overshoot = Vector3.new(restRoot.Position.X - target.X, 0, restRoot.Position.Z - target.Z):Dot(stopDir)
+				STATE.glideFactor = math.clamp((STATE.glideFactor or 0.30) + overshoot / stopSpeed * 0.7, 0.12, 0.40)
 			end
 		end
-		if not inOwnPlot() then
-			STATE.detail = "Couldn't get home to place, trying again"
-			placeBlockedUntil = os.clock() + 5
-			return false
+		local _, landed = character()
+		if not landed or not inOwnPlot() or flat(landed.Position, target) > 8 then
+			if not hadSlow and not STATE.slowByHub then
+				STATE.slowByHub = true
+				invoke("Speed", "SetSlowMode", true)
+			end
+			STATE.detail = "Stepping onto the spot"
+			walkTo(function()
+				return target
+			end, 3, function(root)
+				return inOwnPlot() and flat(root.Position, target) < 6
+			end)
+			stopMoving()
+			if not hadSlow and STATE.slowByHub then
+				invoke("Speed", "SetSlowMode", false)
+				STATE.slowByHub = nil
+			end
 		end
+		local _, rootHere = character()
+		return reached and rootHere ~= nil and inOwnPlot() and flat(rootHere.Position, target) < 12
 	end
 	-- Already standing on the plot: if the game refuses a spot, try another
 	-- one right away instead of running off and coming back.
@@ -2203,25 +2223,10 @@ local function stepPlace()
 			end
 			STATE.detail = "Trying another spot (" .. attempt .. "/5)"
 		end
-		-- Let go one slide-length early (same as stealing) so you glide onto
-		-- the spot instead of sliding off the plot and walking back.
-		local reached = walkTo(function()
-			return spot
-		end, 15, function(root)
-			local velocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
-			local glide = velocity.Magnitude * (STATE.glideFactor or 0.3)
-			return flat(root.Position, spot) < math.max(10, glide) and (inOwnPlot() or glide > 10)
-		end)
-		-- Wait for the slide to finish before placing.
-		do
-			local waitRest = os.clock()
-			while os.clock() - waitRest < 1.5 and running() do
-				local _, r = character()
-				if not r or Vector3.new(r.AssemblyLinearVelocity.X, 0, r.AssemblyLinearVelocity.Z).Magnitude < 3 then
-					break
-				end
-				task.wait(0.05)
-			end
+		local _, rootHere = character()
+		local reached = rootHere and inOwnPlot() and flat(rootHere.Position, spot) <= 8
+		if not reached then
+			reached = approachSpot(spot, inOwnPlot() and 8 or 25)
 		end
 		if not reached then
 			STATE.detail = "Walking into your plot before placing"
@@ -2242,13 +2247,17 @@ local function stepPlace()
 			pcall(hum.UnequipTools, hum)
 			pcall(hum.EquipTool, hum, tool)
 			fire("Tools", "RequestEquip", { Equipped = true, Tool = tool })
-			task.wait(0.4)
+			task.wait(0.2)
 		end
 		stopMoving()
-		task.wait(0.15)
+		task.wait(0.1)
 		local _, rootNow = character()
 		if not inOwnPlot() or (rootNow and flat(rootNow.Position, spot) > 10) then
-			creepTo(spot)
+			if not approachSpot(spot, 4) then
+				STATE.detail = "Walking into your plot before placing"
+				placeBlockedUntil = os.clock() + 2
+				return false
+			end
 		end
 		local ok, result = invoke("Packs", "PlaceOwned", { PackId = pack.Id, Position = spot })
 		if succeeded(ok, result) then
@@ -4993,7 +5002,7 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-STATE.version = "1.7.0"
+STATE.version = "1.7.1"
 
 if running() then
 	elevate()
