@@ -1315,20 +1315,58 @@ local function buyGun(gun)
 			return
 		end
 		STATE.status = "Buying the " .. tostring(gun.name)
-		local limit = math.max(4, (GunShop and tonumber(GunShop.ServerReach) or 20) - 3)
+		local reach = (GunShop and tonumber(GunShop.ServerReach) or 20)
+		-- Stop well inside the pad. Firing at the edge fails: the server still
+		-- has you back on the path, rejects the buy, then hunting walks you off.
+		local limit = math.max(6, reach - 8)
 		local arrived = walkTo(Vector3.new(pad.Position.X, rootNow.Position.Y, pad.Position.Z), 25, function(r)
 			return flat(r.Position, pad.Position) <= limit
 		end)
-		local _, here = character()
-		if not arrived or not here or flat(here.Position, pad.Position) > limit then
+		local function currentRoot()
+			local _, current = character()
+			return current
+		end
+		local here = currentRoot()
+		if not arrived or not here or flat(here.Position, pad.Position) > reach - 2 then
 			STATE.status = "Couldn't reach the gun shop"
 			return
 		end
-		fire("GunShopBuy", gun.id)
-		task.wait(1)
-		if ownedGuns()[gun.id] then
+		local hum = here.Parent and here.Parent:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum:MoveTo(here.Position)
+		end
+		local settled = os.clock()
+		while running() and os.clock() - settled < 0.8 do
+			task.wait(0.1)
+			here = currentRoot()
+			if not here or flat(here.Position, pad.Position) > reach - 2 then
+				STATE.status = "Couldn't reach the gun shop"
+				return
+			end
+		end
+		local function owned()
+			return ownedGuns()[gun.id] == true
+		end
+		for _ = 1, 2 do
+			if owned() then
+				break
+			end
+			here = currentRoot()
+			if not here or flat(here.Position, pad.Position) > reach - 2 then
+				break
+			end
+			fire("GunShopBuy", gun.id)
+			local started = os.clock()
+			while running() and os.clock() - started < 2 do
+				if owned() then
+					break
+				end
+				task.wait(0.2)
+			end
+		end
+		if owned() then
 			fire("GunShopEquip", gun.id)
-			task.wait(0.5)
+			task.wait(0.4)
 			notify("New gun", tostring(gun.name))
 			bought = true
 		end
@@ -1384,6 +1422,10 @@ local function stepShop()
 		if cheapest.buy() then
 			stats.bought += 1
 			notify("Bought " .. cheapest.label, "$" .. shortNumber(cheapest.price))
+		else
+			-- A failed gun walk used to retry the instant it finished, so hunting
+			-- pulled you away and the next walk started in the same second.
+			shop.at = os.clock()
 		end
 	end
 	-- Always hold your best gun.
@@ -3375,7 +3417,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.1"
+STATE.version = "1.6.2"
 
 if running() then
 	elevate()
