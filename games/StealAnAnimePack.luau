@@ -1744,14 +1744,15 @@ function traps.placeOnWay(stageKey, packSpot)
 end
 
 -- During a mutation event, leave the treadmill only for an event pack that
--- earns more than your best character and is close enough to the exit to
--- get home. Anything else keeps the normal train timer.
+-- would earn more than this player's own best character. Grade, size, trait
+-- and mutation all count, and the stage cap is the one their speed (or their
+-- stage pick) already allows. A newer player's bar is lower than a further
+-- player's. Anything that doesn't clear it keeps the normal train timer.
 function STATE.eventTarget()
 	if not STATE._mutEvent then
 		STATE._mutEvent = gameModule(Shared.Configs.MutationEventConfig)
-		STATE._mutConfig = gameModule(Shared.Configs.MutationConfig)
 	end
-	local eventCfg, mutCfg = STATE._mutEvent, STATE._mutConfig
+	local eventCfg = STATE._mutEvent
 	if not eventCfg or type(eventCfg.GetActive) ~= "function" then
 		return nil
 	end
@@ -1759,34 +1760,35 @@ function STATE.eventTarget()
 	if not ok or type(event) ~= "string" then
 		return nil
 	end
-	local mutations = mutCfg and mutCfg.Mutations
 	local characters = Extra.Characters
-	local function cashScore(name, mutation)
-		local info = characters and characters.Get and characters.Get(name)
-		local perSecond = info and tonumber(info.MoneyPerSecond) or 0
-		local mult = 1
-		if mutation and mutations and type(mutations[mutation]) == "table" then
-			mult = tonumber(mutations[mutation].CashMult) or 1
+	local function incomeOf(entry)
+		if not characters or type(characters.Income) ~= "function" then
+			return 0
 		end
-		return perSecond * mult
+		local okIncome, value = pcall(characters.Income, entry)
+		return okIncome and tonumber(value) or 0
 	end
-	if not STATE._ownedCashAt or os.clock() - STATE._ownedCashAt > 8 then
+	if not STATE._ownedIncomeAt or os.clock() - STATE._ownedIncomeAt > 8 then
 		local best = 0
 		for _, list in ipairs({ backpack(), placedList() }) do
 			for _, entry in pairs(list) do
 				if type(entry) == "table" and entry.Kind == "Character" and type(entry.CharacterName) == "string" then
-					best = math.max(best, cashScore(entry.CharacterName, entry.Mutation))
+					best = math.max(best, incomeOf(entry))
 				end
 			end
 		end
-		STATE._ownedCash = best
-		STATE._ownedCashAt = os.clock()
+		STATE._ownedIncome = best
+		STATE._ownedIncomeAt = os.clock()
 	end
-	local bestOwned = STATE._ownedCash or 0
-	local bestPrompt, bestStage, bestScore = nil, nil, bestOwned
-	local top = tonumber(string.match(bestStage(), "%d+")) or 1
+	local owned = STATE._ownedIncome or 0
+	local pickedPrompt, pickedStage, bestScore = nil, nil, owned
+	local allowedStage, tutorial = targetStage()
+	if tutorial then
+		return nil
+	end
+	local top = tonumber(string.match(tostring(allowedStage), "%d+")) or 1
 	for _, inst in ipairs(game:GetService("CollectionService"):GetTagged("MutatedCharacter")) do
-		if inst:GetAttribute("Mutation") == event then
+		if inst:GetAttribute("Mutation") == event and inst:GetAttribute("MutationGroup") ~= true then
 			local prompt = inst:FindFirstChild("StealPrompt", true)
 			if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent and prompt.Parent:IsA("Attachment")
 				and os.clock() >= (failedPacks[packKey(prompt)] or 0)
@@ -1805,16 +1807,21 @@ function STATE.eventTarget()
 						local boldness = (entry and entry.scale or 1) * (STATE.safeSeconds / 1.25) * (stretch and STRETCH_REACH or 1)
 						local dist = escape.distance(stage, spot)
 						local allowed = escape.guardDistance(stage, spot) * 2 * boldness
-						local score = cashScore(inst.Name, event)
+						local score = incomeOf({
+							CharacterName = inst.Name,
+							Mutation = event,
+							Size = tonumber(inst:GetAttribute("Size")) or 1,
+							Weight = tonumber(inst:GetAttribute("Weight")),
+						})
 						if dist <= allowed and score > bestScore then
-							bestPrompt, bestStage, bestScore = prompt, stageKey, score
+							pickedPrompt, pickedStage, bestScore = prompt, stageKey, score
 						end
 					end
 				end
 			end
 		end
 	end
-	return bestPrompt, bestStage, event
+	return pickedPrompt, pickedStage, event
 end
 
 local function stepSteal()
@@ -5112,7 +5119,7 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-STATE.version = "1.7.3"
+STATE.version = "1.7.4"
 
 if running() then
 	elevate()
