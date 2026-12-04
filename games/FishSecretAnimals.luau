@@ -699,6 +699,22 @@ local function barValue()
 	end
 	return 1 - (marker.Position.Y.Offset - 9) / 372
 end
+local function aimShowing()
+	local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local castGui = gui and gui:FindFirstChild("CastGui")
+	local aim = castGui and castGui:FindFirstChild("Aim")
+	return aim ~= nil and aim:IsA("GuiObject") and aim.Visible == true
+end
+local function reelStopShowing()
+	local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local castGui = gui and gui:FindFirstChild("CastGui")
+	local slots = castGui and castGui:FindFirstChild("Slots")
+	if not slots or not slots:IsA("GuiObject") or not slots.Visible then
+		return false
+	end
+	local tapLabel = slots:FindFirstChild("Tap", true)
+	return tapLabel ~= nil and tapLabel:IsA("GuiObject") and tapLabel.Visible == true
+end
 trackConnection(RunService.RenderStepped:Connect(function()
 	if not running() or STATE.autoFish ~= true or STATE.perfectCast ~= true then
 		aimWatch.last = nil
@@ -997,23 +1013,39 @@ local function stepFish()
 	local busy = Cast.busy()
 	if busy then
 		fish.wasBusy = true
-		if Cast.aiming() then
+		if aimShowing() then
 			fish.aimSince = fish.aimSince or os.clock()
 			fish.lastAim = os.clock()
-			-- Perfect bait: let go as soon as the bar is open. Other bait still
-			-- waits for the watcher to hit the top, and lets go after one full
-			-- sweep if the bar never got there.
-			local releaseAfter = 0.2
-			if not equippedPerfect() then
-				releaseAfter = STATE.perfectCast and 3.2 or fish.aimDelay
+			-- A press while the bar is still at the bottom scores +1. Rainbow
+			-- Worm and Neptune Pearl are already perfect, so they can let go
+			-- straight away. Jackpot Bait is not: only let go near the top.
+			local value = barValue()
+			local release = false
+			if equippedPerfect() then
+				release = os.clock() - fish.aimSince >= 0.2
+			elseif not STATE.perfectCast then
+				release = os.clock() - fish.aimSince >= fish.aimDelay
+			elseif value and value >= 0.96 then
+				release = true
 			end
-			if os.clock() - fish.aimSince >= releaseAfter and os.clock() >= fish.nextTap then
+			if release and os.clock() >= fish.nextTap then
 				fish.nextTap = os.clock() + 0.35
 				tap()
 			end
 			STATE.status = "Fishing"
 			local aimingLabel = equippedPerfect() and "Casting" or (STATE.perfectCast and "Locking a perfect cast" or "Aiming")
 			STATE.detail = aimingLabel .. (hunt.target and (" · Index hunting in " .. hunt.target.name) or "")
+		elseif Cast.aiming() then
+			-- The jackpot reels ask for a stop after the bar is gone. The row
+			-- is already chosen, so this press only finishes the spin. It must
+			-- not happen while the power bar is still up, or the bar scores +1.
+			fish.lastAim = os.clock()
+			if reelStopShowing() and os.clock() >= fish.nextTap then
+				fish.nextTap = os.clock() + 0.4
+				tap()
+			end
+			STATE.status = "Fishing"
+			STATE.detail = "Reeling it in" .. (hunt.target and (" · Index hunting in " .. hunt.target.name) or "")
 		else
 			fish.aimSince = nil
 			-- Skips the catch card the same way a tap would. Not in the first
@@ -1022,7 +1054,7 @@ local function stepFish()
 			local sinceAim = os.clock() - (fish.lastAim or 0)
 			local sinceStart = os.clock() - (fish.castStartedAt or 0)
 			local okAim, aimingNow = pcall(Cast.aiming)
-			if os.clock() >= fish.nextTap and sinceStart > 1.6 and sinceAim > 0.45 and not (okAim and aimingNow) then
+			if os.clock() >= fish.nextTap and sinceStart > 1.6 and sinceAim > 0.45 and not (okAim and aimingNow) and not aimShowing() then
 				fish.nextTap = os.clock() + 0.35
 				tap()
 			end
@@ -3823,7 +3855,7 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-STATE.version = "1.6.1"
+STATE.version = "1.6.2"
 
 if running() then
 	elevate()
