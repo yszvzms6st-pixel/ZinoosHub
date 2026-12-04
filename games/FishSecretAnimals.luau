@@ -1467,7 +1467,7 @@ local function stepDoubloons()
 	if STATE.autoDoubloons ~= true or os.clock() < lair.nextShop then
 		return
 	end
-	lair.nextShop = os.clock() + 5
+	lair.nextShop = os.clock() + 1.5
 	local coins = tonumber(attr("Doubloons")) or 0
 	for _, id in ipairs({ "Line", "Luck" }) do
 		local skill = Config.LairSkillById and Config.LairSkillById[id]
@@ -1991,54 +1991,58 @@ local function stepBuy()
 	if os.clock() < fish.nextBuy then
 		return
 	end
-	fish.nextBuy = os.clock() + 2
-	local money = cash()
-	local options = {}
-	local function add(kind, label, price, buy)
-		if price and price <= money and (fish.buyBlock[kind] or 0) < os.clock() then
-			table.insert(options, { kind = kind, label = label, price = price, buy = buy })
+	-- One purchase used to wait 0.6s, so a run of rods crawled. Buy a few back
+	-- to back, then leave a short gap so a refusal doesn't get hammered.
+	fish.nextBuy = os.clock() + 0.35
+	for _ = 1, 4 do
+		local money = cash()
+		local options = {}
+		local function add(kind, label, price, buy)
+			if price and price <= money and (fish.buyBlock[kind] or 0) < os.clock() then
+				table.insert(options, { kind = kind, label = label, price = price, buy = buy })
+			end
 		end
-	end
-	if STATE.autoBuyRod then
-		local rod, price = nextRod()
-		if rod then
-			add("Rod", rod.Name or rod.Id, price, function()
-				return call("Buy", "Rod", rod.Id)
-			end)
+		if STATE.autoBuyRod then
+			local rod, price = nextRod()
+			if rod then
+				add("Rod", rod.Name or rod.Id, price, function()
+					return call("Buy", "Rod", rod.Id)
+				end)
+			end
 		end
-	end
-	if STATE.autoBuyPen then
-		local row, price = nextPen()
-		if row then
-			add("Pen", tostring(row.Slots or "") .. " slot pen", price, function()
-				return call("BuyTier", "Pen")
-			end)
+		if STATE.autoBuyPen then
+			local row, price = nextPen()
+			if row then
+				add("Pen", tostring(row.Slots or "") .. " slot pen", price, function()
+					return call("BuyTier", "Pen")
+				end)
+			end
 		end
-	end
-	if STATE.autoBuyBar then
-		local row, price = nextBar()
-		if row then
-			add("Bar", row.Name or "Pull-up bar", price, function()
-				return call("BuyTier", "Bar")
-			end)
+		if STATE.autoBuyBar then
+			local row, price = nextBar()
+			if row then
+				add("Bar", row.Name or "Pull-up bar", price, function()
+					return call("BuyTier", "Bar")
+				end)
+			end
 		end
-	end
-	if #options == 0 then
-		return
-	end
-	table.sort(options, function(a, b)
-		return a.price < b.price
-	end)
-	local pick = options[1]
-	local ok, message = pick.buy()
-	if ok then
-		stats.bought += 1
-		notify("Bought " .. pick.label, "$" .. shortNumber(pick.price))
-		fish.nextBuy = os.clock() + 0.6
-	else
-		fish.buyBlock[pick.kind] = os.clock() + 30
-		if type(message) == "string" then
-			noteActivity(pick.label .. ": " .. message)
+		if #options == 0 then
+			return
+		end
+		table.sort(options, function(a, b)
+			return a.price < b.price
+		end)
+		local pick = options[1]
+		local ok, message = pick.buy()
+		if ok then
+			stats.bought += 1
+			notify("Bought " .. pick.label, "$" .. shortNumber(pick.price))
+		else
+			fish.buyBlock[pick.kind] = os.clock() + 30
+			if type(message) == "string" then
+				noteActivity(pick.label .. ": " .. message)
+			end
+			return
 		end
 	end
 end
@@ -3855,7 +3859,7 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-STATE.version = "1.6.2"
+STATE.version = "1.6.3"
 
 if running() then
 	elevate()
