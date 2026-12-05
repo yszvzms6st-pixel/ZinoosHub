@@ -1,7 +1,7 @@
 -- Zinoos hub for Fish for Secret Animals!
--- Same WindUI window as the other Zinoos games. It casts for you (every cast is a
--- perfect cast), puts the best Sea Beasts in your pen, sells the rest, trains at
--- the gym, dives in the Sunken Treasury, buys upgrades and claims the free rewards.
+-- Same WindUI window as the other Zinoos games. Nothing starts on its own:
+-- fishing, training, buying, selling, potions and the rest stay off until you
+-- turn them on. Recommended Settings on Home turns the usual setup on.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -42,46 +42,46 @@ end
 
 local STATE = {
 	_gen = token,
-	autoFish = true,
-	perfectCast = true,
+	autoFish = false,
+	perfectCast = false,
 	catchMode = "Pen best, sell rest",
 	keepRarity = "Legendary",
-	keepMutated = true,
-	autoTrain = true,
+	keepMutated = false,
+	autoTrain = false,
 	split = "Mostly fish",
-	autoDoubleRep = true,
-	autoBuyRod = true,
-	autoBuyPen = true,
-	autoBuyBar = true,
-	autoBuyBait = true,
-	autoBestBait = true,
-	useSpecialBait = true,
-	makeRoom = true,
-	autoClaim = true,
-	autoCodes = true,
-	autoIndex = true,
-	indexHunt = true,
-	jackpotHunt = true,
-	autoAquarium = true,
-	autoHatch = true,
-	autoEquipPets = true,
-	blockOffers = true,
-	autoLair = true,
+	autoDoubleRep = false,
+	autoBuyRod = false,
+	autoBuyPen = false,
+	autoBuyBar = false,
+	autoBuyBait = false,
+	autoBestBait = false,
+	useSpecialBait = false,
+	makeRoom = false,
+	autoClaim = false,
+	autoCodes = false,
+	autoIndex = false,
+	indexHunt = false,
+	jackpotHunt = false,
+	autoAquarium = false,
+	autoHatch = false,
+	autoEquipPets = false,
+	blockOffers = false,
+	autoLair = false,
 	lairSpot = "Hot Spring",
 	lairRisk = "Smart",
 	lairTime = "60s",
-	autoDoubloons = true,
-	autoGhostSea = true,
-	pirateShop = "Save for Kaiju",
-	autoPotions = true,
-	autoFuse = true,
+	autoDoubloons = false,
+	autoGhostSea = false,
+	pirateShop = "Off",
+	autoPotions = false,
+	autoFuse = false,
 	autoPrestige = false,
-	rodSkin = "Best I own",
+	rodSkin = "Don't change",
 	walkSpeed = false,
 	speed = 32,
-	antiAfk = true,
+	antiAfk = false,
 	autoReconnect = false,
-	noPausePopup = true,
+	noPausePopup = false,
 	fpsBoost = false,
 	disable3d = false,
 	hideOnStart = false,
@@ -176,6 +176,51 @@ local FLAG_KEYS = {
 	Notifications = "notifications",
 }
 
+-- What v1.6.3 and earlier turned on by themselves. A saved file that still
+-- matches this was written by the hub, not picked in the menu.
+local OLD_FLAG_DEFAULTS = {
+	AutoFish = true,
+	PerfectCast = true,
+	KeepMutated = true,
+	AutoTrain = true,
+	AutoDoubleRep = true,
+	AutoBuyRod = true,
+	AutoBuyPen = true,
+	AutoBuyBar = true,
+	AutoBuyBait = true,
+	AutoBestBait = true,
+	UseSpecialBait = true,
+	MakeRoom = true,
+	AutoClaim = true,
+	AutoCodes = true,
+	AutoIndex = true,
+	IndexHunt = true,
+	JackpotHunt = true,
+	AutoAquarium = true,
+	AutoHatch = true,
+	AutoEquipPets = true,
+	BlockOffers = true,
+	AutoLair = true,
+	AutoDoubloons = true,
+	AutoGhostSea = true,
+	AutoPotions = true,
+	AutoFuse = true,
+	AutoPrestige = false,
+	WalkSpeed = false,
+	AntiAfk = true,
+	AutoReconnect = false,
+	NoPausePopup = true,
+	FpsBoost = false,
+	Disable3d = false,
+	HideOnStart = false,
+	StreamerMode = false,
+	Notifications = true,
+}
+local OLD_ACTION_CHOICES = {
+	PirateShop = "Save for Kaiju",
+	RodSkin = "Best I own",
+}
+
 local CATCH_OPTIONS = { "Pen best, sell rest", "Keep everything", "Sell everything" }
 local KEEP_OPTIONS = { "Rare", "Epic", "Legendary", "Mythic", "Secret", "Divine" }
 local SPLIT_OPTIONS = { "Mostly fish", "Even", "Mostly train" }
@@ -217,10 +262,26 @@ local function loadSaved()
 	if not ok or type(saved) ~= "table" then
 		return
 	end
-	for flag, key in pairs(FLAG_KEYS) do
-		if type(saved[flag]) == "boolean" then
-			STATE[key] = saved[flag]
+	-- Chosen is written from v1.6.4 on, once the menu actually saves. Older
+	-- files that are still the everything-on defaults stay off.
+	local chosen = saved.Chosen == true
+	local custom = false
+	if not chosen then
+		for flag, key in pairs(FLAG_KEYS) do
+			if key ~= "notifications" and type(saved[flag]) == "boolean" and saved[flag] ~= OLD_FLAG_DEFAULTS[flag] then
+				custom = true
+				break
+			end
 		end
+	end
+	if chosen or custom then
+		for flag, key in pairs(FLAG_KEYS) do
+			if type(saved[flag]) == "boolean" then
+				STATE[key] = saved[flag]
+			end
+		end
+	elseif type(saved.Notifications) == "boolean" then
+		STATE.notifications = saved.Notifications
 	end
 	if type(saved.Speed) == "number" then
 		STATE.speed = math.clamp(saved.Speed, 16, 100)
@@ -228,7 +289,10 @@ local function loadSaved()
 	for flag, choice in pairs(CHOICES) do
 		local value = saved[flag]
 		if type(value) == "string" and (not choice.options or table.find(choice.options, value)) then
-			STATE[choice.key] = value
+			local old = OLD_ACTION_CHOICES[flag]
+			if chosen or custom or old == nil or value ~= old then
+				STATE[choice.key] = value
+			end
 		end
 	end
 	for flag, key in pairs(LIST_KEYS) do
@@ -253,7 +317,7 @@ local function saveConfig()
 		pcall(makefolder, "Rayfield/Configurations")
 		pcall(makefolder, "Rayfield/Configurations/ZinoosHub")
 	end
-	local payload = { Speed = STATE.speed }
+	local payload = { Speed = STATE.speed, Chosen = true }
 	for flag, key in pairs(FLAG_KEYS) do
 		payload[flag] = STATE[key] == true
 	end
@@ -891,7 +955,7 @@ end
 -- while you are casting, training or down in the Treasury. So this picks what
 -- to sell here, and the main loop walks over and sells it between casts.
 local function stepSellExtras()
-	if os.clock() < fish.nextSell or STATE.catchMode == nil or fish.sellList then
+	if STATE.autoFish ~= true or os.clock() < fish.nextSell or STATE.catchMode == nil or fish.sellList then
 		return
 	end
 	fish.nextSell = os.clock() + 15
@@ -994,7 +1058,7 @@ local function stepSellTrip()
 end
 
 local function stepFillPen()
-	if STATE.catchMode == "Sell everything" or os.clock() < fish.nextFill then
+	if STATE.autoFish ~= true or STATE.catchMode == "Sell everything" or os.clock() < fish.nextFill then
 		return
 	end
 	fish.nextFill = os.clock() + 30
@@ -1303,6 +1367,9 @@ local function lootWords(got)
 end
 
 local function stepLeaveLair()
+	if STATE.autoFish ~= true and STATE.autoTrain ~= true and STATE.autoGhostSea ~= true then
+		return false
+	end
 	if not inLair() or os.clock() < lair.nextLeave then
 		return false
 	end
@@ -1896,7 +1963,7 @@ local function stepMain()
 		if stepGhost() then
 			return
 		end
-	elseif aboardGhost() and not raidState() then
+	elseif aboardGhost() and not raidState() and STATE.autoGhostSea == true then
 		if leaveGhost() then
 			return
 		end
@@ -3487,7 +3554,7 @@ local function installHub()
 			Icon = "sparkles",
 			Callback = function()
 				elevate()
-				confirm("Use the recommended settings?", "Puts every feature back to the hub's recommended setup. Your sell and keep settings, walk speed and look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on the usual fishing, training, buying and reward setup. Your sell and keep settings, walk speed and look settings stay as they are.", function()
 					for key, value in pairs(STATE.recommended or {}) do
 						STATE[key] = value
 					end
@@ -3843,23 +3910,42 @@ local function installHub()
 	end
 end
 
--- Recommended settings = this hub's own defaults, saved before your settings
--- load. Your sell/keep, walk speed and look settings are never part of it.
-do
-	local personal = { walkSpeed = true, streamerMode = true, hideOnStart = true, notifications = true, fpsBoost = true, disable3d = true, showFps = true, admin = true }
-	local snapshot = {}
-	for key, value in pairs(STATE) do
-		if type(key) == "string" and type(value) == "boolean" and not personal[key] and string.sub(key, 1, 1) ~= "_" then
-			local lower = string.lower(key)
-			if not string.find(lower, "sell", 1, true) and not string.find(lower, "keep", 1, true) then
-				snapshot[key] = value
-			end
-		end
-	end
-	STATE.recommended = snapshot
-end
+-- Recommended settings is the old ready-to-play setup. It is a button now,
+-- not what happens when the script runs. Sell/keep, walk speed and look stay out.
+STATE.recommended = {
+	autoFish = true,
+	perfectCast = true,
+	autoTrain = true,
+	autoDoubleRep = true,
+	autoBuyRod = true,
+	autoBuyPen = true,
+	autoBuyBar = true,
+	autoBuyBait = true,
+	autoBestBait = true,
+	useSpecialBait = true,
+	makeRoom = true,
+	autoClaim = true,
+	autoCodes = true,
+	autoIndex = true,
+	indexHunt = true,
+	jackpotHunt = true,
+	autoAquarium = true,
+	autoHatch = true,
+	autoEquipPets = true,
+	blockOffers = true,
+	autoLair = true,
+	autoDoubloons = true,
+	autoGhostSea = true,
+	autoPotions = true,
+	autoFuse = true,
+	autoPrestige = false,
+	antiAfk = true,
+	autoReconnect = false,
+	noPausePopup = true,
+	pirateShop = "Save for Kaiju",
+}
 loadSaved()
-STATE.version = "1.6.3"
+STATE.version = "1.6.4"
 
 if running() then
 	elevate()
