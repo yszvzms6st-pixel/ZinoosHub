@@ -109,7 +109,7 @@ local CASH_RESERVE_VALUES = {
 
 local STATE = {
 	_gen = token,
-	version = "3.7.0",
+	version = "3.8.0",
 	animalsCache = nil,
 	trainOnBoost = true,
 	autoRingRush = true,
@@ -118,6 +118,9 @@ local STATE = {
 	feastGoal = "Animals first",
 	autoDeepFreeze = true,
 	autoAdvent = true,
+	autoSnowGlobe = true,
+	autoChristmas = true,
+	autoSkiChase = true,
 	streamerMode = false,
 	dreamBuy = false,
 	dreamPotionBuy = false,
@@ -289,6 +292,9 @@ local FLAG_KEYS = {
 	AutoFeast = "autoFeast",
 	AutoDeepFreeze = "autoDeepFreeze",
 	AutoAdvent = "autoAdvent",
+	AutoSnowGlobe = "autoSnowGlobe",
+	AutoChristmas = "autoChristmas",
+	AutoSkiChase = "autoSkiChase",
 	StreamerMode = "streamerMode",
 	DreamBuy = "dreamBuy",
 	DreamPotionBuy = "dreamPotionBuy",
@@ -3025,6 +3031,367 @@ do
 		return table.concat(lines, "\n")
 	end
 end
+
+-- Snow Globe. Sheriff Flake's wanted board. The hub talks to him once, fills
+-- the three posters from animals the game itself would accept, fuses when the
+-- board is full, and reveals the result. Overcharged animals are left alone.
+do
+	local SnowGlobe = optionalRequire(ReplicatedStorage:FindFirstChild("Shared"), "SnowGlobe")
+	local config = SnowGlobe and type(SnowGlobe.Config) == "table" and SnowGlobe.Config or nil
+	local globe = { nextCheck = 0, talked = false, fusions = 0, status = nil }
+	STATE.globe = globe
+
+	local function helper(name, ...)
+		local fn = SnowGlobe and SnowGlobe[name]
+		if type(fn) ~= "function" then
+			return nil
+		end
+		local packed = table.pack(pcall(fn, ...))
+		elevate()
+		if not packed[1] then
+			return nil
+		end
+		return table.unpack(packed, 2, packed.n)
+	end
+
+	local function globeData()
+		local value = getData("SnowGlobe")
+		return type(value) == "table" and value or {}
+	end
+
+	local function globeInvoke(...)
+		local result = invoke("SnowGlobe_Action", ...)
+		if result.Reason == "TooFast" then
+			task.wait(0.2)
+			result = invoke("SnowGlobe_Action", ...)
+		end
+		return result
+	end
+
+	local function fusionOf(save)
+		local value = helper("Fusion", save, workspace:GetServerTimeNow())
+		if type(value) == "table" then
+			return value
+		end
+		value = helper("Fusion", save)
+		return type(value) == "table" and value or nil
+	end
+
+	local function sheriff()
+		local stand = workspace:FindFirstChild("SnowGlobeStand")
+		return stand and (stand:FindFirstChild("SheriffFlake") or stand)
+	end
+
+	function globe.step()
+		if STATE.autoSnowGlobe ~= true or not SnowGlobe or not config then
+			return false
+		end
+		local state = helper("State")
+		if type(state) ~= "table" or state.Open ~= true then
+			return false
+		end
+		if helper("IsEligible", LocalPlayer) ~= true then
+			return false
+		end
+		if os.clock() < globe.nextCheck then
+			return false
+		end
+		globe.nextCheck = os.clock() + 3
+		local save = globeData()
+		local fusing = fusionOf(save)
+		if type(fusing) == "table" then
+			if fusing.Ready ~= true then
+				globe.status = "Fusing"
+				return false
+			end
+			local result = globeInvoke("Reveal")
+			if result.Ok then
+				globe.fusions += 1
+				globe.status = "Revealed a fusion"
+				noteActivity("Snow Globe: revealed a fusion")
+				notify("progress", "Snow Globe", "Revealed a fusion")
+			else
+				globe.status = "Reveal: " .. tostring(result.Reason or "rejected")
+			end
+			return true
+		end
+		if save.Talked ~= true and not globe.talked then
+			local spot = sheriff()
+			if not spot then
+				globe.status = "Sheriff Flake isn't in this server"
+				return false
+			end
+			local result = invokeNear("Snow Globe", spot, "SnowGlobe_Action", "Talked")
+			if result.Ok then
+				globe.talked = true
+				globe.status = "Talked to Sheriff Flake"
+				noteActivity("Snow Globe: talked to Sheriff Flake")
+			else
+				globe.status = "Talk: " .. tostring(result.Reason or "rejected")
+			end
+			return result.Ok == true
+		end
+		save = globeData()
+		local board = helper("BoardFor", save)
+		local posters = type(board) == "table" and board.Posters or nil
+		if type(posters) ~= "table" then
+			return false
+		end
+		local slots = type(save.Slots) == "table" and save.Slots or {}
+		local slotList = {}
+		local filled = 0
+		local slotCount = tonumber(SnowGlobe.SLOTS) or 3
+		for index = 1, slotCount do
+			local entry = slots["S" .. index]
+			slotList[index] = entry
+			if type(entry) == "table" then
+				filled += 1
+			end
+		end
+		if filled >= slotCount then
+			local result = globeInvoke("Fuse", "Wanted")
+			if result.Ok then
+				globe.nextCheck = os.clock() + 8
+				globe.status = "Fusing the board"
+				noteActivity("Snow Globe: fused the wanted board")
+				notify("progress", "Snow Globe", "Fusing the wanted board")
+			else
+				globe.status = "Fuse: " .. tostring(result.Reason or "rejected")
+			end
+			return true
+		end
+		local animals = getData("Animals")
+		if type(animals) ~= "table" then
+			return false
+		end
+		local picks = helper("AutoFill", posters, slotList, animals)
+		if type(picks) ~= "table" then
+			globe.status = "No matching animals for this board"
+			return false
+		end
+		local confirm = type(config.ConfirmMutations) == "table" and config.ConfirmMutations or {}
+		local placed = 0
+		for slot, id in pairs(picks) do
+			local entry = animals[id]
+			if type(entry) == "table" and type(entry.Mutation) == "string" and confirm[entry.Mutation] == true then
+				globe.status = "Left an Overcharged animal out of the globe"
+			else
+				local result = globeInvoke("Place", "Wanted", slot, id)
+				if result.Ok then
+					placed += 1
+					filled += 1
+				else
+					globe.status = "Place: " .. tostring(result.Reason or "rejected")
+					break
+				end
+			end
+		end
+		if placed > 0 then
+			noteActivity("Snow Globe: placed " .. tostring(placed) .. (placed == 1 and " animal" or " animals"))
+		end
+		if filled >= slotCount then
+			local result = globeInvoke("Fuse", "Wanted")
+			if result.Ok then
+				globe.nextCheck = os.clock() + 8
+				globe.status = "Fusing the board"
+				noteActivity("Snow Globe: fused the wanted board")
+				notify("progress", "Snow Globe", "Fusing the wanted board")
+			else
+				globe.status = "Fuse: " .. tostring(result.Reason or "rejected")
+			end
+		elseif placed == 0 then
+			globe.status = globe.status or "Waiting on animals for this board"
+		else
+			globe.status = string.format("Board %d/%d", filled, slotCount)
+		end
+		return placed > 0
+	end
+
+	function globe.text()
+		if not SnowGlobe then
+			return "Snow Globe isn't in this server"
+		end
+		local now = workspace:GetServerTimeNow()
+		local state = helper("State")
+		local save = globeData()
+		local lines = {}
+		if type(state) ~= "table" or state.Open ~= true then
+			lines[1] = state and state.Ended and "Snow Globe has ended" or "Snow Globe isn't open"
+		elseif helper("IsEligible", LocalPlayer) ~= true then
+			lines[1] = "The game hasn't opened Snow Globe for you yet"
+		else
+			local board = helper("BoardFor", save)
+			local posters = type(board) == "table" and board.Posters or {}
+			local names = {}
+			for index = 1, tonumber(SnowGlobe.SLOTS) or 3 do
+				names[index] = tostring(posters[index] or "?")
+			end
+			lines[1] = (board and board.MostWanted and "MOST WANTED is up" or "Board is up")
+				.. " · " .. table.concat(names, ", ")
+		end
+		lines[#lines + 1] = string.format("Fusions %d%s", tonumber(helper("Fusions", save)) or 0, save.KongCaught == true and " · Outlaw Kong caught" or "")
+		if state and state.EndsAt then
+			local left = math.max(0, state.EndsAt - now)
+			lines[#lines + 1] = string.format("Event ends in %dd %dh", left // 86400, left % 86400 // 3600)
+		end
+		if globe.status then
+			lines[#lines + 1] = tostring(globe.status)
+		end
+		return table.concat(lines, "\n")
+	end
+end
+
+-- Christmas Pass. Claims playtime, task, daily and weekly rewards that are
+-- already earned. It does not buy shop items, skip tasks, or open presents.
+do
+	local Christmas = optionalRequire(ReplicatedStorage:FindFirstChild("Shared"), "ChristmasPass")
+	local xmas = { nextCheck = 0, claimed = 0, status = nil }
+	STATE.christmas = xmas
+
+	local function helper(name, ...)
+		local fn = Christmas and Christmas[name]
+		if type(fn) ~= "function" then
+			return nil
+		end
+		local packed = table.pack(pcall(fn, ...))
+		elevate()
+		if not packed[1] then
+			return nil
+		end
+		return table.unpack(packed, 2, packed.n)
+	end
+
+	local function passData()
+		local value = getData("ChristmasPass")
+		return type(value) == "table" and value or {}
+	end
+
+	local function claim(action, ...)
+		local result = invoke("ChristmasPass_Action", action, ...)
+		if result.Ok then
+			xmas.claimed += 1
+			xmas.status = "Claimed " .. tostring(action)
+			noteActivity("Christmas Pass: " .. tostring(action))
+			notify("progress", "Christmas Pass", "Claimed " .. tostring(action))
+			return true
+		end
+		xmas.status = tostring(action) .. ": " .. tostring(result.Reason or "rejected")
+		return false
+	end
+
+	function xmas.step()
+		if STATE.autoChristmas ~= true or not Christmas or os.clock() < xmas.nextCheck then
+			return false
+		end
+		xmas.nextCheck = os.clock() + 20
+		if helper("IsLive") ~= true then
+			return false
+		end
+		local week = tonumber(helper("Week")) or 0
+		if week < 1 then
+			return false
+		end
+		local save = passData()
+		local north = LocalPlayer:GetAttribute("Pass_NorthPolePass") == true
+		if (tonumber(helper("PlaytimeClaimable", save, north)) or 0) > 0 then
+			if claim("ClaimAllPlaytime") then
+				return true
+			end
+		end
+		local tasks = helper("PartTasks", helper("Part", week))
+		if type(tasks) == "table" then
+			for _, key in ipairs(tasks) do
+				local tierIndex, progress = helper("TaskState", save, key)
+				local threshold = helper("TierOf", key, tierIndex)
+				if type(threshold) == "number" and threshold <= (tonumber(progress) or 0) then
+					if claim("ClaimTask", key) then
+						return true
+					end
+				end
+			end
+		end
+		local goals = Christmas.Config and Christmas.Config.Daily
+		local finished = 0
+		if type(goals) == "table" then
+			for _, goal in ipairs(goals) do
+				local count, claimed = helper("DailyState", save, goal.Key)
+				if claimed == true then
+					finished += 1
+				elseif (tonumber(count) or 0) >= (tonumber(goal.Target) or math.huge) then
+					if claim("ClaimDaily", goal.Key) then
+						return true
+					end
+				end
+			end
+			if finished == #goals and save.DailyAll ~= true then
+				if claim("ClaimDaily", "All") then
+					return true
+				end
+			end
+		end
+		local weekly = helper("Weekly", week)
+		local progress = type(save.Weekly) == "table" and save.Weekly or {}
+		if type(weekly) == "table" and progress.Claimed ~= true and (tonumber(progress.Count) or 0) >= (tonumber(weekly.Target) or math.huge) then
+			return claim("ClaimWeekly")
+		end
+		return false
+	end
+
+	function xmas.text()
+		if not Christmas then
+			return "Christmas Pass isn't in this server"
+		end
+		if helper("IsLive") ~= true then
+			local opens = workspace:GetAttribute("ReleaseAt_ChristmasPass")
+			if type(opens) == "number" and opens > workspace:GetServerTimeNow() then
+				local left = math.floor(opens - workspace:GetServerTimeNow())
+				return string.format("Christmas Pass unlocks in %d:%02d", left // 60, left % 60)
+			end
+			return "Christmas Pass isn't open"
+		end
+		local save = passData()
+		local week = tonumber(helper("Week")) or 0
+		local weekly = helper("Weekly", week)
+		local progress = type(save.Weekly) == "table" and save.Weekly or {}
+		local lines = {
+			string.format("Week %d · %d snowflakes · %d presents", week, tonumber(save.Snowflakes) or 0, tonumber(save.Presents) or 0),
+		}
+		if type(weekly) == "table" then
+			lines[#lines + 1] = string.format("%s %d/%d", tostring(weekly.Name or "Weekly"), tonumber(progress.Count) or 0, tonumber(weekly.Target) or 0)
+		end
+		if xmas.status then
+			lines[#lines + 1] = tostring(xmas.status)
+		end
+		return table.concat(lines, "\n")
+	end
+end
+
+-- Ski Chase is a live admin-abuse run. The server judges the skiing, so the
+-- hub does not invent the run. While it is on, farming waits instead of
+-- teleporting you off the slope.
+do
+	function STATE.skiChaseLive()
+		local ends = workspace:GetAttribute("LiveEvent_SkiChase")
+		if type(ends) ~= "number" or ends <= workspace:GetServerTimeNow() then
+			return false
+		end
+		local stage = workspace:GetAttribute("LiveEventStage_SkiChase")
+		return stage == "Intro" or stage == "Minigame" or stage == "Outro"
+	end
+
+	function STATE.skiChaseText()
+		if STATE.skiChaseLive() ~= true then
+			return "No Ski Chase right now"
+		end
+		local stage = tostring(workspace:GetAttribute("LiveEventStage_SkiChase") or "Live")
+		local left = math.max(0, math.floor(workspace:GetAttribute("LiveEvent_SkiChase") - workspace:GetServerTimeNow()))
+		local line = string.format("%s · %d:%02d left", stage, left // 60, left % 60)
+		if STATE.autoSkiChase == true then
+			return line .. "\nFarming is paused so the event can run"
+		end
+		return line .. "\nAuto Ski Chase is off, so farming keeps going"
+	end
+end
 local lastObservedThrows = tonumber(getData("Throws")) or 0
 local nextThrowTrigger = 0
 local function shouldUseSuperThrow()
@@ -3067,6 +3434,18 @@ local function useSuperThrow()
 end
 
 local function stepThrow()
+	-- Ski Chase teleports you onto the slope. Farming has to wait or the next
+	-- throw pulls you back to the throw line.
+	local skiHold = STATE.autoSkiChase == true and typeof(STATE.skiChaseLive) == "function" and STATE.skiChaseLive() == true
+	if skiHold then
+		if STATE.christmas then
+			pcall(STATE.christmas.step)
+			elevate()
+		end
+		STATE.status = "Ski Chase"
+		STATE.throwStatus = "Paused so Ski Chase can run"
+		return 0.5
+	end
 	-- During Ring Rush every throw is a ring flight. Auto Ring Rush plays it
 	-- even with Auto Throw off; with Auto Ring Rush off the hub's own throws
 	-- wait so they never get in the player's way.
@@ -3126,6 +3505,14 @@ local function stepThrow()
 	end
 	if not ringPlay and STATE.advent then
 		pcall(STATE.advent.step)
+		elevate()
+	end
+	if not ringPlay and STATE.globe then
+		pcall(STATE.globe.step)
+		elevate()
+	end
+	if not ringPlay and STATE.christmas then
+		pcall(STATE.christmas.step)
 		elevate()
 	end
 	-- Point this throw at a Dreamland habitat or an unfinished index area when
@@ -4066,7 +4453,8 @@ end
 local function stepBoostTraining()
 	-- Ring Rush only pays while throwing, so it wins over boost training.
 	local ringPlay = STATE.autoRingRush == true and typeof(STATE.ringRushLive) == "function" and STATE.ringRushLive()
-	local active = STATE.trainOnBoost == true and trainingBoostActive() and not atMaxLevel() and not ringPlay
+	local skiHold = STATE.autoSkiChase == true and typeof(STATE.skiChaseLive) == "function" and STATE.skiChaseLive()
+	local active = STATE.trainOnBoost == true and trainingBoostActive() and not atMaxLevel() and not ringPlay and not skiHold
 	if not active then
 		boostTraining.declined = false
 	end
@@ -4158,6 +4546,10 @@ do
 			end
 			cycle.endsAt = math.max(tonumber(cycle.endsAt) or 0, os.clock() + 5)
 			STATE.cycleStatus = "Paused while Ring Rush is live"
+			return
+		end
+		if STATE.autoSkiChase == true and typeof(STATE.skiChaseLive) == "function" and STATE.skiChaseLive() then
+			STATE.cycleStatus = "Paused while Ski Chase is live"
 			return
 		end
 		if not cycle.phase then
@@ -6742,7 +7134,7 @@ local function installHub()
 	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
 
 	-- Farming --------------------------------------------------------------
-	local throwInfo, superInfo, trainInfo, boostInfo, aimInfo, ringInfo, feastInfo, freezeInfo, adventInfo
+	local throwInfo, superInfo, trainInfo, boostInfo, aimInfo, ringInfo, feastInfo, freezeInfo, adventInfo, globeInfo, xmasInfo, skiInfo
 	-- Admin Abuse ----------------------------------------------------------
 	do
 		local ringBox = section(abuseTab, "Ring Rush", "orbit")
@@ -6767,6 +7159,15 @@ local function installHub()
 		local adventBox = section(abuseTab, "Advent Calendar", "calendar")
 		toggle(adventBox, "Auto Advent Calendar", "autoAdvent", "Claims the day's reward when that door opens, Dec 1 through Dec 25")
 		adventInfo = info(adventBox, "Advent", "Checking...")
+		local globeBox = section(abuseTab, "Snow Globe", "snowflake")
+		toggle(globeBox, "Auto Snow Globe", "autoSnowGlobe", "Talks to Sheriff Flake, fills the wanted board, fuses it and reveals the animal. Leaves Overcharged animals alone")
+		globeInfo = info(globeBox, "Snow Globe", "Checking...")
+		local xmasBox = section(abuseTab, "Christmas Pass", "gift")
+		toggle(xmasBox, "Auto Christmas Pass", "autoChristmas", "Claims playtime, task, daily and weekly rewards you have already earned. Does not buy from the shop or open presents")
+		xmasInfo = info(xmasBox, "Christmas Pass", "Checking...")
+		local skiBox = section(abuseTab, "Ski Chase", "flag")
+		toggle(skiBox, "Pause For Ski Chase", "autoSkiChase", "While Ski Chase is live, stops throwing and training so you stay on the slope")
+		skiInfo = info(skiBox, "Ski Chase", "Checking...")
 		local liveBox = section(abuseTab, "Live Boosts", "sparkles")
 		toggle(liveBox, "Train During Training Boosts", "trainOnBoost", "Trains while a training boost lasts. Skipped at max level and during Ring Rush")
 		boostInfo = info(liveBox, "Boosts", tostring(STATE.boostStatus))
@@ -7109,7 +7510,7 @@ local function installHub()
 					disable3d = false, fpsBoost = false, hidePets = true,
 					notifications = true, notifyCatches = true, notifySales = true, notifyProgress = true,
 					espEnabled = false, espOwnOnly = false, espAllAnimals = false, hideOnStart = false, streamerMode = false,
-					trainOnBoost = true, autoRingRush = true, dreamBuy = false, dreamPotionBuy = false, dreamInfuse = false, autoTrail = true, cycleTrain = false,
+					trainOnBoost = true, autoRingRush = true, autoSnowGlobe = true, autoChristmas = true, autoSkiChase = true, dreamBuy = false, dreamPotionBuy = false, dreamInfuse = false, autoTrail = true, cycleTrain = false,
 					indexHunt = false, collectClaim = true, collectStop = true, collectSuper = false,
 				}
 				STATE.collectTarget = "Auto"
@@ -7304,6 +7705,21 @@ local function installHub()
 			local ok, text = pcall(STATE.advent.text)
 			elevate()
 			setInfo(adventInfo, ok and tostring(text) or "Checking...")
+		end
+		if STATE.globe then
+			local ok, text = pcall(STATE.globe.text)
+			elevate()
+			setInfo(globeInfo, ok and tostring(text) or "Checking...")
+		end
+		if STATE.christmas then
+			local ok, text = pcall(STATE.christmas.text)
+			elevate()
+			setInfo(xmasInfo, ok and tostring(text) or "Checking...")
+		end
+		if STATE.skiChaseText then
+			local ok, text = pcall(STATE.skiChaseText)
+			elevate()
+			setInfo(skiInfo, ok and tostring(text) or "Checking...")
 		end
 		setInfo(aimInfo, tostring(STATE.aimStatus))
 		setInfo(upgradeInfo, string.format("%s\nFood %s · Stand %s · Fence %s", publicStatus(STATE.upgradeStatus), tostring(food), tostring(stand), tostring(fence)))
