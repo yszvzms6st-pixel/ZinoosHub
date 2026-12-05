@@ -61,6 +61,7 @@ local STATE = {
 	huntWeather = true,
 	snowGlobe = true,
 	frostEvent = true,
+	adminAbuse = true,
 	autoEquip = true,
 	autoSell = true,
 	sellAt = 45,
@@ -146,6 +147,7 @@ local FLAG_KEYS = {
 	HuntWeather = "huntWeather",
 	SnowGlobe = "snowGlobe",
 	FrostEvent = "frostEvent",
+	AdminAbuse = "adminAbuse",
 	AutoEquip = "autoEquip",
 	AutoSell = "autoSell",
 	KeepMutated = "keepMutated",
@@ -325,6 +327,10 @@ local LuckySnipeSwitch = ClientScripts and gameModule(ClientScripts, "LuckySnipe
 local Inventory = ClientScripts and gameModule(ClientScripts, "Inventory")
 local ShotCutscene = ClientScripts and gameModule(ClientScripts, "ShotCutscene")
 local Weather = gameModule(Shared, "Weather")
+local AdminBoosts = gameModule(Shared, "AdminBoosts")
+local Clock = gameModule(Shared, "Clock")
+local mutationsModule = Shared:FindFirstChild("Mutations")
+local Mutations = mutationsModule and gameModule(Shared, "Mutations")
 local AnimalIndex = gameModule(Shared, "AnimalIndex")
 local GunVisuals = gameModule(Shared, "GunVisuals")
 local Takeover = ClientScripts and gameModule(ClientScripts, "Takeover")
@@ -2109,6 +2115,85 @@ local function stepFrost()
 	return true
 end
 
+local ADMIN_ORDER = { "Luck", "Money", "Training", "Mystery", "Rare", "Size", "Mutation", "AfkStation" }
+local ADMIN_HUNT = { Luck = true, Money = true, Mystery = true, Rare = true, Size = true, Mutation = true }
+local ADMIN_TRAIN = { Training = true, AfkStation = true }
+local adminSeen = ""
+local function adminClock(data)
+	local now = Workspace:GetServerTimeNow()
+	if Clock and type(Clock.now) == "function" then
+		local ok, value = pcall(Clock.now)
+		if ok and tonumber(value) then
+			now = value
+		end
+	end
+	local left = math.max(0, math.floor((tonumber(data.Until) or now) - now))
+	return string.format("%d:%02d", left // 60, left % 60)
+end
+local function adminLabel(kind, data)
+	if kind == "Rare" then
+		return "Rare spawns"
+	end
+	if kind == "Size" or kind == "Mutation" then
+		local parts = {}
+		for _, row in ipairs(type(data.Mix) == "table" and data.Mix or {}) do
+			local name = tostring(row[1])
+			if kind == "Size" and Mutations and type(Mutations.sizeName) == "function" then
+				local ok, word = pcall(Mutations.sizeName, row[1])
+				if ok and type(word) == "string" and word ~= "" then
+					name = word
+				end
+			end
+			parts[#parts + 1] = string.format("%s %d%%", name, math.floor((tonumber(row[2]) or 0) + 0.5))
+		end
+		return #parts > 0 and table.concat(parts, ", ") or kind
+	end
+	local title = kind == "AfkStation" and "Admin AFK" or kind
+	return string.format("%sx %s", tostring(data.Mult or 1), title)
+end
+local function adminSummary()
+	local active = {}
+	if AdminBoosts and type(AdminBoosts.active) == "function" then
+		local ok, list = pcall(AdminBoosts.active)
+		elevate()
+		if ok and type(list) == "table" then
+			active = list
+		end
+	end
+	local lines, keys = {}, {}
+	local hunt, train = false, false
+	for _, kind in ipairs(ADMIN_ORDER) do
+		local data = active[kind]
+		if type(data) == "table" then
+			keys[#keys + 1] = kind
+			hunt = hunt or ADMIN_HUNT[kind] == true
+			train = train or ADMIN_TRAIN[kind] == true
+			local who = type(data.By) == "string" and data.By ~= "" and (" · " .. data.By) or ""
+			lines[#lines + 1] = string.format("%s · %s left%s", adminLabel(kind, data), adminClock(data), who)
+		end
+	end
+	local key = table.concat(keys, ",")
+	if key ~= adminSeen then
+		local started = adminSeen == ""
+		adminSeen = key
+		if not started or key ~= "" then
+			notify("Admin abuse", key == "" and "The boosts ended" or (lines[1] or "Boosts are up"))
+		end
+	end
+	local text = #lines > 0 and table.concat(lines, "\n") or "Nothing up right now"
+	if STATE.adminAbuse ~= true then
+		text = text .. "\nPlaying them is off"
+	end
+	STATE.adminText = text
+	if hunt then
+		return "hunt"
+	end
+	if train then
+		return "train"
+	end
+	return nil
+end
+
 local function stepMain()
 	if stepSnowGlobe() then
 		return
@@ -2139,7 +2224,15 @@ local function stepMain()
 		end
 	end
 	local board = STATE.boardMode
-	if current and wantHunt and STATE.huntWeather == true then
+	local abuse = adminSummary()
+	if STATE.adminAbuse == true and abuse == "hunt" and wantHunt then
+		-- Luck, money, size and the other catch boosts: stay on the line.
+		cycle.mode = "hunt"
+		cycle.since = os.clock()
+	elseif STATE.adminAbuse == true and abuse == "train" and wantTrain then
+		cycle.mode = "train"
+		cycle.since = os.clock()
+	elseif current and wantHunt and STATE.huntWeather == true then
 		cycle.mode = "hunt"
 		cycle.since = os.clock()
 	elseif (board == "Animals Caught" or board == "Luck") and wantHunt then
@@ -3376,6 +3469,7 @@ local function installHub()
 
 	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
 	local huntTab = Window:Tab({ Title = "Hunting", Icon = "crosshair" })
+	local adminTab = Window:Tab({ Title = "Admin Abuse", Icon = "zap" })
 	local petTab = Window:Tab({ Title = "Pets", Icon = "paw-print" })
 	local shopTab = Window:Tab({ Title = "Shop", Icon = "store" })
 	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
@@ -3414,7 +3508,7 @@ local function installHub()
 
 	-- One click to the fastest setup (your sell settings are left as they are).
 	local BEST = {
-		autoHunt = true, autoTrain = true, trainBoost = true, huntWeather = true, snowGlobe = true, frostEvent = true,
+		autoHunt = true, autoTrain = true, trainBoost = true, huntWeather = true, snowGlobe = true, frostEvent = true, adminAbuse = true,
 		autoQuests = true, completeIndex = true, autoTrails = true, bestTrail = true,
 		autoHatch = true, skipPopups = true, autoTutorial = true, autoEquip = true,
 		autoDummy = true, autoFarm = true, autoGuns = true, autoClaim = true,
@@ -3471,7 +3565,7 @@ local function installHub()
 	local sessionCard = card(homeTab, "This Session", "Loading...", "clock", Color3.fromHex("#6B7280"))
 	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
 
-	local huntInfo, questInfo, boardInfo
+	local huntInfo, questInfo, boardInfo, adminInfo
 	do
 		local huntBox = section(huntTab, "Hunting", "crosshair")
 		toggle(huntBox, "Auto Hunt", "autoHunt", "Walks onto the shooting line and shoots the most valuable animal in your range, using all the zoom you've got")
@@ -3510,6 +3604,12 @@ local function installHub()
 		end, function(option)
 			STATE.trainMinutes = tonumber(option) or 4
 		end)
+	end
+
+	do
+		local adminBox = section(adminTab, "Admin Abuse", "zap")
+		toggle(adminBox, "Play Admin Abuse", "adminAbuse", "While an admin boost is up, it hunts for luck, money, mystery, rare spawns, size and mutation, and trains when the only boost is training. Auto Hunt and Auto Train still have to be on")
+		adminInfo = info(adminBox, "Live boosts", "Nothing up right now")
 	end
 
 	local petInfo
@@ -3746,6 +3846,7 @@ local function installHub()
 		setInfo(questInfo, STATE.questText() .. string.format("\nIndex: %d animals still to catch", STATE.indexMissing()))
 		setInfo(petInfo, string.format("%d pets  ·  %d in your pen  ·  %d eggs\nPen earns $%s/s", #list, out, STATE.eggCount(), shortNumber(income)))
 		setInfo(shopInfo, "The hub buys the cheapest upgrade it can afford first.\n" .. tostring(STATE.shopText or ""))
+		setInfo(adminInfo, STATE.adminText or "Nothing up right now")
 	end
 
 	task.spawn(function()
@@ -3778,7 +3879,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.6"
+STATE.version = "1.6.7"
 
 if running() then
 	elevate()
