@@ -2175,6 +2175,14 @@ local function stepMain()
 		stepTrain()
 	else
 		STATE.status = "Idle"
+		if scoped() and os.clock() - (hunt.leftScope or 0) > 2 then
+			hunt.leftScope = os.clock()
+			leaveScope()
+			local _, _, hum = character()
+			if hum and hum.WalkSpeed < 1 then
+				hum.WalkSpeed = 16
+			end
+		end
 	end
 end
 
@@ -3157,6 +3165,16 @@ local function installHub()
 			restoreWalkSpeed()
 		elseif key == "autoClaim" and on then
 			task.spawn(STATE.claimNow)
+		elseif key == "autoHunt" and not on then
+			-- The switch stops the shots, but the game keeps you inside the
+			-- scope with no walk speed until something exits it.
+			task.spawn(function()
+				leaveScope()
+				local _, _, hum = character()
+				if hum and hum.WalkSpeed < 1 then
+					hum.WalkSpeed = 16
+				end
+			end)
 		end
 		elevate()
 		saveConfig()
@@ -3760,7 +3778,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.5"
+STATE.version = "1.6.6"
 
 if running() then
 	elevate()
