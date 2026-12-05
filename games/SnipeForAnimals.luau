@@ -317,6 +317,7 @@ local Farm = gameModule(Shared, "Farm")
 local TutorialConfig = gameModule(Shared, "Tutorial")
 local ClientScripts = LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Client", 30)
 local ScopeCtl = ClientScripts and gameModule(ClientScripts, "Scope")
+local LuckySnipeSwitch = ClientScripts and gameModule(ClientScripts, "LuckySnipeSwitch")
 local Inventory = ClientScripts and gameModule(ClientScripts, "Inventory")
 local ShotCutscene = ClientScripts and gameModule(ClientScripts, "ShotCutscene")
 local Weather = gameModule(Shared, "Weather")
@@ -332,6 +333,17 @@ local function fire(name, ...)
 	if remote and (remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent")) then
 		pcall(remote.FireServer, remote, ...)
 		return true
+	end
+	return false
+end
+-- The game now takes a second argument: whether Lucky Snipe is on. A shot
+-- with only the herd id is ignored, so nothing is caught.
+local function luckySnipeOn()
+	if type(LuckySnipeSwitch) == "table" and type(LuckySnipeSwitch.isOn) == "function" then
+		local ok, on = pcall(LuckySnipeSwitch.isOn)
+		if ok then
+			return on == true
+		end
 	end
 	return false
 end
@@ -1009,7 +1021,7 @@ local function stepHunt()
 	if farHerd then
 		hunt.lastShot = os.clock()
 		fire("ShotFx", Vector3.new(0, tonumber(farHerd.Y) or 0, tonumber(farHerd.Z) or 0))
-		fire("HerdShoot", farHerd.Id)
+		fire("HerdShoot", farHerd.Id, luckySnipeOn())
 		stats.shots += 1
 		hunt.target = farHerd.Name
 		-- An animal that won't go down after a few shots gets skipped for a bit.
@@ -1049,7 +1061,7 @@ local function stepHunt()
 			hunt.shots[id] = { model = copy, hit = pivot.Position, time = os.clock() }
 		end
 	end
-	fire("HerdShoot", id)
+	fire("HerdShoot", id, luckySnipeOn())
 	stats.shots += 1
 	hunt.target = target.Name
 	local reason = hunt.why == "quest" and " · for your quest" or hunt.why == "index" and " · new for your Index" or ""
@@ -3417,7 +3429,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.2"
+STATE.version = "1.6.3"
 
 if running() then
 	elevate()
