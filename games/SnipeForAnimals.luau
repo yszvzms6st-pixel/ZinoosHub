@@ -59,6 +59,7 @@ local STATE = {
 	autoHatch = true,
 	skipPopups = true,
 	huntWeather = true,
+	snowGlobe = true,
 	autoEquip = true,
 	autoSell = true,
 	sellAt = 45,
@@ -142,6 +143,7 @@ local FLAG_KEYS = {
 	AutoHatch = "autoHatch",
 	SkipPopups = "skipPopups",
 	HuntWeather = "huntWeather",
+	SnowGlobe = "snowGlobe",
 	AutoEquip = "autoEquip",
 	AutoSell = "autoSell",
 	KeepMutated = "keepMutated",
@@ -364,6 +366,25 @@ local function flat(a, b)
 	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
 end
 
+-- The Snow Globe minigame teleports you into its arena. Hunting from in there
+-- walks you back to the shooting line and off the yetis.
+local function inSnowGlobe()
+	if STATE.snowGlobe ~= true or ReplicatedStorage:GetAttribute("SnowGlobeOn") ~= true then
+		return false
+	end
+	local state = ReplicatedStorage:GetAttribute("SnowGlobeState")
+	if state == nil or state == "" or state == "Done" or state == "Back" or state == "Reveal" then
+		return false
+	end
+	local _, root = character()
+	local arena = Workspace:FindFirstChild("SnowGlobeArena")
+	if not root or not arena then
+		return false
+	end
+	local ok, pivot = pcall(arena.GetPivot, arena)
+	return ok and (root.Position - pivot.Position).Magnitude < 180
+end
+
 -- Walks (no teleports) at your normal speed with PathfindingService, straight
 -- at the goal when the path can't be planned. It aims a few path points ahead
 -- and skips any point it can already walk straight to, so it never stops at
@@ -399,6 +420,9 @@ local function walkTo(goal, timeout, done)
 	local index = 1
 	local lastAim, lastAimAt = nil, 0
 	while running() and os.clock() - started < timeout do
+		if inSnowGlobe() then
+			return false
+		end
 		char, root, hum = character()
 		if not root then
 			return false
@@ -1786,7 +1810,144 @@ local function stepPopups()
 	end
 end
 
+local globe = { shotAt = 0, hits = 0, kills = 0, told = false }
+do
+	local hit = Remotes:FindFirstChild("SnowGlobeHit")
+	if hit then
+		trackConnection(hit.OnClientEvent:Connect(function(kind, _, userId)
+			if userId ~= LocalPlayer.UserId then
+				return
+			end
+			if kind == "Hit" or kind == "Boss" then
+				globe.hits += 1
+			elseif kind == "Kill" then
+				globe.kills += 1
+			end
+		end))
+	end
+end
+local function globeHp()
+	local left = {}
+	for wave = 1, 6 do
+		local raw = ReplicatedStorage:GetAttribute("SnowGlobeWave" .. wave)
+		if type(raw) == "string" and raw ~= "" then
+			local ok, list = pcall(HttpService.JSONDecode, HttpService, raw)
+			if ok and type(list) == "table" then
+				for _, row in ipairs(list) do
+					if type(row) == "table" and row[1] ~= nil then
+						left[row[1]] = tonumber(row[5]) or 0
+					end
+				end
+			end
+		end
+	end
+	return left
+end
+local function nearestYeti(root)
+	local folder = Workspace:FindFirstChild("SnowGlobeLocal")
+	if not folder then
+		return nil
+	end
+	local left = globeHp()
+	local best, bestDist = nil, math.huge
+	for _, model in ipairs(folder:GetChildren()) do
+		if model:IsA("Model") then
+			local id = model:GetAttribute("YetiId")
+			if id ~= nil and left[id] ~= 0 then
+				local ok, pivot = pcall(model.GetPivot, model)
+				if ok then
+					local dist = (pivot.Position - root.Position).Magnitude
+					if dist < bestDist then
+						best, bestDist = id, dist
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+local function dodgeCharge(root, hum)
+	local raw = ReplicatedStorage:GetAttribute("SnowGlobeYetiAct")
+	if type(raw) ~= "string" or raw == "" then
+		return false
+	end
+	local ok, act = pcall(HttpService.JSONDecode, HttpService, raw)
+	if not ok or type(act) ~= "table" or act.Kind ~= "charge" or type(act.Lane) ~= "table" then
+		return false
+	end
+	local now = tonumber(ReplicatedStorage:GetAttribute("ServerClock")) or 0
+	if tonumber(act.End) and now > tonumber(act.End) then
+		return false
+	end
+	local lane = act.Lane
+	local width = tonumber(lane[5]) or 16
+	local start = Vector3.new(tonumber(lane[1]) or 0, root.Position.Y, tonumber(lane[2]) or 0)
+	local finish = Vector3.new(tonumber(lane[3]) or 0, root.Position.Y, tonumber(lane[4]) or 0)
+	local span = finish - start
+	if span.Magnitude < 1 then
+		return false
+	end
+	local dir = span.Unit
+	local along = math.clamp((root.Position - start):Dot(dir), 0, span.Magnitude)
+	local closest = start + dir * along
+	local off = Vector3.new(root.Position.X - closest.X, 0, root.Position.Z - closest.Z)
+	if off.Magnitude > width / 2 + 4 then
+		return false
+	end
+	local side = Vector3.new(-dir.Z, 0, dir.X)
+	if off.Magnitude > 0.2 and off.Unit:Dot(side) < 0 then
+		side = -side
+	end
+	local goal = closest + side * (width / 2 + 8)
+	hum:MoveTo(Vector3.new(goal.X, root.Position.Y, goal.Z))
+	return true
+end
+local function stepSnowGlobe()
+	if not inSnowGlobe() then
+		globe.told = false
+		return false
+	end
+	local _, root, hum = character()
+	if not root or not hum then
+		return true
+	end
+	if not globe.told then
+		globe.told = true
+		notify("Snow Globe", "Shooting the yetis. Hunting waits until you're back")
+	end
+	local dodging = dodgeCharge(root, hum)
+	if not dodging then
+		hum:MoveTo(root.Position)
+	end
+	local phase = tostring(ReplicatedStorage:GetAttribute("SnowGlobeState") or "Snow Globe")
+	local state = phase
+	if ReplicatedStorage:GetAttribute("SnowGlobeCore") == true then
+		state = "Boss core"
+	elseif ReplicatedStorage:GetAttribute("SnowGlobeDown") == true then
+		state = "Boss down"
+	end
+	if os.clock() - globe.shotAt >= 0.2 then
+		local yeti = nearestYeti(root)
+		if yeti then
+			globe.shotAt = os.clock()
+			fire("SnowGlobeHit", "Yeti", yeti)
+		else
+			local folder = Workspace:FindFirstChild("SnowGlobeLocal")
+			local corePart = folder and folder:FindFirstChild("CoreAim", true)
+			if corePart or phase == "Boss" then
+				globe.shotAt = os.clock()
+				fire("SnowGlobeHit", "Boss", ReplicatedStorage:GetAttribute("SnowGlobeCore") == true)
+			end
+		end
+	end
+	STATE.status = string.format("Snow Globe · %s · %d hits · %d down%s", state, globe.hits, globe.kills, dodging and " · dodging" or "")
+	return true
+end
+
 local function stepMain()
+	if stepSnowGlobe() then
+		return
+	end
 	if stepCutscene() then
 		return
 	end
@@ -3067,7 +3228,7 @@ local function installHub()
 
 	-- One click to the fastest setup (your sell settings are left as they are).
 	local BEST = {
-		autoHunt = true, autoTrain = true, trainBoost = true, huntWeather = true,
+		autoHunt = true, autoTrain = true, trainBoost = true, huntWeather = true, snowGlobe = true,
 		autoQuests = true, completeIndex = true, autoTrails = true, bestTrail = true,
 		autoHatch = true, skipPopups = true, autoTutorial = true, autoEquip = true,
 		autoDummy = true, autoFarm = true, autoGuns = true, autoClaim = true,
@@ -3130,6 +3291,7 @@ local function installHub()
 		toggle(huntBox, "Auto Hunt", "autoHunt", "Walks onto the shooting line and shoots the most valuable animal in your range, using all the zoom you've got")
 		toggle(huntBox, "Show Shot Animation", "shotAnimation", "Plays the game's kill animation on every catch, like shooting by hand. Off = no animation and quicker catches")
 		toggle(huntBox, "Hunt During Weather", "huntWeather", "Hunts nonstop while a weather is on (Golden Sun = half of all catches at least Gold) instead of training")
+		toggle(huntBox, "Snow Globe", "snowGlobe", "Plays the Snow Globe for you: shoots the yetis, steps off the red charge path, and shoots the boss. Hunting waits until you're back")
 		toggle(huntBox, "Auto Quests", "autoQuests", "Hunts what your Bounty Hunter quests ask for first (catch 6 of an animal, different kinds) and claims the rewards: 10 min of money, 10 min of training boost, an egg")
 		toggle(huntBox, "Complete Index", "completeIndex", "Catches each animal your Index is missing once when it's in range. A full stage gives a permanent trail boost")
 		toggle(huntBox, "Auto Claim Trails", "autoTrails", "Claims the trail of every Index stage you complete (+2% to +22% cash or scope each, they all stack)")
@@ -3429,7 +3591,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.3"
+STATE.version = "1.6.4"
 
 if running() then
 	elevate()
