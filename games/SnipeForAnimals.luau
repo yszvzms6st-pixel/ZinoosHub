@@ -60,6 +60,7 @@ local STATE = {
 	skipPopups = true,
 	huntWeather = true,
 	snowGlobe = true,
+	frostEvent = true,
 	autoEquip = true,
 	autoSell = true,
 	sellAt = 45,
@@ -144,6 +145,7 @@ local FLAG_KEYS = {
 	SkipPopups = "skipPopups",
 	HuntWeather = "huntWeather",
 	SnowGlobe = "snowGlobe",
+	FrostEvent = "frostEvent",
 	AutoEquip = "autoEquip",
 	AutoSell = "autoSell",
 	KeepMutated = "keepMutated",
@@ -1023,6 +1025,7 @@ local function farTarget()
 end
 STATE.farTarget = farTarget
 
+local nearestMoth
 local function stepHunt()
 	if not enterScope() then
 		STATE.status = "Couldn't get onto the shooting line"
@@ -1039,6 +1042,16 @@ local function stepHunt()
 	end
 	local cooldown = ((Herd and tonumber(Herd.ShotCooldown)) or 0.3) + 0.05
 	if os.clock() - hunt.lastShot < cooldown then
+		return
+	end
+	local moth = nearestMoth()
+	if moth then
+		hunt.lastShot = os.clock()
+		fire("ShotFx", moth.Position)
+		fire("ShotTarget", moth, moth.Position)
+		stats.shots += 1
+		hunt.target = "frost moth"
+		STATE.status = string.format("Hunting · frost moth · %s shards", shortNumber(attr("FrostShards") or 0))
 		return
 	end
 	local farHerd, farWhy = farTarget()
@@ -1944,8 +1957,163 @@ local function stepSnowGlobe()
 	return true
 end
 
+-- Frost event: moths only exist during a blizzard, and their parts are tagged
+-- ShotTarget under FrostFlyers. A hit pays Frost Shards.
+function nearestMoth()
+	if STATE.frostEvent ~= true then
+		return nil
+	end
+	local folder = Workspace:FindFirstChild("FrostFlyers")
+	if not folder then
+		return nil
+	end
+	local _, root = character()
+	if not root then
+		return nil
+	end
+	local best, bestDist = nil, math.huge
+	for _, inst in ipairs(game:GetService("CollectionService"):GetTagged("ShotTarget")) do
+		if typeof(inst) == "Instance" and inst:IsA("BasePart") and inst:IsDescendantOf(folder) then
+			local dist = (inst.Position - root.Position).Magnitude
+			if dist < bestDist then
+				best, bestDist = inst, dist
+			end
+		end
+	end
+	return best
+end
+local FROST_COST = { 1000, 2000, 5000 }
+local FROST_TRACK = { 1, 3, 5, 10, 20, 30 }
+local frost = { rollAt = 0, moths = 0 }
+do
+	local caught = Remotes:FindFirstChild("FrostFlyerCaught")
+	if caught then
+		trackConnection(caught.OnClientEvent:Connect(function()
+			frost.moths += 1
+		end))
+	end
+end
+local function frostAfford()
+	local shards = tonumber(attr("FrostShards")) or 0
+	local step = 0
+	for index, cost in ipairs(FROST_COST) do
+		if shards >= cost then
+			step = index
+		end
+	end
+	return step
+end
+local function frostPet()
+	local best = nil
+	for _, pet in ipairs(STATE.petList and STATE.petList() or {}) do
+		if type(pet) == "table" and pet.Id and pet.Mutation ~= "Frost" then
+			if not best or (tonumber(pet.Cash) or 0) > (tonumber(best.Cash) or 0) then
+				best = pet
+			end
+		end
+	end
+	return best
+end
+local function frostSpot()
+	local machine = Workspace:FindFirstChild("FrostWeatherMachine")
+	if not machine then
+		return nil
+	end
+	local prompt = machine:FindFirstChild("FrostMachinePrompt", true)
+	local part = prompt and prompt.Parent
+	if part and part:IsA("BasePart") then
+		return part.Position
+	end
+	local ok, pivot = pcall(machine.GetPivot, machine)
+	return ok and pivot.Position or nil
+end
+local function atFrost(root, spot)
+	return root and spot and flat(root.Position, spot) <= 10
+end
+local function frostInvoke(name, ...)
+	local folder = ReplicatedStorage:FindFirstChild("FrostWeatherRemotes")
+	local remote = folder and folder:FindFirstChild(name)
+	if not remote or not remote:IsA("RemoteFunction") then
+		return false, "missing " .. name
+	end
+	local packed = table.pack(...)
+	local ok, result = pcall(function()
+		return remote:InvokeServer(table.unpack(packed, 1, packed.n))
+	end)
+	elevate()
+	if not ok then
+		return false, result
+	end
+	return true, result
+end
+local function stepFrost()
+	if STATE.frostEvent ~= true or ReplicatedStorage:GetAttribute("Released_FrostMachine") == false then
+		return false
+	end
+	local step = frostAfford()
+	local pet = step > 0 and frostPet() or nil
+	local claimed = tonumber(attr("FrostClaimed")) or 0
+	local tries = tonumber(attr("FrostTries")) or 0
+	local gate = FROST_TRACK[claimed + 1]
+	local needClaim = gate ~= nil and tries >= gate
+	if not pet and not needClaim then
+		return false
+	end
+	if os.clock() < frost.rollAt then
+		return false
+	end
+	local spot = frostSpot()
+	if not spot then
+		return false
+	end
+	local _, root = character()
+	if not atFrost(root, spot) then
+		STATE.status = "Walking to the Frost Machine"
+		leaveScope()
+		local _, _, hum = character()
+		if hum and hum.WalkSpeed < 1 then
+			hum.WalkSpeed = 16
+		end
+		local reached = walkTo(spot, 25, function(now)
+			return atFrost(now, spot)
+		end)
+		if not reached then
+			frost.rollAt = os.clock() + 15
+		end
+		return true
+	end
+	if pet then
+		frost.rollAt = os.clock() + 4
+		STATE.status = string.format("Frost Machine · freezing %s", tostring(pet.Animal))
+		local ok, result = frostInvoke("Try", pet.Id, step)
+		if ok and type(result) == "table" and result.Ok == true then
+			if result.Frost == true then
+				notify("Frost", tostring(pet.Animal) .. " froze")
+			else
+				notify("Frost", string.format("%s didn't freeze (%s%%)", tostring(pet.Animal), tostring(result.Chance or "?")))
+			end
+		else
+			local text = type(result) == "table" and tostring(result.Text or result.Error or "The roll didn't go through") or tostring(result)
+			notify("Frost Machine", text)
+			frost.rollAt = os.clock() + 20
+		end
+		return true
+	end
+	frost.rollAt = os.clock() + 4
+	local ok, result = frostInvoke("Claim", claimed + 1)
+	if ok and type(result) == "table" and result.Ok == true then
+		notify("Frost reward", "Claimed freeze reward " .. tostring(claimed + 1))
+	else
+		frost.rollAt = os.clock() + 20
+	end
+	return true
+end
+
 local function stepMain()
 	if stepSnowGlobe() then
+		return
+	end
+	if stepFrost() then
 		return
 	end
 	if stepCutscene() then
@@ -3228,7 +3396,7 @@ local function installHub()
 
 	-- One click to the fastest setup (your sell settings are left as they are).
 	local BEST = {
-		autoHunt = true, autoTrain = true, trainBoost = true, huntWeather = true, snowGlobe = true,
+		autoHunt = true, autoTrain = true, trainBoost = true, huntWeather = true, snowGlobe = true, frostEvent = true,
 		autoQuests = true, completeIndex = true, autoTrails = true, bestTrail = true,
 		autoHatch = true, skipPopups = true, autoTutorial = true, autoEquip = true,
 		autoDummy = true, autoFarm = true, autoGuns = true, autoClaim = true,
@@ -3292,6 +3460,7 @@ local function installHub()
 		toggle(huntBox, "Show Shot Animation", "shotAnimation", "Plays the game's kill animation on every catch, like shooting by hand. Off = no animation and quicker catches")
 		toggle(huntBox, "Hunt During Weather", "huntWeather", "Hunts nonstop while a weather is on (Golden Sun = half of all catches at least Gold) instead of training")
 		toggle(huntBox, "Snow Globe", "snowGlobe", "Plays the Snow Globe for you: shoots the yetis, steps off the red charge path, and shoots the boss. Hunting waits until you're back")
+		toggle(huntBox, "Frost Event", "frostEvent", "Shoots frost moths in a blizzard for shards, then freezes your best animal at the Frost Machine. Frost pays more than Rainbow. A roll costs 1,000 shards and it uses the biggest roll you can pay for")
 		toggle(huntBox, "Auto Quests", "autoQuests", "Hunts what your Bounty Hunter quests ask for first (catch 6 of an animal, different kinds) and claims the rewards: 10 min of money, 10 min of training boost, an egg")
 		toggle(huntBox, "Complete Index", "completeIndex", "Catches each animal your Index is missing once when it's in range. A full stage gives a permanent trail boost")
 		toggle(huntBox, "Auto Claim Trails", "autoTrails", "Claims the trail of every Index stage you complete (+2% to +22% cash or scope each, they all stack)")
@@ -3591,7 +3760,7 @@ local function installHub()
 end
 
 loadSaved()
-STATE.version = "1.6.4"
+STATE.version = "1.6.5"
 
 if running() then
 	elevate()
