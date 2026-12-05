@@ -109,7 +109,7 @@ local CASH_RESERVE_VALUES = {
 
 local STATE = {
 	_gen = token,
-	version = "3.9.0",
+	version = "3.9.1",
 	animalsCache = nil,
 	trainOnBoost = true,
 	autoRingRush = true,
@@ -4567,6 +4567,60 @@ function STATE.overchargeHasRoom()
 	return snap ~= nil and snap.filling == true and snap.charges < snap.maxCharges
 end
 
+local function showTrainingLevel()
+	-- The training view hides the normal HUD, including the level pill, so keep
+	-- the level on screen until the charge is ready.
+	local card = STATE.overchargeCard
+	if STATE.overchargeMode ~= "train" then
+		if card then
+			card.Enabled = false
+		end
+		return
+	end
+	if not card or not card.Parent then
+		local parent = (typeof(gethui) == "function" and gethui()) or CoreGui
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosTrainingLevel"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 200
+		gui.Parent = parent
+		local label = Instance.new("TextLabel")
+		label.Name = "Level"
+		label.BackgroundColor3 = Color3.fromRGB(16, 16, 22)
+		label.BackgroundTransparency = 0.12
+		label.Position = UDim2.fromOffset(16, 74)
+		label.Size = UDim2.fromOffset(0, 36)
+		label.AutomaticSize = Enum.AutomaticSize.X
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 18
+		label.TextColor3 = Color3.fromRGB(245, 247, 251)
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.Parent = gui
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 12)
+		pad.PaddingRight = UDim.new(0, 12)
+		pad.Parent = label
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 10)
+		corner.Parent = label
+		STATE.overchargeCard = gui
+		card = gui
+		hubCleanup(function()
+			gui:Destroy()
+			if STATE.overchargeCard == gui then
+				STATE.overchargeCard = nil
+			end
+		end)
+	end
+	card.Enabled = true
+	local label = card:FindFirstChild("Level")
+	if label then
+		local level = math.floor(tonumber(getData("Level")) or 0)
+		label.Text = string.format("Level %d    %s", level, tostring(STATE.overchargeText or ""))
+	end
+end
+
 function STATE.stepOvercharge()
 	local snap = readOvercharge()
 	STATE.overchargeText = overchargeLine(snap)
@@ -4574,6 +4628,7 @@ function STATE.stepOvercharge()
 	local farming = STATE.autoThrow == true or STATE.autoTrain == true
 	if STATE.autoOvercharge ~= true or not snap or snap.filling ~= true or not farming then
 		STATE.overchargeMode = nil
+		showTrainingLevel()
 		return
 	end
 	local block = overchargeBlocked()
@@ -4593,7 +4648,8 @@ function STATE.stepOvercharge()
 			noteActivity("Overcharge: throwing to spend a charge")
 		end
 	end
-	end
+	showTrainingLevel()
+end
 end
 
 -- During a training boost, swap Auto Throw for Auto Train and swap back when
