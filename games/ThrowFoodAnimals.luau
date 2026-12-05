@@ -73,7 +73,7 @@ local RARITY_OPTIONS = gameNameList("RarityConfig", {
 	"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic",
 	"Secret", "Divine", "Celestial", "Eternal", "Cosmic", "Supreme", "Sovereign",
 })
-local MUTATION_OPTIONS = gameNameList("MutationsConfig", { "Gold", "Diamond", "Emerald", "Ruby", "Rainbow", "Champion", "Lucid" })
+local MUTATION_OPTIONS = gameNameList("MutationsConfig", { "Gold", "Diamond", "Emerald", "Ruby", "Rainbow", "Champion", "Lucid", "Overcharged" })
 local RARITY_RANK = {}
 for index, rarity in ipairs(RARITY_OPTIONS) do
 	RARITY_RANK[rarity] = index
@@ -109,7 +109,7 @@ local CASH_RESERVE_VALUES = {
 
 local STATE = {
 	_gen = token,
-	version = "3.8.0",
+	version = "3.9.0",
 	animalsCache = nil,
 	trainOnBoost = true,
 	autoRingRush = true,
@@ -121,6 +121,7 @@ local STATE = {
 	autoSnowGlobe = true,
 	autoChristmas = true,
 	autoSkiChase = true,
+	autoOvercharge = true,
 	streamerMode = false,
 	dreamBuy = false,
 	dreamPotionBuy = false,
@@ -295,6 +296,7 @@ local FLAG_KEYS = {
 	AutoSnowGlobe = "autoSnowGlobe",
 	AutoChristmas = "autoChristmas",
 	AutoSkiChase = "autoSkiChase",
+	AutoOvercharge = "autoOvercharge",
 	StreamerMode = "streamerMode",
 	DreamBuy = "dreamBuy",
 	DreamPotionBuy = "dreamPotionBuy",
@@ -980,6 +982,15 @@ local function loadSaved()
 	if type(saved.ProtectedMutations) ~= "table" and saved.KeepMutations == false then
 		STATE.protectedMutations = {}
 	end
+	-- Overcharged is new and the Snow Globe deletes it. Protect it once on
+	-- older configs; a later uncheck stays unchecked.
+	if saved.OverchargeKept ~= true and table.find(MUTATION_OPTIONS, "Overcharged") and not table.find(STATE.protectedMutations, "Overcharged") then
+		table.insert(STATE.protectedMutations, "Overcharged")
+		STATE.overchargeKeptMigrate = true
+	end
+	if saved.OverchargeKept == true or table.find(STATE.protectedMutations, "Overcharged") then
+		STATE.overchargeKept = true
+	end
 	-- v2.4 defaulted to every sell rarity. On the first v2.5+ load, replace that
 	-- legacy default with the safer low-rarity filter and require Auto Sell to be
 	-- turned back on deliberately. A versioned config prevents repeat migration.
@@ -1027,6 +1038,7 @@ local function saveConfig()
 		DockX = STATE.dockX,
 		DockY = STATE.dockY,
 		DockCustom = STATE.dockCustom == true,
+		OverchargeKept = STATE.overchargeKept == true,
 		Theme = type(STATE.themeName) == "string" and STATE.themeName or "ZinoosDark",
 		ThemeData = type(STATE.themeSource) == "table" and STATE.themeSource or nil,
 	}
@@ -3446,6 +3458,11 @@ local function stepThrow()
 		STATE.throwStatus = "Paused so Ski Chase can run"
 		return 0.5
 	end
+	if STATE.overchargeMode == "train" or STATE.overchargeMode == "pause" then
+		STATE.status = "Training Overcharge"
+		STATE.throwStatus = "Paused while the Overcharge bar fills"
+		return 0.5
+	end
 	-- During Ring Rush every throw is a ring flight. Auto Ring Rush plays it
 	-- even with Auto Throw off; with Auto Ring Rush off the hub's own throws
 	-- wait so they never get in the player's way.
@@ -3754,7 +3771,7 @@ hubCleanup(stopTraining)
 local function stopTrainingAtTarget()
 	-- The Train & Throw cycle owns training while it runs; a reached target
 	-- here used to switch it to throwing for the rest of its training turn.
-	if STATE.autoTrain ~= true or STATE.trainToTarget ~= true or boostTraining.active or STATE.cycleTrain == true then
+	if STATE.autoTrain ~= true or STATE.trainToTarget ~= true or boostTraining.active or STATE.cycleTrain == true or STATE.overchargeMode == "train" then
 		return false
 	end
 	local level = tonumber(getData("Level")) or 1
@@ -3791,14 +3808,24 @@ end
 STATE.atMaxLevel = atMaxLevel
 
 local function stepTraining()
-	if STATE.autoTrain ~= true then
+	local forCharge = STATE.overchargeMode == "train"
+	if STATE.overchargeMode == "pause" then
 		stopTraining()
-		STATE.trainingStatus = atMaxLevel() and "Max level reached - training gives nothing" or "Off"
+		STATE.trainingStatus = "Paused for Ski Chase"
 		return
 	end
-	if atMaxLevel() then
-		-- Training only adds XP; a max-level account gains nothing from it, so
-		-- go back to throwing instead of standing on the pull-up bar.
+	if not forCharge and STATE.autoTrain ~= true then
+		stopTraining()
+		if atMaxLevel() and STATE.autoOvercharge == true and STATE.autoThrow == true then
+			STATE.trainingStatus = "Spending Overcharge"
+		else
+			STATE.trainingStatus = atMaxLevel() and "Max level reached - training gives nothing" or "Off"
+		end
+		return
+	end
+	if atMaxLevel() and not forCharge then
+		-- Below the Overcharge loop, a max-level account gains no throw power,
+		-- so go back to throwing instead of standing on the pull-up bar.
 		stopTraining()
 		elevate()
 		STATE.autoTrain = false
@@ -4448,8 +4475,129 @@ local function syncThrowTrainToggles()
 	end
 end
 
+-- Overcharge starts at max level. Training fills a bar (30 levels per charge,
+-- 3 charges). The next throw spends one. This never changes the Auto Throw
+-- switch: it only decides whether this loop trains or throws.
+do
+local Overcharge = optionalRequire(ReplicatedStorage:FindFirstChild("Shared"), "Overcharge")
+local OverchargeConfig = optionalRequire(ReplicatedStorage:FindFirstChild("Config"), "OverchargeConfig")
+
+local function readOvercharge()
+	if not Overcharge or not OverchargeConfig then
+		return nil
+	end
+	if type(Overcharge.GetIsEnabled) == "function" then
+		local ok, enabled = pcall(Overcharge.GetIsEnabled, LocalPlayer)
+		elevate()
+		if not ok or enabled ~= true then
+			return nil
+		end
+	end
+	local level = tonumber(getData("Level")) or 0
+	local filling = false
+	if type(Overcharge.GetIsFilling) == "function" then
+		local ok, value = pcall(Overcharge.GetIsFilling, LocalPlayer, level)
+		elevate()
+		filling = ok and value == true
+	end
+	local raw = getData("Overcharge")
+	local charges, xp = 0, 0
+	if type(Overcharge.ReadState) == "function" then
+		local ok, value = pcall(Overcharge.ReadState, type(raw) == "table" and raw or {})
+		elevate()
+		if ok and type(value) == "table" then
+			charges = tonumber(value.Charges) or 0
+			xp = tonumber(value.Xp) or 0
+		end
+	elseif type(raw) == "table" then
+		charges = tonumber(raw.Charges) or 0
+		xp = tonumber(raw.Xp) or 0
+	end
+	local xpPer = 1
+	if type(Overcharge.GetXpPerCharge) == "function" then
+		local ok, value = pcall(Overcharge.GetXpPerCharge)
+		elevate()
+		if ok and tonumber(value) and tonumber(value) > 0 then
+			xpPer = tonumber(value)
+		end
+	end
+	return {
+		filling = filling,
+		charges = charges,
+		xp = xp,
+		maxCharges = tonumber(OverchargeConfig.MaxCharges) or 3,
+		xpPer = xpPer,
+	}
+end
+
+local function overchargeLine(snap)
+	if not snap then
+		return "Not in this game version"
+	end
+	if snap.filling ~= true then
+		local level = tonumber(getData("Level")) or 0
+		local maxLevel = tonumber(LevelConfig.MaxLevel) or level
+		return string.format("Starts at max level (%d/%d)", math.floor(level), math.floor(maxLevel))
+	end
+	if snap.charges >= snap.maxCharges then
+		return string.format("%d/%d full. Next throws are Overcharged", snap.charges, snap.maxCharges)
+	end
+	if snap.charges > 0 and STATE.overchargeMode ~= "train" then
+		return string.format("%d/%d ready. Next throw spends one", snap.charges, snap.maxCharges)
+	end
+	local pct = 0
+	if snap.xpPer > 0 then
+		pct = math.floor(math.clamp(snap.xp / snap.xpPer, 0, 1) * 100 + 0.5)
+	end
+	return string.format("%d/%d, %d%% to the next charge", snap.charges, snap.maxCharges, pct)
+end
+
+local function overchargeBlocked()
+	if STATE.autoSkiChase == true and typeof(STATE.skiChaseLive) == "function" and STATE.skiChaseLive() == true then
+		return "ski"
+	end
+	if STATE.autoRingRush == true and typeof(STATE.ringRushLive) == "function" and STATE.ringRushLive() == true then
+		return "ring"
+	end
+	return nil
+end
+
+function STATE.overchargeHasRoom()
+	local snap = readOvercharge()
+	return snap ~= nil and snap.filling == true and snap.charges < snap.maxCharges
+end
+
+function STATE.stepOvercharge()
+	local snap = readOvercharge()
+	STATE.overchargeText = overchargeLine(snap)
+	local previous = STATE.overchargeMode
+	local farming = STATE.autoThrow == true or STATE.autoTrain == true
+	if STATE.autoOvercharge ~= true or not snap or snap.filling ~= true or not farming then
+		STATE.overchargeMode = nil
+		return
+	end
+	local block = overchargeBlocked()
+	if block == "ski" then
+		STATE.overchargeMode = "pause"
+	elseif block == "ring" or snap.charges >= snap.maxCharges then
+		STATE.overchargeMode = "throw"
+	elseif snap.charges >= 1 and not (STATE.trainOnBoost == true and trainingBoostActive()) then
+		STATE.overchargeMode = "throw"
+	else
+		STATE.overchargeMode = "train"
+	end
+	if previous ~= STATE.overchargeMode then
+		if STATE.overchargeMode == "train" then
+			noteActivity("Overcharge: training for the next charge")
+		elseif STATE.overchargeMode == "throw" and snap.charges > 0 then
+			noteActivity("Overcharge: throwing to spend a charge")
+		end
+	end
+	end
+end
+
 -- During a training boost, swap Auto Throw for Auto Train and swap back when
--- the boost ends. Skipped at max level, where training gives nothing.
+-- the boost ends. At max level the Overcharge loop fills the bar instead.
 local function stepBoostTraining()
 	-- Ring Rush only pays while throwing, so it wins over boost training.
 	local ringPlay = STATE.autoRingRush == true and typeof(STATE.ringRushLive) == "function" and STATE.ringRushLive()
@@ -4528,6 +4676,14 @@ do
 			return
 		end
 		if atMaxLevel() then
+			if STATE.autoOvercharge == true then
+				if cycle.phase == "train" or STATE.autoThrow ~= true then
+					setPhase("throw")
+				end
+				cycle.endsAt = math.huge
+				STATE.cycleStatus = "Max level: Overcharge trains, then throws"
+				return
+			end
 			if cycle.phase ~= "throw" or STATE.autoThrow ~= true then
 				setPhase("throw")
 			end
@@ -4765,7 +4921,7 @@ local function stepDreamland()
 		if STATE.dreamBuy == true and os.clock() >= nextDreamAction and type(DreamlandConfig.Shop) == "table" then
 			for _, item in ipairs(DreamlandConfig.Shop) do
 				local price = tonumber(item.Price) or math.huge
-				local useful = item.Kind == "Boost" and not (item.Boost == "Training" and atMaxLevel())
+				local useful = item.Kind == "Boost" and not (item.Boost == "Training" and atMaxLevel() and STATE.overchargeHasRoom() ~= true)
 				if useful and tokens >= price then
 					local okLeft, left = pcall(Dreamland.StockLeft, data, item)
 					if okLeft and (left == nil or left > 0) then
@@ -7169,7 +7325,7 @@ local function installHub()
 		toggle(skiBox, "Pause For Ski Chase", "autoSkiChase", "While Ski Chase is live, stops throwing and training so you stay on the slope")
 		skiInfo = info(skiBox, "Ski Chase", "Checking...")
 		local liveBox = section(abuseTab, "Live Boosts", "sparkles")
-		toggle(liveBox, "Train During Training Boosts", "trainOnBoost", "Trains while a training boost lasts. Skipped at max level and during Ring Rush")
+		toggle(liveBox, "Train During Training Boosts", "trainOnBoost", "Trains while a training boost lasts. At max level this fills Overcharge up to 3 charges. Skipped during Ring Rush")
 		boostInfo = info(liveBox, "Boosts", tostring(STATE.boostStatus))
 	end
 	do
@@ -7210,6 +7366,7 @@ local function installHub()
 				STATE.resetCycle()
 			end)
 		end
+		toggle(trainBox, "Overcharge At Max Level", "autoOvercharge", "At max level, trains until a charge is ready, then throws to spend it. A training boost fills the bar up to 3 charges first. Does nothing until max level")
 		toggle(trainBox, "Auto Train Throw Power", "autoTrain", "Pauses Auto Throw while training")
 		toggle(trainBox, "Claim Training Bonuses", "autoTapBonus")
 		toggle(trainBox, "Stop at Target Power", "trainToTarget")
@@ -7510,7 +7667,7 @@ local function installHub()
 					disable3d = false, fpsBoost = false, hidePets = true,
 					notifications = true, notifyCatches = true, notifySales = true, notifyProgress = true,
 					espEnabled = false, espOwnOnly = false, espAllAnimals = false, hideOnStart = false, streamerMode = false,
-					trainOnBoost = true, autoRingRush = true, autoSnowGlobe = true, autoChristmas = true, autoSkiChase = true, dreamBuy = false, dreamPotionBuy = false, dreamInfuse = false, autoTrail = true, cycleTrain = false,
+					trainOnBoost = true, autoRingRush = true, autoSnowGlobe = true, autoChristmas = true, autoSkiChase = true, autoOvercharge = true, dreamBuy = false, dreamPotionBuy = false, dreamInfuse = false, autoTrail = true, cycleTrain = false,
 					indexHunt = false, collectClaim = true, collectStop = true, collectSuper = false,
 				}
 				STATE.collectTarget = "Auto"
@@ -7684,7 +7841,7 @@ local function installHub()
 		setInfo(activityInfo, table.concat(lines, "\n"))
 		setInfo(throwInfo, publicStatus(STATE.throwStatus))
 		setInfo(superInfo, publicStatus(STATE.superThrowStatus))
-		setInfo(trainInfo, publicStatus(STATE.trainingStatus) .. (STATE.cycleTrain == true and ("\nCycle: " .. tostring(STATE.cycleStatus)) or ""))
+		setInfo(trainInfo, publicStatus(STATE.trainingStatus) .. (STATE.overchargeText and ("\nOvercharge: " .. tostring(STATE.overchargeText)) or "") .. (STATE.cycleTrain == true and ("\nCycle: " .. tostring(STATE.cycleStatus)) or ""))
 		setInfo(boostInfo, tostring(STATE.boostStatus))
 		if STATE.ringRushText then
 			local ok, text = pcall(STATE.ringRushText)
@@ -7802,8 +7959,8 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-if STATE.configMigratedSellSafety == true then
-	STATE.sellStatus = "Safety update: old all-rarity Auto Sell was turned off"
+if STATE.configMigratedSellSafety == true or STATE.overchargeKeptMigrate == true then
+	STATE.sellStatus = STATE.configMigratedSellSafety == true and "Safety update: old all-rarity Auto Sell was turned off" or STATE.sellStatus
 	saveConfig()
 end
 
@@ -7838,6 +7995,7 @@ task.spawn(function()
 			nextEvents = os.clock() + 1
 			pcall(stepEvents)
 		end
+		pcall(STATE.stepOvercharge)
 		pcall(stepTraining)
 		pcall(stepUpgrades)
 		pcall(stepRewards)
