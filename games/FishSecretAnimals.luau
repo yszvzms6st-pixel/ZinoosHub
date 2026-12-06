@@ -588,6 +588,23 @@ local function indexCount(state)
 end
 
 local function biomeSpans()
+	if inLegends() then
+		local list = Config.Legend and Config.Legend.Biomes
+		if type(list) ~= "table" then
+			return nil
+		end
+		local spans = {}
+		for _, biome in ipairs(list) do
+			local x0, x1 = tonumber(biome.X0), tonumber(biome.X1)
+			if x0 and x1 then
+				table.insert(spans, { biome = biome, x0 = x0, x1 = x1 })
+			end
+		end
+		table.sort(spans, function(a, b)
+			return a.x0 < b.x0
+		end)
+		return spans
+	end
 	local map = Workspace:FindFirstChild("Map")
 	local areas = map and map:FindFirstChild("Areas")
 	if not areas or type(Config.Biomes) ~= "table" then
@@ -654,7 +671,7 @@ end
 local function pickHuntTarget()
 	-- During Admin Abuse / boosts the luck is worth most far down the lane, so
 	-- index hunting waits and the cast goes back to full power.
-	if STATE.indexHunt ~= true or STATE.abusePlaying == true or inLegends() then
+	if STATE.indexHunt ~= true or STATE.abusePlaying == true then
 		hunt.target = nil
 		return nil
 	end
@@ -677,12 +694,32 @@ local function pickHuntTarget()
 		hunt.target = nil
 		return nil
 	end
-	local power = tonumber(attr("Power")) or Config.StartPower
+	local legends = inLegends()
+	local power = tonumber(attr(legends and "LegendPower" or "Power")) or Config.StartPower
 	local okLuck, rodLuck = pcall(Config.RodLuckFor, state.Rod, state.OwnedRods or {})
 	rodLuck = okLuck and tonumber(rodLuck) or 1
+	if legends then
+		-- Legend luck comes from Rod Mastery, pets, prestige and more. The
+		-- server's last Cast reply says what it is at that depth: scale it back
+		-- to depth 1, or fall back to the Rod Mastery part alone.
+		local seen = STATE.luckSeen
+		local okBase, baseDepth = false, nil
+		if seen and seen.base and seen.biome and seen.biome.Legend == true and seen.biome.X0 and seen.biome.X1 then
+			okBase, baseDepth = pcall(Config.DepthLuck, (seen.biome.X0 + seen.biome.X1) / 2 - Config.LedgeX)
+		end
+		if okBase and tonumber(baseDepth) and baseDepth > 0 then
+			rodLuck = seen.base / baseDepth
+		else
+			local okMastery, mastery = pcall(Config.LegendLuck, {
+				Mastery = { Luck = attr("MasteryLuck"), Mutation = attr("MasteryMutation"), Size = attr("MasterySize") },
+			})
+			rodLuck = okMastery and tonumber(mastery) or 1
+		end
+	end
 	local best
 	local jackpots = type(state.Baits) == "table" and tonumber(state.Baits.JackpotBait) or 0
-	local slotOdds = STATE.jackpotHunt == true and jackpots > 0 and jackpotRarityOdds(state, power) or nil
+	-- Jackpot odds use the main sea's maths: not in the Sea of Legends.
+	local slotOdds = not legends and STATE.jackpotHunt == true and jackpots > 0 and jackpotRarityOdds(state, power) or nil
 	for _, span in ipairs(spans) do
 		local center = (span.x0 + span.x1) / 2 - Config.LedgeX
 		local castPower = castPowerFor(power, center)
@@ -2110,12 +2147,31 @@ local function abuseTime()
 	return abuseLive() or #liveBoosts() > 0
 end
 
+local function legendReach()
+	if type(Config.LegendReach) ~= "function" then
+		return nil
+	end
+	local ok, biome = pcall(Config.LegendReach, { LegendStrength = attr("LegendStrength") })
+	return ok and type(biome) == "table" and biome or nil
+end
+STATE.legendReach = legendReach
+
+local function legendNeedsTraining()
+	if STATE.autoLegends ~= true or not inLegends() or not Config.Legend then
+		return false
+	end
+	local reach = legendReach()
+	local list = Config.Legend.Biomes
+	local last = type(list) == "table" and list[#list] or nil
+	return reach ~= nil and last ~= nil and reach.Id ~= last.Id
+end
+
 local function phaseList()
 	local list = {}
 	if STATE.autoFish == true then
 		table.insert(list, "fish")
 	end
-	if STATE.autoTrain == true then
+	if STATE.autoTrain == true or legendNeedsTraining() then
 		table.insert(list, "train")
 	end
 	if STATE.autoLair == true and lairOpen() then
@@ -2305,6 +2361,28 @@ function STATE.legendText()
 	end
 	lines[#lines + 1] = "Legend Coins " .. shortNumber(tonumber(attr("LegendCoins")) or 0)
 		.. "  ·  Legend Level " .. tostring(attr("LegendStrength") or 0)
+	local reach = legendReach()
+	if reach then
+		local list = Config.Legend.Biomes
+		local last = list[#list]
+		lines[#lines + 1] = "Your cast reaches " .. tostring(reach.Name or reach.Id)
+			.. (last and reach.Id ~= last.Id and (STATE.autoLegends == true and ": training to reach " .. tostring(last.Name) or "") or " (the last sea)")
+	end
+	local index = type(gameState().Index) == "table" and gameState().Index or {}
+	local found = {}
+	for _, biome in ipairs(Config.Legend.Biomes or {}) do
+		local got, all = 0, 0
+		for _, beast in ipairs(type(biome.Beasts) == "table" and biome.Beasts or {}) do
+			all += 1
+			if index[beast.Id] then
+				got += 1
+			end
+		end
+		found[#found + 1] = tostring(biome.Name or biome.Id) .. " " .. got .. "/" .. all
+	end
+	if #found > 0 then
+		lines[#lines + 1] = "Index: " .. table.concat(found, ", ")
+	end
 	local bars = Config.Legend.Bars and Config.Legend.Bars.Tiers or {}
 	local barTier = math.floor(tonumber(attr("LegendBarTier")) or 0)
 	local bar = bars[barTier]
@@ -4235,7 +4313,7 @@ local function installHub()
 		legendInfo = info(liveBox, "Sea of Legends", "Checking...")
 
 		local farmBox = section(legendTab, "Farm It", "anchor")
-		toggle(farmBox, "Farm Sea of Legends", "autoLegends", "Takes you through the rune gate and does Auto Fish and Auto Train there: Legend Coins, Legend Levels and the Legend Index. Pops back for Admin Abuse, Pirate Raids and Treasury dives. Needs Prestige 1 or 20T Power")
+		toggle(farmBox, "Farm Sea of Legends", "autoLegends", "Takes you through the rune gate and fishes there for Legend Coins and the Legend Index (Index Hunting works there too). Trains your Legend Level by itself until your cast reaches the last Legend sea. Pops back for Admin Abuse, Pirate Raids and Treasury dives. Needs Prestige 1 or 20T Power")
 		toggle(farmBox, "Auto Buy Legend Upgrades", "autoBuyLegend", "Spends Legend Coins on the cheapest of: the next Legend bar, a bigger Legend pen and Rod Mastery (Luck, Mutation, Size). Mastery levels also unlock better Legend baits")
 		button(farmBox, "Go to the Sea of Legends", "Through the rune gate now", "log-in", function()
 			local ok, message = legendCall("Go")
@@ -4566,7 +4644,7 @@ STATE.recommended = {
 	pirateShop = "Save for Kaiju",
 }
 loadSaved()
-STATE.version = "1.9.0"
+STATE.version = "1.9.1"
 
 if running() then
 	elevate()
