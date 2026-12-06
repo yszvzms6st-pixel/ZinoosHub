@@ -947,8 +947,10 @@ local function decideMode()
 	if not d then
 		return "idle", "Waiting for your save to load"
 	end
-	local canToss = STATE.autoToss == true and os.clock() >= toss.pauseUntil
-	local canBench = STATE.autoBench == true
+	-- Lift & Toss Cycle does both on its own, even with Auto Toss / Auto Lift off.
+	local cycling = STATE.cycle == true
+	local canToss = (STATE.autoToss == true or cycling) and os.clock() >= toss.pauseUntil
+	local canBench = STATE.autoBench == true or cycling
 	if canToss and bagFull() then
 		canToss = false
 	end
@@ -981,7 +983,7 @@ local function decideMode()
 		return "toss", "Tossing"
 	end
 	if canBench then
-		if STATE.autoToss and bagFull() then
+		if (STATE.autoToss or cycling) and bagFull() then
 			return "bench", "Bag full: lifting instead"
 		end
 		return "bench", "Lifting"
@@ -2381,7 +2383,7 @@ local function installHub()
 		local liftBox = section(farmTab, "Strength", "dumbbell")
 		toggle(liftBox, "Auto Lift", "autoBench", "Lifts on your bench for Strength. More Strength = higher tosses")
 		toggle(liftBox, "Hit 2x Bubbles", "hitBubbles", "Taps the 2X bubble that pops up while you lift: x2 Strength for a moment, every time")
-		toggle(liftBox, "Lift & Toss Cycle", "cycle", "Takes turns: lifts for a while, then tosses for a while. Off = only tosses (lifts when the bag is full)")
+		toggle(liftBox, "Lift & Toss Cycle", "cycle", "Takes turns by itself: lifts for a while, then tosses for a while (no need to turn on Auto Toss or Auto Lift)")
 		choice(liftBox, "Lift For (minutes)", nil, MINUTE_OPTIONS, function()
 			return tostring(STATE.benchMinutes)
 		end, function(option)
@@ -2742,7 +2744,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.3"
+STATE.version = "1.2.4"
 
 if running() then
 	elevate()
