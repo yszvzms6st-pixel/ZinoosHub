@@ -78,6 +78,8 @@ local STATE = {
 	autoPrestige = false,
 	playAbuse = false,
 	popBubbles = false,
+	autoLegends = false,
+	autoBuyLegend = false,
 	rodSkin = "Don't change",
 	walkSpeed = false,
 	speed = 32,
@@ -169,6 +171,8 @@ local FLAG_KEYS = {
 	AutoPrestige = "autoPrestige",
 	PlayAbuse = "playAbuse",
 	PopBubbles = "popBubbles",
+	AutoLegends = "autoLegends",
+	AutoBuyLegend = "autoBuyLegend",
 	WalkSpeed = "walkSpeed",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
@@ -386,6 +390,23 @@ end
 
 local function cash()
 	return tonumber(attr("Cash")) or 0
+end
+
+local function inLegends()
+	return attr("World") == 2
+end
+
+local function hubPart(name)
+	local map = Workspace:FindFirstChild("Map")
+	if not map then
+		return nil
+	end
+	if not inLegends() then
+		return map:FindFirstChild(name)
+	end
+	local legends = map:FindFirstChild("Legends")
+	local hub = legends and legends:FindFirstChild("Hub")
+	return hub and hub:FindFirstChild(name)
 end
 
 local function character()
@@ -633,7 +654,7 @@ end
 local function pickHuntTarget()
 	-- During Admin Abuse / boosts the luck is worth most far down the lane, so
 	-- index hunting waits and the cast goes back to full power.
-	if STATE.indexHunt ~= true or STATE.abusePlaying == true then
+	if STATE.indexHunt ~= true or STATE.abusePlaying == true or inLegends() then
 		hunt.target = nil
 		return nil
 	end
@@ -1013,8 +1034,7 @@ local function stepSellExtras()
 end
 
 local function sellSpot()
-	local map = Workspace:FindFirstChild("Map")
-	local stands = map and map:FindFirstChild("Stands")
+	local stands = hubPart("Stands")
 	local stall = stands and stands:FindFirstChild("Sell")
 	local circle = stall and stall:FindFirstChild("Circle")
 	if circle and circle:IsA("Model") and circle:FindFirstChildWhichIsA("BasePart", true) then
@@ -1213,10 +1233,22 @@ local function stepFish()
 	end
 end
 
+local function legendCall(...)
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local remote = remotes and remotes:FindFirstChild("Legends")
+	if not remote then
+		return false, "The Sea of Legends isn't in this server"
+	end
+	local ok, result, message = pcall(remote.InvokeServer, remote, ...)
+	if not ok then
+		return false, tostring(result)
+	end
+	return result == true, message
+end
+
 local function gymBar()
 	local plot = attr("PlotIndex")
-	local map = Workspace:FindFirstChild("Map")
-	local gym = map and map:FindFirstChild("Gym")
+	local gym = hubPart("Gym")
 	return gym and plot and gym:FindFirstChild("PullUpBar_" .. tostring(plot)) or nil
 end
 
@@ -1225,13 +1257,23 @@ local function stepTrain()
 		stepFish()
 		return
 	end
+	local legends = inLegends()
 	if isTraining() then
-		STATE.status = "Training"
-		STATE.detail = "Level " .. tostring(attr("Level") or 1) .. " · XP " .. tostring(attr("XP") or 0) .. "/" .. tostring(attr("XPNeed") or 0)
+		STATE.status = legends and "Training (Sea of Legends)" or "Training"
+		if legends then
+			STATE.detail = "Legend Level " .. tostring(attr("LegendStrength") or 0) .. " · XP " .. shortNumber(tonumber(attr("LegendXP")) or 0) .. "/" .. shortNumber(tonumber(attr("LegendXPNeed")) or 0)
+		else
+			STATE.detail = "Level " .. tostring(attr("Level") or 1) .. " · XP " .. tostring(attr("XP") or 0) .. "/" .. tostring(attr("XPNeed") or 0)
+		end
 		return
 	end
-	if (tonumber(attr("BarTier")) or 0) < 1 then
-		local ok = call("BuyTier", "Bar")
+	if (tonumber(attr(legends and "LegendBarTier" or "BarTier")) or 0) < 1 then
+		local ok
+		if legends then
+			ok = legendCall("Bar")
+		else
+			ok = call("BuyTier", "Bar")
+		end
 		if not ok then
 			STATE.status = "Training"
 			STATE.detail = "Need money for the first pull-up bar"
@@ -1898,8 +1940,7 @@ end
 STATE.fusionGroups = fusionGroups
 
 local function fusionSpot()
-	local map = Workspace:FindFirstChild("Map")
-	local stands = map and map:FindFirstChild("Stands")
+	local stands = hubPart("Stands")
 	local machine = stands and stands:FindFirstChild("FusionMachine")
 	local spot = machine and machine:FindFirstChild("PromptSpot")
 	if spot and spot:IsA("BasePart") then
@@ -2110,12 +2151,185 @@ local function currentPhase()
 	return fish.phase
 end
 
+-- Sea of Legends (Update 5) ---------------------------------------------------
+-- World 2, entered through the rune gate (Prestige 1 or 20T Power). It has its
+-- own four seas, Legend Coins, Legend bars (Legend Level), a Legend pen and the
+-- Rod Mastery tree. The same Cast/StartTraining/FillPen remotes work there;
+-- bars, pen and mastery are bought on the Legends remote with Legend Coins.
+local legend = { nextTravel = 0, movedIn = false, nextBuy = 0, block = {} }
+STATE.legend = legend
+
+local function legendUnlocked()
+	if type(Config.LegendUnlocked) ~= "function" then
+		return false
+	end
+	local ok, yes = pcall(Config.LegendUnlocked, { Prestige = attr("Prestige"), Power = attr("Power") })
+	return ok and yes == true
+end
+
+-- Things that only happen in the main world: Admin Abuse fishing, Pirate Raids
+-- and Treasury dives. The hub pops back for them and returns after.
+local function legendWanted(playing)
+	if STATE.autoLegends ~= true or not legendUnlocked() then
+		return false
+	end
+	if playing then
+		return false
+	end
+	if STATE.autoGhostSea == true and raidState() then
+		return false
+	end
+	return currentPhase() ~= "dive"
+end
+
+local function stepLegendTravel(playing)
+	local here = inLegends()
+	local want = legendWanted(playing)
+	if want == here or os.clock() < legend.nextTravel then
+		return false
+	end
+	-- You walked in yourself with Farm Sea of Legends off: stay.
+	if here and STATE.autoLegends ~= true and not legend.movedIn then
+		return false
+	end
+	if Cast.busy() or carried() then
+		return false
+	end
+	if isTraining() then
+		send("StopTraining")
+		task.wait(0.6)
+	end
+	legend.nextTravel = os.clock() + 10
+	STATE.status = want and "Going to the Sea of Legends" or "Back to the hub"
+	STATE.detail = ""
+	local ok, message = legendCall(want and "Go" or "Back")
+	if ok then
+		legend.movedIn = want
+		fish.nextCast = os.clock() + 1.5
+		fish.nextStart = 0
+		hunt.pickAt = 0
+		noteActivity(want and "Went to the Sea of Legends" or "Back to the hub from the Sea of Legends")
+	else
+		legend.nextTravel = os.clock() + 60
+		noteActivity("Sea of Legends: " .. tostring(message or "the game said no"))
+	end
+	return true
+end
+
+local function masteryLevels()
+	local levels = {}
+	local nodes = Config.Legend and Config.Legend.Mastery and Config.Legend.Mastery.Nodes or {}
+	for _, node in ipairs(nodes) do
+		levels[node.Id] = math.floor(tonumber(attr("Mastery" .. node.Id)) or 0)
+	end
+	return levels, nodes
+end
+
+-- Legend Coins buy, cheapest first: Legend bars (more Legend XP per rep),
+-- Legend pen slots and the Rod Mastery tree (Luck, Mutation and Size luck,
+-- plus a better Legend bait every few levels).
+local function stepLegendBuy()
+	if STATE.autoBuyLegend ~= true or not Config.Legend or os.clock() < legend.nextBuy then
+		return
+	end
+	legend.nextBuy = os.clock() + 1
+	if not inLegends() and not legendUnlocked() then
+		return
+	end
+	local coins = tonumber(attr("LegendCoins")) or 0
+	local options = {}
+	local function add(kind, label, price, buy)
+		if price and price <= coins and (legend.block[kind] or 0) < os.clock() then
+			table.insert(options, { kind = kind, label = label, price = price, buy = buy })
+		end
+	end
+	local bars = Config.Legend.Bars and Config.Legend.Bars.Tiers or {}
+	local barTier = math.floor(tonumber(attr("LegendBarTier")) or 0)
+	local bar = bars[barTier + 1]
+	if bar then
+		add("Bar", tostring(bar.Name or "Legend bar"), tonumber(bar.Price), function()
+			return legendCall("Bar")
+		end)
+	end
+	if type(Config.LegendPenPrice) == "function" then
+		local ok, price = pcall(Config.LegendPenPrice, { LegendPenTier = attr("LegendPenTier") })
+		if ok and tonumber(price) then
+			add("Pen", "Bigger Legend pen", tonumber(price), function()
+				return legendCall("Pen")
+			end)
+		end
+	end
+	if type(Config.MasteryPrice) == "function" then
+		local levels, nodes = masteryLevels()
+		for _, node in ipairs(nodes) do
+			local ok, price = pcall(Config.MasteryPrice, { Mastery = levels }, node.Id)
+			if ok and tonumber(price) then
+				add("Mastery" .. node.Id, "Rod Mastery: " .. tostring(node.Name or node.Id), tonumber(price), function()
+					return legendCall("Mastery", node.Id, 1)
+				end)
+			end
+		end
+	end
+	if #options == 0 then
+		return
+	end
+	table.sort(options, function(a, b)
+		return a.price < b.price
+	end)
+	local pick = options[1]
+	local ok, message = pick.buy()
+	if ok then
+		stats.bought += 1
+		notify("Bought " .. pick.label, shortNumber(pick.price) .. " Legend Coins")
+		legend.nextBuy = os.clock() + 0.4
+	else
+		legend.block[pick.kind] = os.clock() + 60
+		if type(message) == "string" then
+			noteActivity(pick.label .. ": " .. message)
+		end
+	end
+end
+
+function STATE.legendText()
+	if not Config.Legend then
+		return "Not in this server yet"
+	end
+	local lines = {}
+	if inLegends() then
+		lines[#lines + 1] = "You're in the Sea of Legends"
+	elseif legendUnlocked() then
+		lines[#lines + 1] = "Unlocked: you're in the main sea"
+	else
+		local ok, why = pcall(Config.LegendGateWhy)
+		lines[#lines + 1] = "Locked. " .. (ok and tostring(why) or "Needs Prestige 1 or 20T Power")
+	end
+	lines[#lines + 1] = "Legend Coins " .. shortNumber(tonumber(attr("LegendCoins")) or 0)
+		.. "  ·  Legend Level " .. tostring(attr("LegendStrength") or 0)
+	local bars = Config.Legend.Bars and Config.Legend.Bars.Tiers or {}
+	local barTier = math.floor(tonumber(attr("LegendBarTier")) or 0)
+	local bar = bars[barTier]
+	lines[#lines + 1] = "Bar " .. (bar and tostring(bar.Name) or "none yet") .. " (" .. barTier .. "/" .. #bars .. ")"
+		.. "  ·  Pen " .. tostring(attr("LegendPenSlots") or "?") .. " slots"
+	local levels, nodes = masteryLevels()
+	local parts = {}
+	for _, node in ipairs(nodes) do
+		parts[#parts + 1] = tostring(node.Id) .. " " .. tostring(levels[node.Id] or 0) .. "/" .. tostring(node.Max or 10)
+	end
+	if #parts > 0 then
+		lines[#lines + 1] = "Rod Mastery: " .. table.concat(parts, ", ")
+	end
+	return table.concat(lines, "\n")
+end
+
 local function stepMain()
 	applyPerfect()
 	-- Admin Abuse and boosts: fish the lane non-stop. Ghost Sea catches,
 	-- training and the Treasury get none of the luck, so they wait.
 	local playing = abuseTime()
 	STATE.abusePlaying = playing
+	if stepLegendTravel(playing) then
+		return
+	end
 	if playing ~= abuse.wasOn then
 		abuse.wasOn = playing
 		hunt.pickAt = 0
@@ -2179,7 +2393,7 @@ local function stepMain()
 	if phase ~= "dive" and stepSellTrip() then
 		return
 	end
-	if phase == "fish" then
+	if phase == "fish" or (phase == "dive" and inLegends()) then
 		stepFish()
 	elseif phase == "train" then
 		stepTrain()
@@ -2594,7 +2808,16 @@ local function stepClaims(force)
 	if STATE.autoIndex or force then
 		local index = type(state.Index) == "table" and state.Index or {}
 		local done = type(state.IndexClaimed) == "table" and state.IndexClaimed or {}
-		for _, biome in ipairs(type(Config.Biomes) == "table" and Config.Biomes or {}) do
+		local seas, seen = {}, {}
+		for _, list in ipairs({ Config.Biomes, Config.Legend and Config.Legend.Biomes }) do
+			for _, biome in ipairs(type(list) == "table" and list or {}) do
+				if type(biome) == "table" and biome.Id and not seen[biome.Id] then
+					seen[biome.Id] = true
+					table.insert(seas, biome)
+				end
+			end
+		end
+		for _, biome in ipairs(seas) do
 			if done[biome.Id] ~= true and type(biome.Beasts) == "table" and #biome.Beasts > 0 then
 				local complete = true
 				for _, beast in ipairs(biome.Beasts) do
@@ -3843,6 +4066,7 @@ local function installHub()
 	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
 	local fishTab = Window:Tab({ Title = "Fishing", Icon = "fish" })
 	local abuseTab = Window:Tab({ Title = "Admin Abuse", Icon = "zap" })
+	local legendTab = Window:Tab({ Title = "Sea of Legends", Icon = "crown" })
 	local shopTab = Window:Tab({ Title = "Shop", Icon = "shopping-cart" })
 	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
 	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
@@ -4003,6 +4227,31 @@ local function installHub()
 
 		local newsBox = section(abuseTab, "Update 5", "newspaper")
 		info(newsBox, "What's new", "Sea of Legends (Prestige 1 or 20T Power), Frozen Depths, Advent Calendar, luck bubbles, a free Sea Beast in the Shop and codes UPDATE5, LEGENDS and FROZEN. The hub claims the calendar, the free Sea Beast and the codes for you.")
+	end
+
+	local legendInfo
+	do
+		local liveBox = section(legendTab, "Your Legends", "crown")
+		legendInfo = info(liveBox, "Sea of Legends", "Checking...")
+
+		local farmBox = section(legendTab, "Farm It", "anchor")
+		toggle(farmBox, "Farm Sea of Legends", "autoLegends", "Takes you through the rune gate and does Auto Fish and Auto Train there: Legend Coins, Legend Levels and the Legend Index. Pops back for Admin Abuse, Pirate Raids and Treasury dives. Needs Prestige 1 or 20T Power")
+		toggle(farmBox, "Auto Buy Legend Upgrades", "autoBuyLegend", "Spends Legend Coins on the cheapest of: the next Legend bar, a bigger Legend pen and Rod Mastery (Luck, Mutation, Size). Mastery levels also unlock better Legend baits")
+		button(farmBox, "Go to the Sea of Legends", "Through the rune gate now", "log-in", function()
+			local ok, message = legendCall("Go")
+			if ok then
+				legend.movedIn = true
+			end
+			notify("Sea of Legends", ok and "You're in" or tostring(message or "The game said no"))
+		end)
+		button(farmBox, "Back to the Hub", "Leave the Sea of Legends", "log-out", function()
+			local ok, message = legendCall("Back")
+			if ok then
+				legend.movedIn = false
+				legend.nextTravel = os.clock() + 30
+			end
+			notify("Sea of Legends", ok and "Back in the main sea" or tostring(message or "The game said no"))
+		end)
 	end
 
 	do
@@ -4231,6 +4480,7 @@ local function installHub()
 			playNote ..= "\n" .. luckLine
 		end
 		setInfo(abuseCard, abuseText .. playNote)
+		setInfo(legendInfo, STATE.legendText())
 		setInfo(abuseInfo, abuseText .. playNote)
 		local lairText
 		if not lairOpen() then
@@ -4308,13 +4558,15 @@ STATE.recommended = {
 	autoPrestige = false,
 	playAbuse = true,
 	popBubbles = true,
+	autoLegends = true,
+	autoBuyLegend = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
 	pirateShop = "Save for Kaiju",
 }
 loadSaved()
-STATE.version = "1.8.1"
+STATE.version = "1.9.0"
 
 if running() then
 	elevate()
@@ -4349,6 +4601,7 @@ task.spawn(function()
 		pcall(stepSellExtras)
 		pcall(stepBestRod)
 		pcall(stepBuy)
+		pcall(stepLegendBuy)
 		pcall(stepBait)
 		pcall(stepDoubloons)
 		pcall(stepPirateShop)
