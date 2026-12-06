@@ -125,7 +125,11 @@ local CONFIG_PATH = "Rayfield/Configurations/ZinoosHub/ThrowAnEgg_" .. tostring(
 local FLAG_KEYS = {
 	AutoToss = "autoToss",
 	PerfectToss = "perfectToss",
+	SkipReveal = "skipReveal",
+	HitPresents = "hitPresents",
 	AutoBench = "autoBench",
+	HitBubbles = "hitBubbles",
+	ShowTimer = "showTimer",
 	Cycle = "cycle",
 	PlayAbuse = "playAbuse",
 	BlizzardToss = "blizzardToss",
@@ -2644,7 +2648,7 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-STATE.version = "1.2.0"
+STATE.version = "1.2.1"
 
 if running() then
 	elevate()
