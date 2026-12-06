@@ -80,6 +80,10 @@ local STATE = {
 	popBubbles = false,
 	autoLegends = false,
 	autoBuyLegend = false,
+	autoFrozen = false,
+	autoBuyFrozen = false,
+	frostShop = "Off",
+	frozenTime = "5 min",
 	rodSkin = "Don't change",
 	walkSpeed = false,
 	speed = 32,
@@ -173,6 +177,8 @@ local FLAG_KEYS = {
 	PopBubbles = "popBubbles",
 	AutoLegends = "autoLegends",
 	AutoBuyLegend = "autoBuyLegend",
+	AutoFrozen = "autoFrozen",
+	AutoBuyFrozen = "autoBuyFrozen",
 	WalkSpeed = "walkSpeed",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
@@ -245,6 +251,15 @@ local SKIN_OPTIONS = { "Best I own", "Don't change", "No skin", "Coral Reef", "F
 local SPEED_OPTIONS = { "16", "24", "32", "50", "75", "100" }
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
 local PIRATE_SHOP_OPTIONS = { "Save for Kaiju", "Baits & potions", "Off" }
+local FROST_SHOP_OPTIONS = { "Off", "Kaiju Potions", "Rainbow Worms", "Jackpot Baits", "x2 Luck Potions", "Frost Eggs" }
+local FROST_SHOP_IDS = {
+	["Kaiju Potions"] = "Kaiju",
+	["Rainbow Worms"] = "Worm",
+	["Jackpot Baits"] = "Jackpot",
+	["x2 Luck Potions"] = "Luck",
+	["Frost Eggs"] = "FrostEgg",
+}
+local FROZEN_TIME_OPTIONS = { "2 min", "5 min", "10 min", "20 min" }
 local CHOICES = {
 	CatchMode = { key = "catchMode", options = CATCH_OPTIONS },
 	KeepRarity = { key = "keepRarity", options = KEEP_OPTIONS },
@@ -254,6 +269,8 @@ local CHOICES = {
 	LairTime = { key = "lairTime", options = LAIR_TIME_OPTIONS },
 	RodSkin = { key = "rodSkin", options = SKIN_OPTIONS },
 	PirateShop = { key = "pirateShop", options = PIRATE_SHOP_OPTIONS },
+	FrostShop = { key = "frostShop", options = FROST_SHOP_OPTIONS },
+	FrozenTime = { key = "frozenTime", options = FROZEN_TIME_OPTIONS },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	WindTheme = { key = "windTheme" },
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
@@ -396,9 +413,13 @@ local function inLegends()
 	return attr("World") == 2
 end
 
+local function inFrozen()
+	return attr("InFrozen") == true
+end
+
 local function hubPart(name)
 	local map = Workspace:FindFirstChild("Map")
-	if not map then
+	if not map or inFrozen() then
 		return nil
 	end
 	if not inLegends() then
@@ -1053,11 +1074,15 @@ local function stepSellExtras()
 			end
 		end
 		table.sort(spare, cheapestFirst)
-		for index = 1, math.min(#all - limit + 1, #spare) do
+		-- Make room for 10 at once: one Sea Beast per trip meant a trip to the
+		-- stall every 15 s, and each one stopped training.
+		for index = 1, math.min(#all - limit + 10, #spare) do
 			pick(spare[index])
 		end
 	end
-	if STATE.catchMode ~= "Keep everything" then
+	-- Spare catches can wait for the end of a training turn (each trip to the
+	-- stall stops training); a full storage can't.
+	if STATE.catchMode ~= "Keep everything" and (#list > 0 or not isTraining()) then
 		for _, beast in ipairs(all) do
 			if type(beast) == "table" and beast.S == "store" and not protected(beast) and (fish.sellBlock[beast.Id] or 0) < os.clock() then
 				pick(beast)
@@ -2177,6 +2202,9 @@ local function phaseList()
 	if STATE.autoLair == true and lairOpen() then
 		table.insert(list, "dive")
 	end
+	if STATE.autoFrozen == true and Config.Frozen and Config.FrozenOn == true then
+		table.insert(list, "frost")
+	end
 	return list
 end
 
@@ -2186,6 +2214,13 @@ local function phaseLength(phase)
 		return split[1]
 	elseif phase == "train" then
 		return split[2]
+	elseif phase == "frost" then
+		-- Once Ice Gramps nets for you, a short visit sells his cooler.
+		local fisher = STATE.frost and STATE.frost.state and STATE.frost.state.Fisher
+		if type(fisher) == "table" and fisher.Hired == true and STATE.frost.allBought == true then
+			return 60
+		end
+		return (tonumber(string.match(tostring(STATE.frozenTime), "%d+")) or 5) * 60
 	end
 	return tonumber(string.match(tostring(STATE.lairTime), "%d+")) or 60
 end
@@ -2235,10 +2270,14 @@ local function legendWanted(playing)
 	if STATE.autoGhostSea == true and raidState() then
 		return false
 	end
-	return currentPhase() ~= "dive"
+	local phase = currentPhase()
+	return phase ~= "dive" and phase ~= "frost"
 end
 
 local function stepLegendTravel(playing)
+	if inFrozen() then
+		return false
+	end
 	local here = inLegends()
 	local want = legendWanted(playing)
 	if want == here or os.clock() < legend.nextTravel then
@@ -2399,12 +2438,435 @@ function STATE.legendText()
 	return table.concat(lines, "\n")
 end
 
+-- Frozen Depths (Update 5) ----------------------------------------------------
+-- An ice cave (workspace.FrozenCavern, player attribute InFrozen). Stand at
+-- your ice hole and "Net" (every ~4 s): fish go in your bag, now and then a
+-- Frozen Sea Beast (yours to keep), a relic or the Leviathan. Fish sell for
+-- Frost Coins at the SELL FISH counter. Frost Coins buy drills (deeper ice,
+-- more coins per net), Ice Gramps (nets for you, even offline, into a cooler
+-- you sell) and the Frost Shop (Kaiju Potions, Rainbow Worms, Jackpot Baits).
+-- Relics open the Sanctuary, whose pool nets more.
+local frost = { state = nil, stateAt = 0, fetching = false, nextGo = 0, nextNet = 0, nextBuy = 0, netsSinceSell = 0, movedIn = false, block = {}, allBought = false }
+STATE.frost = frost
+
+local function frozenCall(...)
+	if not running() then
+		return nil, "stopped"
+	end
+	-- "Back" has been seen to hang: never wait on the game for more than 12 s.
+	local packed = table.pack(...)
+	local done, a, b = false, nil, nil
+	task.spawn(function()
+		local ok, r1, r2 = pcall(Net.invoke, "Frozen", table.unpack(packed, 1, packed.n))
+		if ok then
+			a, b = r1, r2
+		else
+			b = tostring(r1)
+		end
+		done = true
+	end)
+	local started = os.clock()
+	while not done and os.clock() - started < 12 do
+		task.wait(0.1)
+	end
+	elevate()
+	return a, b
+end
+
+local function frozenState(force)
+	if not force and frost.state and os.clock() - frost.stateAt < 3 then
+		return frost.state
+	end
+	local state = frozenCall("State")
+	if type(state) == "table" then
+		frost.state = state
+		frost.stateAt = os.clock()
+	end
+	return frost.state
+end
+
+local function frozenWhy(reply, fallback)
+	if type(reply) == "table" and reply.Why then
+		return tostring(reply.Why)
+	end
+	return tostring(fallback or "the game said no")
+end
+
+local function cavern()
+	return Workspace:FindFirstChild("FrozenCavern")
+end
+
+local function standAt(part, offset)
+	local _, root = character()
+	if not root or not part then
+		return false
+	end
+	local pos = part:IsA("BasePart") and part.Position or part:GetPivot().Position
+	local target = pos + (offset or Vector3.new(0, 3, 4))
+	if (root.Position - target).Magnitude > 3 then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = CFrame.new(target)
+		task.wait(0.4)
+	end
+	return true
+end
+
+local function netSpotPart(state)
+	local cave = cavern()
+	if not cave then
+		return nil
+	end
+	if state.Open == true then
+		local sanctuary = cave:FindFirstChild("Sanctuary")
+		local pool = sanctuary and sanctuary:FindFirstChild("Pool", true)
+		if pool then
+			return pool
+		end
+	end
+	local holes = cave:FindFirstChild("Holes")
+	local hole = state.Hole and holes and holes:FindFirstChild("Hole" .. tostring(state.Hole))
+	return hole and hole:FindFirstChild("Water", true) or nil
+end
+
+local function frozenSell(state)
+	local bag = type(state.Bag) == "table" and tonumber(state.Bag.Value) or 0
+	local fisher = type(state.Fisher) == "table" and state.Fisher or {}
+	if bag <= 0 and (tonumber(fisher.Fish) or 0) <= 0 and (tonumber(fisher.Value) or 0) <= 0 then
+		return false
+	end
+	local cave = cavern()
+	local marks = cave and cave:FindFirstChild("Marks")
+	local counter = marks and marks:FindFirstChild("Sell")
+	if not counter then
+		return false
+	end
+	STATE.status = "Frozen Depths"
+	STATE.detail = "Selling fish at SELL FISH"
+	standAt(counter, Vector3.new(0, 3, 0))
+	task.wait(0.4)
+	local fresh = frozenState(true)
+	local before = tonumber(fresh and fresh.Coins or state.Coins) or 0
+	local reply = frozenCall("Sell")
+	frost.netsSinceSell = 0
+	frost.stateAt = 0
+	local after = frozenState(true)
+	if type(reply) == "table" and reply.Ok then
+		local got = tonumber(reply.Coins) or (after and after ~= fresh and (tonumber(after.Coins) or 0) - before) or 0
+		noteActivity(got > 0 and ("Sold fish for " .. shortNumber(got) .. " Frost Coins") or "Sold fish at SELL FISH")
+	elseif reply == nil then
+		-- No answer in time: try again after a few more nets.
+		frost.netsSinceSell = 10
+	else
+		noteActivity("Frozen Depths sell: " .. frozenWhy(reply))
+	end
+	return true
+end
+
+local function frozenBuy(state)
+	if STATE.autoBuyFrozen ~= true or os.clock() < frost.nextBuy then
+		return false
+	end
+	frost.nextBuy = os.clock() + 2
+	local frozen = Config.Frozen
+	local coins = tonumber(state.Coins) or 0
+	local fisher = type(state.Fisher) == "table" and state.Fisher or {}
+	local drills = type(frozen.Drills) == "table" and frozen.Drills or {}
+	local drillTier = tonumber(state.Drill) or 1
+	local nextDrill = drills[drillTier + 1]
+	local options = {}
+	if nextDrill and tonumber(nextDrill.Price) and (frost.block.Drill or 0) < os.clock() then
+		table.insert(options, { kind = "Drill", label = tostring(nextDrill.Name or "Drill"), price = tonumber(nextDrill.Price) })
+	end
+	local hirePrice = type(frozen.Fisher) == "table" and tonumber(frozen.Fisher.Price) or nil
+	if fisher.Hired ~= true and hirePrice and (frost.block.Hire or 0) < os.clock() then
+		table.insert(options, { kind = "Hire", label = "Ice Gramps", price = hirePrice })
+	end
+	frost.allBought = nextDrill == nil and fisher.Hired == true
+	if frost.allBought and STATE.frostShop ~= "Off" then
+		local id = FROST_SHOP_IDS[STATE.frostShop]
+		local item = id and frozen.ShopById and frozen.ShopById[id]
+		if item and (frost.block["Shop" .. id] or 0) < os.clock() and type(Config.FrozenShopPrice) == "function" then
+			local ok, price = pcall(Config.FrozenShopPrice, item, drillTier)
+			if ok and tonumber(price) then
+				table.insert(options, { kind = "Shop" .. id, label = tostring(item.Name or id), price = tonumber(price), id = id })
+			end
+		end
+	end
+	table.sort(options, function(a, b)
+		return a.price < b.price
+	end)
+	local pick = options[1]
+	if not pick or pick.price > coins then
+		return false
+	end
+	local reply, message
+	if pick.kind == "Hire" then
+		local cave = cavern()
+		local prompts = cave and cave:FindFirstChild("Prompts")
+		standAt(prompts and prompts:FindFirstChild("GrampsPrompt"), Vector3.new(0, 0, 4))
+		reply, message = frozenCall("Hire")
+	elseif pick.kind == "Drill" then
+		reply, message = frozenCall("Drill")
+	else
+		reply, message = frozenCall("Buy", pick.id)
+	end
+	local ok = reply == true or (type(reply) == "table" and reply.Ok == true)
+	frozenState(true)
+	if ok then
+		stats.bought += 1
+		-- The State reply can lag a moment behind: don't buy the same thing twice.
+		frost.block[pick.kind] = os.clock() + 20
+		if pick.kind == "Hire" and type(frost.state) == "table" and type(frost.state.Fisher) == "table" then
+			frost.state.Fisher.Hired = true
+		end
+		notify("Bought " .. pick.label, shortNumber(pick.price) .. " Frost Coins")
+	else
+		frost.block[pick.kind] = os.clock() + (pick.kind:sub(1, 4) == "Shop" and 600 or 60)
+		noteActivity(pick.label .. ": " .. frozenWhy(reply, message))
+	end
+	return true
+end
+
+-- The Leviathan bites now and then: the game plays a ring game, then asks the
+-- server for the catch. Give it a fight's worth of time first.
+local function frozenLeviathan()
+	STATE.status = "Frozen Depths"
+	STATE.detail = "The Leviathan is on the line!"
+	notify("Leviathan!", "Fighting it")
+	task.wait(8)
+	for _ = 1, 3 do
+		local reply = frozenCall("Levi", true)
+		if type(reply) == "table" and reply.Ok then
+			local name = type(reply.Leviathan) == "table" and (reply.Leviathan.Name or reply.Leviathan.Beast) or "the Leviathan"
+			notify("Caught " .. tostring(name), "From the Frozen Depths")
+			noteActivity("Caught " .. tostring(name) .. " in the Frozen Depths")
+			return
+		end
+		task.wait(2)
+	end
+	frozenCall("Levi", false)
+	noteActivity("The Leviathan got away: it's still on your line for the Sanctuary pool")
+end
+
+local function stepFrozen()
+	if not Config.Frozen or Config.FrozenOn ~= true then
+		STATE.status = "Frozen Depths"
+		STATE.detail = "Not in this server"
+		return
+	end
+	if not inFrozen() then
+		if Cast.busy() then
+			stepFish()
+			STATE.detail = "Finishing the cast first"
+			return
+		end
+		STATE.status = "Frozen Depths"
+		-- The canoe leaves from the main hub: come back from the Sea of Legends.
+		if inLegends() then
+			if handleCatch() then
+				return
+			end
+			if os.clock() >= legend.nextTravel then
+				if isTraining() then
+					send("StopTraining")
+					task.wait(0.6)
+				end
+				STATE.detail = "Leaving the Sea of Legends first"
+				legend.nextTravel = os.clock() + 10
+				local ok = legendCall("Back")
+				if ok then
+					legend.movedIn = false
+				end
+			end
+			return
+		end
+		if os.clock() < frost.nextGo then
+			STATE.detail = "Waiting to paddle out"
+			return
+		end
+		if handleCatch() then
+			return
+		end
+		if isTraining() then
+			send("StopTraining")
+			task.wait(0.8)
+		end
+		STATE.detail = "Paddling out"
+		frost.nextGo = os.clock() + 15
+		local ok, message = frozenCall("Go")
+		if ok == true then
+			frost.movedIn = true
+			frost.netsSinceSell = 0
+			noteActivity("Paddled out to the Frozen Depths")
+			task.wait(2)
+			frozenState(true)
+		else
+			frost.nextGo = os.clock() + 60
+			noteActivity("Frozen Depths: " .. tostring(message or "can't paddle out right now"))
+		end
+		return
+	end
+	local state = frozenState()
+	if type(state) ~= "table" then
+		return
+	end
+	-- Relics found go on the Relic Gate (opens the Sanctuary).
+	local unplaced = 0
+	for id in pairs(type(state.Relics) == "table" and state.Relics or {}) do
+		if not (type(state.Placed) == "table" and state.Placed[id]) then
+			unplaced += 1
+		end
+	end
+	if unplaced > 0 and (frost.block.Place or 0) < os.clock() then
+		local reply = frozenCall("Place")
+		frost.block.Place = os.clock() + 60
+		if type(reply) == "table" and reply.Ok then
+			noteActivity("Placed " .. unplaced .. " relic" .. (unplaced == 1 and "" or "s") .. " on the Relic Gate")
+		end
+		frozenState(true)
+		return
+	end
+	-- Every 15 nets (and on the way home) the bag and Ice Gramps' cooler sell
+	-- together: he adds fish every 12 s, so selling on "cooler not empty"
+	-- would sell after every net.
+	if frost.netsSinceSell >= 15 then
+		if frozenSell(state) then
+			return
+		end
+		frost.netsSinceSell = 1
+	end
+	if frozenBuy(state) then
+		return
+	end
+	local spot = netSpotPart(state)
+	if not spot then
+		STATE.status = "Frozen Depths"
+		STATE.detail = "No ice hole free right now"
+		frozenState(true)
+		return
+	end
+	if os.clock() < frost.nextNet then
+		return
+	end
+	standAt(spot)
+	frost.nextNet = os.clock() + 4.2
+	STATE.status = "Frozen Depths"
+	STATE.detail = (state.Open == true and "Netting at the Sanctuary pool" or "Netting at your ice hole") .. " · " .. shortNumber(tonumber(state.Coins) or 0) .. " Frost Coins"
+	local reply = frozenCall("Net", state.Drill or 1)
+	if type(reply) ~= "table" or not reply.Ok then
+		frost.nextNet = os.clock() + 6
+		frozenState(true)
+		return
+	end
+	frost.netsSinceSell += 1
+	stats.casts += 1
+	if type(reply.Frozen) == "table" then
+		local beast = reply.Frozen.Beast
+		local id = type(beast) == "table" and (beast.Id or beast.K) or beast
+		local okName, name = pcall(Config.BeastName, id)
+		name = okName and name or (type(beast) == "table" and beast.Name) or tostring(id or "Sea Beast")
+		noteActivity((reply.Frozen.New and "New Frozen " or "Frozen ") .. tostring(name) .. (reply.Frozen.New and "" or " (had it: +" .. shortNumber(tonumber(reply.Frozen.Coins) or 0) .. " Frost Coins)"))
+	end
+	if reply.Relic then
+		local relic = reply.Relic
+		noteActivity("Found a relic: " .. tostring(type(relic) == "table" and (relic.Name or relic.Id) or relic))
+		frozenState(true)
+	end
+	if type(reply.Leviathan) == "table" and reply.Leviathan.Hook then
+		frozenLeviathan()
+	end
+	frost.stateAt = 0
+end
+
+-- Leaves the cave when its turn is over (or for Admin Abuse / a Pirate Raid).
+local function stepLeaveFrozen(playing)
+	if not inFrozen() then
+		return false
+	end
+	local stay = STATE.autoFrozen == true and not playing
+		and not (STATE.autoGhostSea == true and raidState())
+		and currentPhase() == "frost"
+	if stay or os.clock() < frost.nextGo then
+		return false
+	end
+	-- You paddled out yourself with Farm Frozen Depths off: stay.
+	if STATE.autoFrozen ~= true and not frost.movedIn then
+		return false
+	end
+	local state = frozenState(true)
+	if type(state) == "table" and frozenSell(state) then
+		task.wait(0.3)
+	end
+	STATE.status = "Frozen Depths"
+	STATE.detail = "Paddling home"
+	frost.nextGo = os.clock() + 10
+	local ok = frozenCall("Back")
+	if ok == true then
+		frost.movedIn = false
+		fish.nextCast = os.clock() + 1.5
+		fish.nextStart = 0
+		hunt.pickAt = 0
+		noteActivity("Paddled home from the Frozen Depths")
+	else
+		frost.nextGo = os.clock() + 30
+	end
+	return true
+end
+
+function STATE.frozenText()
+	if not Config.Frozen or Config.FrozenOn ~= true then
+		return "Not in this server yet"
+	end
+	if not frost.fetching and os.clock() - frost.stateAt > 30 then
+		frost.fetching = true
+		task.spawn(function()
+			pcall(frozenState, true)
+			frost.fetching = false
+		end)
+	end
+	local state = frost.state
+	if type(state) ~= "table" then
+		return "Checking..."
+	end
+	local lines = {}
+	lines[#lines + 1] = inFrozen() and "You're in the Frozen Depths" or "You're not in the Frozen Depths"
+	local drills = Config.Frozen.Drills or {}
+	local drill = drills[tonumber(state.Drill) or 1]
+	lines[#lines + 1] = "Frost Coins " .. shortNumber(tonumber(state.Coins) or 0) .. "  ·  " .. tostring(drill and drill.Name or "Drill") .. " (" .. tostring(state.Drill or 1) .. "/" .. #drills .. ")"
+	local fisher = type(state.Fisher) == "table" and state.Fisher or {}
+	if fisher.Hired == true then
+		lines[#lines + 1] = "Ice Gramps: " .. tostring(fisher.Nets or 0) .. "/" .. tostring(fisher.Cap or "?") .. " nets in his cooler"
+	else
+		lines[#lines + 1] = "Ice Gramps not hired yet (" .. shortNumber(tonumber(Config.Frozen.Fisher and Config.Frozen.Fisher.Price) or 0) .. " Frost Coins)"
+	end
+	local relics, placed = 0, 0
+	for _ in pairs(type(state.Relics) == "table" and state.Relics or {}) do
+		relics += 1
+	end
+	for _ in pairs(type(state.Placed) == "table" and state.Placed or {}) do
+		placed += 1
+	end
+	local got = 0
+	for _ in pairs(type(state.Got) == "table" and state.Got or {}) do
+		got += 1
+	end
+	lines[#lines + 1] = "Frozen Sea Beasts " .. got .. "  ·  Relics " .. placed .. "/" .. #(Config.Frozen.Relics or {}) .. (state.Open == true and " (Sanctuary open)" or "") .. "  ·  Leviathans " .. tostring(state.Levi or 0)
+	return table.concat(lines, "\n")
+end
+
 local function stepMain()
 	applyPerfect()
 	-- Admin Abuse and boosts: fish the lane non-stop. Ghost Sea catches,
 	-- training and the Treasury get none of the luck, so they wait.
 	local playing = abuseTime()
 	STATE.abusePlaying = playing
+	if stepLeaveFrozen(playing) then
+		return
+	end
+	if inFrozen() and STATE.autoFrozen == true and not playing and currentPhase() == "frost" then
+		stepFrozen()
+		return
+	end
 	if stepLegendTravel(playing) then
 		return
 	end
@@ -2477,6 +2939,8 @@ local function stepMain()
 		stepTrain()
 	elseif phase == "dive" then
 		stepLair()
+	elseif phase == "frost" then
+		stepFrozen()
 	else
 		STATE.status = "Idle"
 		STATE.detail = "Auto Fish, Auto Train and Auto Treasury are off"
@@ -4145,6 +4609,7 @@ local function installHub()
 	local fishTab = Window:Tab({ Title = "Fishing", Icon = "fish" })
 	local abuseTab = Window:Tab({ Title = "Admin Abuse", Icon = "zap" })
 	local legendTab = Window:Tab({ Title = "Sea of Legends", Icon = "crown" })
+	local frozenTab = Window:Tab({ Title = "Frozen Depths", Icon = "snowflake" })
 	local shopTab = Window:Tab({ Title = "Shop", Icon = "shopping-cart" })
 	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
 	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
@@ -4305,6 +4770,35 @@ local function installHub()
 
 		local newsBox = section(abuseTab, "Update 5", "newspaper")
 		info(newsBox, "What's new", "Sea of Legends (Prestige 1 or 20T Power), Frozen Depths, Advent Calendar, luck bubbles, a free Sea Beast in the Shop and codes UPDATE5, LEGENDS and FROZEN. The hub claims the calendar, the free Sea Beast and the codes for you.")
+	end
+
+	local frozenInfo
+	do
+		local liveBox = section(frozenTab, "Your Frozen Depths", "snowflake")
+		frozenInfo = info(liveBox, "Frozen Depths", "Checking...")
+
+		local farmBox = section(frozenTab, "Farm It", "fish")
+		toggle(farmBox, "Farm Frozen Depths", "autoFrozen", "Adds a Frozen Depths turn to the fishing, training and Treasury turns: paddles out, nets at your ice hole (or the Sanctuary pool), sells the fish for Frost Coins, places relics and lands the Leviathan. Once Ice Gramps works for you and the drills are bought, the turn is a short visit to sell his cooler")
+		choice(farmBox, "Frozen Depths Time", "How long each Frozen Depths turn lasts", FROZEN_TIME_OPTIONS, function()
+			return STATE.frozenTime
+		end, function(option)
+			STATE.frozenTime = option
+			fish.phaseUntil = 0
+		end)
+		toggle(farmBox, "Auto Buy Frozen Upgrades", "autoBuyFrozen", "Spends Frost Coins on the next drill (deeper ice, more coins per net) and hires Ice Gramps (he nets for you, even offline). Then on the Frost Shop pick below")
+		choice(farmBox, "Frost Shop", "What Frost Coins buy once every drill and Ice Gramps are bought", FROST_SHOP_OPTIONS, function()
+			return STATE.frostShop
+		end, function(option)
+			STATE.frostShop = option
+		end)
+		button(farmBox, "Paddle Home", "Leave the Frozen Depths now", "log-out", function()
+			local ok = frozenCall("Back")
+			if ok == true then
+				frost.movedIn = false
+				frost.nextGo = os.clock() + 30
+			end
+			notify("Frozen Depths", ok == true and "Back home" or "The game said no")
+		end)
 	end
 
 	local legendInfo
@@ -4559,6 +5053,7 @@ local function installHub()
 		end
 		setInfo(abuseCard, abuseText .. playNote)
 		setInfo(legendInfo, STATE.legendText())
+		setInfo(frozenInfo, STATE.frozenText())
 		setInfo(abuseInfo, abuseText .. playNote)
 		local lairText
 		if not lairOpen() then
@@ -4638,13 +5133,17 @@ STATE.recommended = {
 	popBubbles = true,
 	autoLegends = true,
 	autoBuyLegend = true,
+	autoFrozen = true,
+	autoBuyFrozen = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
 	pirateShop = "Save for Kaiju",
+	frostShop = "Kaiju Potions",
+	frozenTime = "5 min",
 }
 loadSaved()
-STATE.version = "1.9.1"
+STATE.version = "1.10.0"
 
 if running() then
 	elevate()
