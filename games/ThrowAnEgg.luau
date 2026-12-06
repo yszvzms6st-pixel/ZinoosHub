@@ -45,8 +45,10 @@ local STATE = {
 	_gen = token,
 	autoToss = true,
 	perfectToss = true,
+	skipReveal = true,
 	luckyMode = "Admin Abuse",
 	autoBench = true,
+	hitBubbles = true,
 	cycle = true,
 	benchMinutes = 5,
 	tossMinutes = 2,
@@ -219,7 +221,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { tosses = 0, perfects = 0, lucky = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, sold = 0, soldCash = 0, claimed = 0, best = 0, abuseTosses = 0 }
+local stats = { tosses = 0, perfects = 0, lucky = 0, skips = 0, bubbles = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, sold = 0, soldCash = 0, claimed = 0, best = 0, abuseTosses = 0 }
 STATE.stats = stats
 STATE.activity = {}
 local function noteActivity(text)
@@ -451,6 +453,9 @@ STATE.blizzardText = blizzardText
 -- meter ran, so it is a genuine PERFECT, the same as a perfect tap.
 
 local toss = { fails = 0, pauseUntil = 0, lastBest = 0 }
+-- The game's "tap to skip" after the egg lands (SkipReveal.skip only works once
+-- the game shows the hint: 0.6 s after landing, never for a new pet).
+toss.skipper = gameModule(TossClient, "SkipReveal")
 
 local function bagFull()
 	local d = data()
@@ -501,6 +506,32 @@ local function setBench(on)
 	end, 3)
 end
 
+-- 2x bubbles: while you lift, the game pops a bubble every 4-6 s (the server
+-- sets the CurlBubble attribute). Tapping it within 4 s gives x2 Strength for
+-- 1.5 s. The hub taps it like a player would, a moment after it shows up.
+do
+	local rng = Random.new()
+	local function tryBubble()
+		local id = tonumber(attr("CurlBubble")) or 0
+		if id == 0 or STATE.hitBubbles ~= true or not benching() then
+			return
+		end
+		task.delay(rng:NextNumber(0.25, 0.65), function()
+			if not running() or STATE.hitBubbles ~= true or not benching() then
+				return
+			end
+			if (tonumber(attr("CurlBubble")) or 0) ~= id then
+				return
+			end
+			if act("curlBoost", id) then
+				stats.bubbles += 1
+			end
+		end)
+	end
+	trackConnection(LocalPlayer:GetAttributeChangedSignal("CurlBubble"):Connect(tryBubble))
+	STATE.tryBubble = tryBubble
+end
+
 local function tossOnce()
 	local d = data()
 	if not d or not Toss or not GameState then
@@ -544,8 +575,20 @@ local function tossOnce()
 			usedLucky = true
 		end
 	end
+	local skipped = false
 	waitFor(function()
-		return GameState.run == nil
+		if GameState.run == nil then
+			return true
+		end
+		if not skipped and STATE.skipReveal == true and toss.skipper and type(toss.skipper.skip) == "function" then
+			local okSkip, did = pcall(toss.skipper.skip)
+			elevate()
+			if okSkip and did == true then
+				skipped = true
+				stats.skips += 1
+			end
+		end
+		return false
 	end, 45)
 	local now = data() or d
 	if (tonumber(now.Tosses) or 0) > before then
@@ -2133,6 +2176,7 @@ local function installHub()
 		local tossBox = section(farmTab, "Tossing", "egg")
 		toggle(tossBox, "Auto Toss", "autoToss", "Tosses your egg over and over with the game's own toss and meter")
 		toggle(tossBox, "Perfect Every Toss", "perfectToss", "Stops the meter right at the top every time: PERFECT, more height and luck")
+		toggle(tossBox, "Skip Reward Screen", "skipReveal", "Taps to skip the pet reveal after landing (about 7 s faster per toss). New pets still show")
 		choice(tossBox, "Use Lucky Tosses", "Admin Abuse: only during Luck or 100x Luck Tosses abuse. Always: every toss while you have them", LUCKY_OPTIONS, function()
 			return STATE.luckyMode
 		end, function(option)
@@ -2142,6 +2186,7 @@ local function installHub()
 
 		local liftBox = section(farmTab, "Strength", "dumbbell")
 		toggle(liftBox, "Auto Lift", "autoBench", "Lifts on your bench for Strength. More Strength = higher tosses")
+		toggle(liftBox, "Hit 2x Bubbles", "hitBubbles", "Taps the 2X bubble that pops up while you lift: x2 Strength for a moment, every time")
 		toggle(liftBox, "Lift & Toss Cycle", "cycle", "Takes turns: lifts for a while, then tosses for a while. Off = only tosses (lifts when the bag is full)")
 		choice(liftBox, "Lift For (minutes)", nil, MINUTE_OPTIONS, function()
 			return tostring(STATE.benchMinutes)
@@ -2367,7 +2412,8 @@ local function installHub()
 		setInfo(abuseCard, STATE.abuseText() .. "\n" .. STATE.blizzardText() .. (STATE.playAbuse and "" or "\nPlay Admin Abuse is off"))
 		local lines = {
 			string.format("Tosses %d (%d perfect, %d lucky, %d in Admin Abuse)", stats.tosses, stats.perfects, stats.lucky, stats.abuseTosses),
-			string.format("Strength +%s  ·  Bars %d  ·  Pen slots %d", shortNumber(stats.strengthGained), stats.bars, stats.slots),
+			string.format("Strength +%s  ·  2x bubbles %d  ·  Reveals skipped %d", shortNumber(stats.strengthGained), stats.bubbles, stats.skips),
+			string.format("Bars %d  ·  Pen slots %d", stats.bars, stats.slots),
 			string.format("Sold %d pets (+$%s)  ·  Equip best %d  ·  Claimed %d", stats.sold, shortNumber(stats.soldCash), stats.equips, stats.claimed),
 		}
 		if STATE.antiAfk == true then
@@ -2448,7 +2494,7 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-STATE.version = "1.0.0"
+STATE.version = "1.1.0"
 
 if running() then
 	elevate()
