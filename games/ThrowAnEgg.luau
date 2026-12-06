@@ -463,6 +463,44 @@ local toss = { fails = 0, pauseUntil = 0, lastBest = 0 }
 -- the game shows the hint: 0.6 s after landing, never for a new pet).
 toss.skipper = gameModule(TossClient, "SkipReveal")
 
+-- The open meter. ThrowMeter keeps it in a local that lock() reads, so it is one
+-- of lock()'s upvalues. Its stopNow() is the same as the player's tap.
+function toss.meterView()
+	if not ThrowMeter or type(ThrowMeter.lock) ~= "function" then
+		return nil
+	end
+	local getup = (debug and debug.getupvalue) or getupvalue
+	if type(getup) ~= "function" then
+		return nil
+	end
+	for i = 1, 6 do
+		local ok, v = pcall(getup, ThrowMeter.lock, i)
+		if not ok then
+			break
+		end
+		if type(v) == "table" and type(v.stopNow) == "function" then
+			return v
+		end
+	end
+	return nil
+end
+
+-- A locked meter (Lucky Toss) waits for a tap, and so does any meter when
+-- Perfect Toss is off: tap it for the player.
+function toss.tapMeter(openedAt)
+	local run = GameState.run
+	if not run or run.state ~= "meter" then
+		return
+	end
+	local view = toss.meterView()
+	if not view then
+		return
+	end
+	if view.locked or (STATE.perfectToss ~= true and os.clock() - openedAt >= 0.9) then
+		pcall(view.stopNow)
+	end
+end
+
 local function bagFull()
 	local d = data()
 	if not d or not Config or type(Config.bagFull) ~= "function" then
@@ -582,10 +620,12 @@ local function tossOnce()
 		end
 	end
 	local skipped = false
+	local openedAt = os.clock()
 	waitFor(function()
 		if GameState.run == nil then
 			return true
 		end
+		toss.tapMeter(openedAt)
 		if not skipped and STATE.skipReveal == true and toss.skipper and type(toss.skipper.skip) == "function" then
 			local okSkip, did = pcall(toss.skipper.skip)
 			elevate()
@@ -2702,7 +2742,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.2"
+STATE.version = "1.2.3"
 
 if running() then
 	elevate()
