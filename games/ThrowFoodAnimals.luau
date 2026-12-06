@@ -109,7 +109,7 @@ local CASH_RESERVE_VALUES = {
 
 local STATE = {
 	_gen = token,
-	version = "3.9.1",
+	version = "3.9.2",
 	animalsCache = nil,
 	trainOnBoost = true,
 	autoRingRush = true,
@@ -8014,7 +8014,61 @@ do
 	end
 	STATE.recommended = snapshot
 end
+-- New players start with everything off and turn on what they want. Only
+-- toggles you turned on yourself come back the next time you execute.
+local FRESH_KEEP_ON = { notifications = true, notifyNew = true, notifyMutations = true, notifyCatches = true, notifySales = true, notifyProgress = true, hideOnStart = true }
+local FRESH_DEFAULTS = {}
+for flag, key in pairs(FLAG_KEYS) do
+	if type(STATE[key]) == "boolean" and FRESH_DEFAULTS[key] == nil then
+		FRESH_DEFAULTS[key] = STATE[key]
+	end
+end
+local function freshOff()
+	for key in pairs(FRESH_DEFAULTS) do
+		if not FRESH_KEEP_ON[key] then
+			STATE[key] = false
+		end
+	end
+end
+freshOff()
+STATE.recommendedDefaults = FRESH_DEFAULTS
+local function freshIsFile(path)
+	if typeof(isfile) ~= "function" then
+		return false
+	end
+	local ok, exists = pcall(isfile, path)
+	return ok and exists == true
+end
+local freshPath = CONFIG_PATH
+local freshMark = CONFIG_PATH .. ".chosen"
+local freshHadMark = freshIsFile(freshMark)
 loadSaved()
+if not freshHadMark then
+	-- Settings saved before this update hold every toggle the old defaults
+	-- had on, picked or not. A file that still matches them all starts off.
+	local saved
+	if typeof(readfile) == "function" and freshIsFile(freshPath) then
+		local ok, data = pcall(function()
+			return game:GetService("HttpService"):JSONDecode(readfile(freshPath))
+		end)
+		saved = ok and type(data) == "table" and data or nil
+	end
+	local picked = false
+	if saved then
+		for flag, key in pairs(FLAG_KEYS) do
+			if type(saved[flag]) == "boolean" and FRESH_DEFAULTS[key] ~= nil and saved[flag] ~= FRESH_DEFAULTS[key] then
+				picked = true
+			end
+		end
+	end
+	if not picked then
+		freshOff()
+	end
+	pcall(saveConfig)
+	if typeof(writefile) == "function" then
+		pcall(writefile, freshMark, "1")
+	end
+end
 if STATE.configMigratedSellSafety == true or STATE.overchargeKeptMigrate == true then
 	STATE.sellStatus = STATE.configMigratedSellSafety == true and "Safety update: old all-rarity Auto Sell was turned off" or STATE.sellStatus
 	saveConfig()
