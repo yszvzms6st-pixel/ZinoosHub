@@ -76,6 +76,8 @@ local STATE = {
 	autoPotions = false,
 	autoFuse = false,
 	autoPrestige = false,
+	playAbuse = false,
+	popBubbles = false,
 	rodSkin = "Don't change",
 	walkSpeed = false,
 	speed = 32,
@@ -165,6 +167,8 @@ local FLAG_KEYS = {
 	AutoPotions = "autoPotions",
 	AutoFuse = "autoFuse",
 	AutoPrestige = "autoPrestige",
+	PlayAbuse = "playAbuse",
+	PopBubbles = "popBubbles",
 	WalkSpeed = "walkSpeed",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
@@ -336,7 +340,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { gold = 0, ghostCasts = 0, fused = 0, kaiju = 0, prestiges = 0, casts = 0, kept = 0, sold = 0, soldCash = 0, doubles = 0, bought = 0, claimed = 0, hatched = 0 }
+local stats = { gold = 0, ghostCasts = 0, fused = 0, kaiju = 0, prestiges = 0, casts = 0, kept = 0, sold = 0, soldCash = 0, doubles = 0, bought = 0, claimed = 0, hatched = 0, bubbles = 0, abuseCasts = 0 }
 STATE.stats = stats
 STATE.activity = {}
 local function noteActivity(text)
@@ -1915,6 +1919,88 @@ local function stepPrestige()
 end
 
 -- Fishing, training and the Treasury take turns when more than one is on.
+-- Admin Abuse (Update 5) -------------------------------------------------------
+-- The game now runs Admin Abuse by itself: a show of about 50 minutes
+-- (workspace AutoAbusePhase = "live" until AutoAbuseEndsAt). The host turns on
+-- storms (Egg, Shiny, Kaiju, Galaxy, Meteor Shower, Thunderstorm, Singularity),
+-- Server Luck, x2 Mutations, Secret Cast Rush and sometimes a finale boss that
+-- every catch hits. Players can buy Server Luck and the boosts too. All of it
+-- pays off by casting in the lane, so Play Admin Abuse fishes non-stop then.
+local abuse = { wasOn = false, castsAtStart = 0 }
+STATE.abuse = abuse
+
+local function liveBoosts()
+	local now = Workspace:GetServerTimeNow()
+	local list = {}
+	local luckEnds = tonumber(Workspace:GetAttribute("ServerLuckEnds")) or 0
+	if luckEnds > now then
+		table.insert(list, { name = "x" .. tostring(Workspace:GetAttribute("ServerLuck") or 2) .. " Server Luck", left = luckEnds - now })
+	end
+	for _, boost in ipairs(type(Config.ServerBoosts) == "table" and Config.ServerBoosts or {}) do
+		local ends = tonumber(Workspace:GetAttribute(tostring(boost.Key) .. "ServerEnds")) or 0
+		if ends > now then
+			table.insert(list, { name = tostring(boost.Title or boost.Key), left = ends - now })
+		end
+	end
+	for id, event in pairs(type(Config.EventById) == "table" and Config.EventById or {}) do
+		if id ~= "PirateRaid" then
+			local ends = tonumber(Workspace:GetAttribute(tostring(id) .. "Ends")) or 0
+			if ends > now then
+				table.insert(list, { name = tostring(event.Name or id), left = ends - now })
+			end
+		end
+	end
+	if Workspace:GetAttribute("FinaleId") ~= nil then
+		table.insert(list, { name = "Finale boss (every catch hits it)", left = 0 })
+	end
+	table.sort(list, function(a, b)
+		return a.left > b.left
+	end)
+	return list
+end
+STATE.liveBoosts = liveBoosts
+
+local function abuseLive()
+	if Workspace:GetAttribute("AutoAbusePhase") ~= "live" then
+		return false, 0
+	end
+	local ends = tonumber(Workspace:GetAttribute("AutoAbuseEndsAt")) or 0
+	return ends == 0 or ends > Workspace:GetServerTimeNow(), math.max(0, ends - Workspace:GetServerTimeNow())
+end
+STATE.abuseLive = abuseLive
+
+local function clockText(seconds)
+	seconds = math.max(0, math.floor(seconds))
+	if seconds >= 3600 then
+		return string.format("%d:%02d:%02d", seconds // 3600, seconds % 3600 // 60, seconds % 60)
+	end
+	return string.format("%d:%02d", seconds // 60, seconds % 60)
+end
+
+function STATE.abuseText()
+	local live, left = abuseLive()
+	local lines = {}
+	if live then
+		local host = Workspace:GetAttribute("AutoAbuseHostName")
+		table.insert(lines, "ADMIN ABUSE IS LIVE" .. (left > 0 and (" · ends in " .. clockText(left)) or "") .. (type(host) == "string" and host ~= "" and (" · host " .. host) or ""))
+	else
+		table.insert(lines, "No Admin Abuse right now (the game runs it by itself now and then)")
+	end
+	for _, boost in ipairs(liveBoosts()) do
+		table.insert(lines, boost.left > 0 and (boost.name .. " · " .. clockText(boost.left)) or boost.name)
+	end
+	return table.concat(lines, "\n")
+end
+
+-- True while Play Admin Abuse should take over: abuse is live, or any boost
+-- or storm is on.
+local function abuseTime()
+	if STATE.playAbuse ~= true or STATE.autoFish ~= true then
+		return false
+	end
+	return abuseLive() or #liveBoosts() > 0
+end
+
 local function phaseList()
 	local list = {}
 	if STATE.autoFish == true then
@@ -1958,6 +2044,44 @@ end
 
 local function stepMain()
 	applyPerfect()
+	-- Admin Abuse and boosts: fish the lane non-stop. Ghost Sea catches,
+	-- training and the Treasury get none of the luck, so they wait.
+	local playing = abuseTime()
+	if playing ~= abuse.wasOn then
+		abuse.wasOn = playing
+		if playing then
+			abuse.castsAtStart = stats.casts
+			notify("Admin Abuse", "Fishing non-stop while it lasts")
+			noteActivity("Admin Abuse / boost on: fishing non-stop")
+		else
+			stats.abuseCasts += math.max(0, stats.casts - abuse.castsAtStart)
+			noteActivity("Admin Abuse over: back to normal")
+		end
+	end
+	if playing then
+		if aboardGhost() then
+			if leaveGhost() then
+				return
+			end
+		elseif inLair() then
+			if os.clock() >= lair.nextLeave then
+				lair.nextLeave = os.clock() + 3
+				STATE.status = "Leaving the Treasury"
+				call("Lair", "leave")
+			end
+			return
+		else
+			if stepFuse() then
+				return
+			end
+			stepPotions()
+			if stepSellTrip() then
+				return
+			end
+			stepFish()
+			return
+		end
+	end
 	-- Pirate Raid: the Ghost Sea comes first while it is on.
 	if STATE.autoGhostSea == true and raidState() and not inLair() then
 		if stepGhost() then
@@ -2287,6 +2411,45 @@ local function stepClaims(force)
 			count += 1
 			notify("Offline cash claimed", "")
 		end
+		-- Advent Calendar (Update 5): one door a day until Christmas.
+		if type(Config.AdventLive) == "function" and type(Config.AdventDay) == "function" and (force or os.clock() >= (fish.nextAdvent or 0)) then
+			fish.nextAdvent = os.clock() + 300
+			local now = Workspace:GetServerTimeNow()
+			local okLive, live = pcall(Config.AdventLive, now)
+			local okDay, day = pcall(Config.AdventDay, now)
+			day = okDay and tonumber(day) or 0
+			if okLive and live == true and day > 0 then
+				local got, advent = call("Advent", "State")
+				if got == true and type(advent) == "table" and type(advent.Got) == "table" then
+					local waiting = 0
+					for door = 1, math.min(day, #advent.Got) do
+						if (tonumber(advent.Got[door]) or 0) <= 0 then
+							waiting += 1
+						end
+					end
+					if waiting > 0 then
+						local opened = call("Advent", "OpenAll")
+						if opened == true then
+							count += 1
+							stats.claimed += 1
+							notify("Advent Calendar", "Opened " .. waiting .. (waiting == 1 and " door" or " doors"))
+						end
+					end
+				end
+			end
+		end
+		-- Free Sea Beast at the bottom of the Shop, one per player.
+		local free = Config.FreeShopAnimal
+		if type(free) == "table" and free.On == true and state.FreeShopAnimal ~= true and not fish.freeAnimalDone
+			and (tonumber(attr("Tutorial")) or 0) == 0 and not Cast.busy() and not carried() then
+			fish.freeAnimalDone = true
+			local ok, message = call("FreeShopAnimal")
+			if ok then
+				count += 1
+				stats.claimed += 1
+				notify("Free Sea Beast", type(message) == "string" and message or "Claimed")
+			end
+		end
 	end
 	if STATE.autoIndex or force then
 		local index = type(state.Index) == "table" and state.Index or {}
@@ -2341,6 +2504,33 @@ end
 STATE.claimNow = function()
 	return stepClaims(true)
 end
+
+-- Luck bubbles (Update 5) float up every minute or so while you fish. Popping
+-- one is x2 Luck for 30 s (a Mega one is x100 on the next cast). The game pops
+-- them with Remotes.Bubbles:FireServer("Pop", id) when you tap them.
+task.spawn(function()
+	local remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
+	local bubbles = remotes and remotes:WaitForChild("Bubbles", 60)
+	if not bubbles or not bubbles:IsA("RemoteEvent") or not running() then
+		return
+	end
+	elevate()
+	trackConnection(bubbles.OnClientEvent:Connect(function(message)
+		if STATE.popBubbles ~= true or not running() or type(message) ~= "table" then
+			return
+		end
+		if message.Kind == "Spawn" and type(message.Id) == "string" then
+			local id = message.Id
+			task.delay(0.4 + math.random() * 0.6, function()
+				if STATE.popBubbles == true and running() then
+					pcall(bubbles.FireServer, bubbles, "Pop", id)
+				end
+			end)
+		elseif message.Kind == "Popped" and message.Auto ~= true then
+			stats.bubbles += 1
+		end
+	end))
+end)
 
 -- Eggs and pets.
 -- Rod skins only change how the rod looks. Pack and pool-only skins rank
@@ -3571,15 +3761,17 @@ local function installHub()
 		syncToggle("autoFish")
 		notify(on and "Fishing started" or "Fishing stopped", "")
 	end)
-	button(homeTab, "Claim Now", "Daily, timed gifts, offline cash, Index and Aquarium rewards and codes", "gift", function()
+	button(homeTab, "Claim Now", "Daily, timed gifts, offline cash, Advent Calendar, Index and Aquarium rewards and codes", "gift", function()
 		task.spawn(function()
 			local count = STATE.claimNow()
 			notify(count > 0 and ("Claimed " .. count) or "Nothing ready", "")
 		end)
 	end)
+	local abuseCard = card(homeTab, "Admin Abuse", "Checking...", "zap", Color3.fromHex("#F6BE3A"))
 	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
 
 	local fishInfo
+	local abuseInfo
 	local lairInfo
 	local pirateInfo
 	do
@@ -3590,6 +3782,12 @@ local function installHub()
 		toggle(castBox, "Jackpot Baits for Index", "jackpotHunt", "Uses a Jackpot Bait when its spin is the better chance at a missing Sea Beast (it's best for the Rare, Epic and Legendary ones)")
 		toggle(castBox, "Block Offer Popups", "blockOffers", "Keeps the game's Robux offers closed. They stop fishing until closed")
 		fishInfo = info(castBox, "Status", "Starting")
+
+		local abuseBox = section(fishTab, "Admin Abuse & Boosts", "zap")
+		toggle(abuseBox, "Play Admin Abuse", "playAbuse", "While Admin Abuse, Server Luck, x2 Mutations, Secret Cast Rush or a storm is on, fishes the lane non-stop: no training, Treasury or Ghost Sea till it ends. Needs Auto Fish")
+		toggle(abuseBox, "Pop Luck Bubbles", "popBubbles", "Pops the luck bubbles that float up while you fish: x2 Luck for 30 seconds each")
+		abuseInfo = info(abuseBox, "Live", "Checking...")
+		info(abuseBox, "Update 5", "Sea of Legends (Prestige 1 or 20T Power), Frozen Depths, Advent Calendar, luck bubbles, a free Sea Beast in the Shop and codes UPDATE5, LEGENDS and FROZEN. The hub claims the calendar, the free Sea Beast and the codes for you.")
 
 		local catchBox = section(fishTab, "Your Catch", "package")
 		choice(catchBox, "After A Catch", "Pen best puts your best Sea Beasts in the pen for $/s and sells the others", CATCH_OPTIONS, function()
@@ -3678,7 +3876,7 @@ local function installHub()
 
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
-		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, timed gifts, offline cash, group and favorite rewards")
+		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, timed gifts, offline cash, group and favorite rewards, the Advent Calendar door and the free Sea Beast in the Shop")
 		toggle(claimBox, "Auto Index Rewards", "autoIndex", "Claims each area once you have caught every Sea Beast in it")
 		toggle(claimBox, "Auto Aquarium Rewards", "autoAquarium", "Claims the Aquarium milestones (5%, 10%, 20%...): cash, worms and luck")
 		toggle(claimBox, "Redeem Codes", "autoCodes", "Redeems the free codes once: " .. table.concat(PUBLIC_CODES, ", "))
@@ -3849,8 +4047,11 @@ local function installHub()
 			string.format("Casts %d  ·  Kept %d  ·  Sold %d ($%s)", stats.casts, stats.kept, stats.sold, shortNumber(stats.soldCash)),
 			string.format("Ghost Sea casts %d (+%d gold)  ·  Fused %d  ·  Kaiju %d", stats.ghostCasts, stats.gold, stats.fused, stats.kaiju),
 			string.format("Index %d/%d  ·  %s", hunt.indexCount or 0, type(Config.Beasts) == "table" and #Config.Beasts or 0, hunt.target and string.format("hunting in %s (%d new so far)", hunt.target.name, hunt.found) or "not hunting"),
-			string.format("Double reps %d  ·  Bought %d  ·  Claimed %d", stats.doubles, stats.bought, stats.claimed),
+			string.format("Double reps %d  ·  Bought %d  ·  Claimed %d  ·  Bubbles %d", stats.doubles, stats.bought, stats.claimed, stats.bubbles),
 		}
+		if abuse.wasOn or stats.abuseCasts > 0 then
+			lines[#lines + 1] = string.format("Admin Abuse casts %d", stats.abuseCasts + (abuse.wasOn and math.max(0, stats.casts - abuse.castsAtStart) or 0))
+		end
 		if lair.dives > 0 or lair.snaps > 0 then
 			lines[#lines + 1] = string.format("Treasury dives %d  ·  +%s doubloons  ·  Snapped %d", lair.dives, shortNumber(lair.doubloons), lair.snaps)
 		end
@@ -3865,6 +4066,17 @@ local function installHub()
 		end
 		setInfo(activityInfo, table.concat(lines, "\n"))
 		setInfo(fishInfo, tostring(STATE.status or "Waiting") .. "\n" .. tostring(STATE.detail or ""))
+		local abuseText = STATE.abuseText()
+		local playNote = ""
+		if STATE.playAbuse ~= true then
+			playNote = "\nPlay Admin Abuse is off"
+		elseif STATE.autoFish ~= true then
+			playNote = "\nTurn on Auto Fish for Play Admin Abuse"
+		elseif abuse.wasOn then
+			playNote = "\nFishing non-stop for it"
+		end
+		setInfo(abuseCard, abuseText .. playNote)
+		setInfo(abuseInfo, abuseText .. playNote)
 		local lairText
 		if not lairOpen() then
 			lairText = "Opens when your power can reach the Prehistoric sea. Keep training!"
@@ -3939,13 +4151,15 @@ STATE.recommended = {
 	autoPotions = true,
 	autoFuse = true,
 	autoPrestige = false,
+	playAbuse = true,
+	popBubbles = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
 	pirateShop = "Save for Kaiju",
 }
 loadSaved()
-STATE.version = "1.6.4"
+STATE.version = "1.7.0"
 
 if running() then
 	elevate()
