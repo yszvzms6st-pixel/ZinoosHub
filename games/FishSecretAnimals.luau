@@ -998,14 +998,20 @@ local fish = {
 }
 
 local function sellBeast(beast)
-	local ok, value = call("SellBeast", beast.Id)
-	if ok then
-		stats.sold += 1
-		stats.soldCash += tonumber(value) or 0
-		return true
+	-- The game wants half a second between sells: a quicker one is refused.
+	for try = 1, 2 do
+		local ok, value = call("SellBeast", beast.Id)
+		if ok then
+			stats.sold += 1
+			stats.soldCash += tonumber(value) or 0
+			return true, tonumber(value) or 0
+		end
+		if try == 1 then
+			task.wait(0.8)
+		end
 	end
 	fish.sellBlock[beast.Id] = os.clock() + 600
-	return false
+	return false, 0
 end
 
 -- A fresh catch is carried. Sell it, or put it away and let the game fill the
@@ -1126,19 +1132,24 @@ local function stepSellTrip()
 	root.AssemblyLinearVelocity = Vector3.zero
 	root.CFrame = CFrame.new(spot + Vector3.new(0, 3.2, 0))
 	task.wait(0.6)
-	local sold, cashBefore = 0, stats.soldCash
+	local sold, earned = 0, 0
 	for _, beast in ipairs(list) do
 		if not running() then
 			break
 		end
-		if sellBeast(beast) then
+		local ok, value = sellBeast(beast)
+		if ok then
 			sold += 1
+			earned += value
 		end
-		task.wait(0.25)
+		task.wait(0.6)
 	end
 	if sold > 0 then
 		local why = fish.sellFull and "Storage full: sold " or "Sold "
-		noteActivity(why .. sold .. " Sea Beast" .. (sold == 1 and "" or "s") .. " at the stall for $" .. shortNumber(stats.soldCash - cashBefore))
+		-- The game doesn't always say what a sale paid (and Legend Sea Beasts
+		-- pay Legend Coins): only show a price it gave.
+		local price = earned > 0 and (" for " .. (inLegends() and shortNumber(earned) .. " Legend Coins" or "$" .. shortNumber(earned))) or ""
+		noteActivity(why .. sold .. " Sea Beast" .. (sold == 1 and "" or "s") .. " at the stall" .. price)
 	end
 	fish.nextCast = os.clock() + 0.3
 	fish.nextStart = 0
@@ -2446,7 +2457,7 @@ end
 -- more coins per net), Ice Gramps (nets for you, even offline, into a cooler
 -- you sell) and the Frost Shop (Kaiju Potions, Rainbow Worms, Jackpot Baits).
 -- Relics open the Sanctuary, whose pool nets more.
-local frost = { state = nil, stateAt = 0, fetching = false, nextGo = 0, nextNet = 0, nextBuy = 0, netsSinceSell = 0, movedIn = false, block = {}, allBought = false }
+local frost = { state = nil, stateAt = 0, fetching = false, nextGo = 0, nextNet = 0, nextBuy = 0, netsSinceSell = 0, movedIn = false, block = {}, allBought = false, lastCall = 0 }
 STATE.frost = frost
 
 local function frozenCall(...)
@@ -2469,8 +2480,27 @@ local function frozenCall(...)
 	while not done and os.clock() - started < 12 do
 		task.wait(0.1)
 	end
+	frost.lastCall = os.clock()
 	elevate()
 	return a, b
+end
+
+-- Some Frozen calls (Sell, Place) get no answer at all when they come too soon
+-- after another one: leave a gap, and ask again if the game stays quiet.
+local function frozenCallSpaced(...)
+	local reply, message
+	for try = 1, 3 do
+		local gap = 1.6 - (os.clock() - frost.lastCall)
+		if gap > 0 then
+			task.wait(gap)
+		end
+		reply, message = frozenCall(...)
+		if reply ~= nil or not running() then
+			break
+		end
+		task.wait(try)
+	end
+	return reply, message
 end
 
 local function frozenState(force)
@@ -2543,16 +2573,13 @@ local function frozenSell(state)
 	STATE.status = "Frozen Depths"
 	STATE.detail = "Selling fish at SELL FISH"
 	standAt(counter, Vector3.new(0, 3, 0))
-	task.wait(0.4)
-	local fresh = frozenState(true)
-	local before = tonumber(fresh and fresh.Coins or state.Coins) or 0
-	local reply = frozenCall("Sell")
+	local reply = frozenCallSpaced("Sell")
 	frost.netsSinceSell = 0
 	frost.stateAt = 0
-	local after = frozenState(true)
 	if type(reply) == "table" and reply.Ok then
-		local got = tonumber(reply.Coins) or (after and after ~= fresh and (tonumber(after.Coins) or 0) - before) or 0
-		noteActivity(got > 0 and ("Sold fish for " .. shortNumber(got) .. " Frost Coins") or "Sold fish at SELL FISH")
+		local got = tonumber(reply.Coins) or 0
+		local count = tonumber(reply.Count) or 0
+		noteActivity(got > 0 and ("Sold " .. shortNumber(count) .. " fish for " .. shortNumber(got) .. " Frost Coins") or "Sold fish at SELL FISH")
 	elseif reply == nil then
 		-- No answer in time: try again after a few more nets.
 		frost.netsSinceSell = 10
@@ -2604,11 +2631,11 @@ local function frozenBuy(state)
 		local cave = cavern()
 		local prompts = cave and cave:FindFirstChild("Prompts")
 		standAt(prompts and prompts:FindFirstChild("GrampsPrompt"), Vector3.new(0, 0, 4))
-		reply, message = frozenCall("Hire")
+		reply, message = frozenCallSpaced("Hire")
 	elseif pick.kind == "Drill" then
-		reply, message = frozenCall("Drill")
+		reply, message = frozenCallSpaced("Drill")
 	else
-		reply, message = frozenCall("Buy", pick.id)
+		reply, message = frozenCallSpaced("Buy", pick.id)
 	end
 	local ok = reply == true or (type(reply) == "table" and reply.Ok == true)
 	frozenState(true)
@@ -2718,12 +2745,21 @@ local function stepFrozen()
 		end
 	end
 	if unplaced > 0 and (frost.block.Place or 0) < os.clock() then
-		local reply = frozenCall("Place")
-		frost.block.Place = os.clock() + 60
+		local cave = cavern()
+		local marks = cave and cave:FindFirstChild("Marks")
+		local door = marks and marks:FindFirstChild("Door")
+		STATE.status = "Frozen Depths"
+		STATE.detail = "Placing relics at the Relic Chamber"
+		-- The game wants you at the Relic Chamber's door.
+		standAt(door, Vector3.new(0, 3, 0))
+		local reply = frozenCallSpaced("Place")
+		frost.block.Place = os.clock() + 120
 		if type(reply) == "table" and reply.Ok then
 			noteActivity("Placed " .. unplaced .. " relic" .. (unplaced == 1 and "" or "s") .. " on the Relic Gate")
+		else
+			noteActivity("Relic Gate: " .. frozenWhy(reply))
 		end
-		frozenState(true)
+		frost.stateAt = 0
 		return
 	end
 	-- Every 15 nets (and on the way home) the bag and Ice Gramps' cooler sell
@@ -2769,7 +2805,9 @@ local function stepFrozen()
 	end
 	if reply.Relic then
 		local relic = reply.Relic
-		noteActivity("Found a relic: " .. tostring(type(relic) == "table" and (relic.Name or relic.Id) or relic))
+		local id = type(relic) == "table" and (relic.Id or relic.Name) or relic
+		local info = type(Config.Frozen.RelicById) == "table" and Config.Frozen.RelicById[id]
+		noteActivity("Found a relic: " .. tostring(type(info) == "table" and info.Name or type(relic) == "table" and relic.Name or id))
 		frozenState(true)
 	end
 	if type(reply.Leviathan) == "table" and reply.Leviathan.Hook then
@@ -2850,7 +2888,7 @@ function STATE.frozenText()
 	for _ in pairs(type(state.Got) == "table" and state.Got or {}) do
 		got += 1
 	end
-	lines[#lines + 1] = "Frozen Sea Beasts " .. got .. "  ·  Relics " .. placed .. "/" .. #(Config.Frozen.Relics or {}) .. (state.Open == true and " (Sanctuary open)" or "") .. "  ·  Leviathans " .. tostring(state.Levi or 0)
+	lines[#lines + 1] = "Frozen Sea Beasts " .. got .. "  ·  Relics found " .. relics .. ", placed " .. placed .. "/" .. #(Config.Frozen.Relics or {}) .. (state.Open == true and " (Sanctuary open)" or "") .. "  ·  Leviathans " .. tostring(state.Levi or 0)
 	return table.concat(lines, "\n")
 end
 
@@ -5143,7 +5181,7 @@ STATE.recommended = {
 	frozenTime = "5 min",
 }
 loadSaved()
-STATE.version = "1.10.0"
+STATE.version = "1.10.1"
 
 if running() then
 	elevate()
