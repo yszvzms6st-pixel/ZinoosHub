@@ -78,6 +78,7 @@ local STATE = {
 	autoPrestige = false,
 	playAbuse = false,
 	popBubbles = false,
+	saveForAbuse = false,
 	rodSkin = "Don't change",
 	walkSpeed = false,
 	speed = 32,
@@ -169,6 +170,7 @@ local FLAG_KEYS = {
 	AutoPrestige = "autoPrestige",
 	PlayAbuse = "playAbuse",
 	PopBubbles = "popBubbles",
+	SaveForAbuse = "saveForAbuse",
 	WalkSpeed = "walkSpeed",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
@@ -1773,7 +1775,8 @@ local function stepPotions()
 	end
 	ghost.potionAt = os.clock() + 20
 	local kept = keptPotions()
-	if (kept.Luck or 0) > 0 and (tonumber(attr("LuckBoostEnds")) or 0) < Workspace:GetServerTimeNow() then
+	local holdLuck = STATE.saveForAbuse == true and STATE.abusePlaying ~= true
+	if not holdLuck and (kept.Luck or 0) > 0 and (tonumber(attr("LuckBoostEnds")) or 0) < Workspace:GetServerTimeNow() then
 		local ok, message = call("Lair", "use", "Luck")
 		if ok == true then
 			notify("Luck Potion", "x2 luck for 15 min")
@@ -2049,7 +2052,7 @@ local function stepMain()
 	-- Admin Abuse and boosts: fish the lane non-stop. Ghost Sea catches,
 	-- training and the Treasury get none of the luck, so they wait.
 	local playing = abuseTime()
-	STATE.abusePlaying = playing
+	STATE.abusePlaying = playing or (STATE.saveForAbuse == true and (abuseLive() or #liveBoosts() > 0))
 	if playing ~= abuse.wasOn then
 		abuse.wasOn = playing
 		hunt.pickAt = 0
@@ -2292,7 +2295,18 @@ end
 -- Guaranteed-rarity baits beat luck baits; then the luckiest one wins.
 -- Jackpot Bait is only used by Index hunting, when its slot spin is the best
 -- chance at a missing Sea Beast; otherwise it's worse than a normal cast.
+-- Free-only baits (Lucky Charm, Neptune Pearl, Rainbow Worm, Divine...) are
+-- worth most on top of Admin Abuse's server luck, so they can wait for it.
+local function heldForAbuse(bait)
+	return STATE.saveForAbuse == true and STATE.abusePlaying ~= true
+		and bait.Id ~= "Worm" and bait.SecretCast ~= true and (tonumber(bait.Price) or 0) == 0
+end
+STATE.heldForAbuse = heldForAbuse
+
 local function baitScore(bait)
+	if heldForAbuse(bait) then
+		return 0
+	end
 	if bait.SecretCast == true then
 		return (bait.Id == "JackpotBait" and hunt.target and hunt.target.jackpot) and 1e9 or 0
 	end
@@ -3745,6 +3759,7 @@ local function installHub()
 
 	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
 	local fishTab = Window:Tab({ Title = "Fishing", Icon = "fish" })
+	local abuseTab = Window:Tab({ Title = "Admin Abuse", Icon = "zap" })
 	local shopTab = Window:Tab({ Title = "Shop", Icon = "shopping-cart" })
 	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
 	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
@@ -3826,11 +3841,6 @@ local function installHub()
 		toggle(castBox, "Block Offer Popups", "blockOffers", "Keeps the game's Robux offers closed. They stop fishing until closed")
 		fishInfo = info(castBox, "Status", "Starting")
 
-		local abuseBox = section(fishTab, "Admin Abuse & Boosts", "zap")
-		toggle(abuseBox, "Play Admin Abuse", "playAbuse", "While Admin Abuse, Server Luck, x2 Mutations, Secret Cast Rush or a storm is on, fishes the lane non-stop: no training, Treasury or Ghost Sea till it ends. Needs Auto Fish")
-		toggle(abuseBox, "Pop Luck Bubbles", "popBubbles", "Pops the luck bubbles that float up while you fish: x2 Luck for 30 seconds each")
-		abuseInfo = info(abuseBox, "Live", "Checking...")
-		info(abuseBox, "Update 5", "Sea of Legends (Prestige 1 or 20T Power), Frozen Depths, Advent Calendar, luck bubbles, a free Sea Beast in the Shop and codes UPDATE5, LEGENDS and FROZEN. The hub claims the calendar, the free Sea Beast and the codes for you.")
 
 		local catchBox = section(fishTab, "Your Catch", "package")
 		choice(catchBox, "After A Catch", "Pen best puts your best Sea Beasts in the pen for $/s and sells the others", CATCH_OPTIONS, function()
@@ -3895,6 +3905,22 @@ local function installHub()
 		local fuseBox = section(fishTab, "Fusion & Prestige", "combine")
 		toggle(fuseBox, "Auto Fuse", "autoFuse", "Fuses 5 of the same Sea Beast and mutation into one with a better mutation, at the Fusion Machine")
 		toggle(fuseBox, "Auto Prestige", "autoPrestige", "Prestiges when it's ready: restarts your run for permanent cash, luck and training boosts (keeps your best Sea Beasts)")
+	end
+
+	do
+		local liveBox = section(abuseTab, "Live", "radio")
+		abuseInfo = info(liveBox, "Admin Abuse", "Checking...")
+
+		local playBox = section(abuseTab, "Play It", "zap")
+		toggle(playBox, "Play Admin Abuse", "playAbuse", "While Admin Abuse, Server Luck, x2 Mutations, Secret Cast Rush or a storm is on, fishes non-stop and casts all the way down the lane (Index Hunting waits). No training, Treasury or Ghost Sea till it ends. Needs Auto Fish")
+		toggle(playBox, "Save Luck Items For It", "saveForAbuse", "Keeps Lucky Charms, Neptune Pearls, Rainbow Worms, Divine and other free-only baits and your Luck Potions for Admin Abuse and server boosts, so they stack with the server luck")
+
+		local boostBox = section(abuseTab, "Boosts", "sparkles")
+		toggle(boostBox, "Pop Luck Bubbles", "popBubbles", "Pops the luck bubbles that float up while you fish: x2 Luck for 30 seconds each")
+		info(boostBox, "How it works", "The game runs Admin Abuse by itself for about 50 minutes: storms, Server Luck up to x16, x2 Mutations, Secret Cast Rush and finale bosses that every catch hits. It all pays off just by fishing the far seas, which is what Play Admin Abuse does.")
+
+		local newsBox = section(abuseTab, "Update 5", "newspaper")
+		info(newsBox, "What's new", "Sea of Legends (Prestige 1 or 20T Power), Frozen Depths, Advent Calendar, luck bubbles, a free Sea Beast in the Shop and codes UPDATE5, LEGENDS and FROZEN. The hub claims the calendar, the free Sea Beast and the codes for you.")
 	end
 
 	do
@@ -4118,6 +4144,9 @@ local function installHub()
 		elseif abuse.wasOn then
 			playNote = "\nFishing non-stop for it"
 		end
+		if STATE.saveForAbuse == true then
+			playNote ..= STATE.abusePlaying == true and "\nUsing your saved luck items now" or "\nSaving your luck items for it"
+		end
 		setInfo(abuseCard, abuseText .. playNote)
 		setInfo(abuseInfo, abuseText .. playNote)
 		local lairText
@@ -4196,13 +4225,14 @@ STATE.recommended = {
 	autoPrestige = false,
 	playAbuse = true,
 	popBubbles = true,
+	saveForAbuse = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
 	pirateShop = "Save for Kaiju",
 }
 loadSaved()
-STATE.version = "1.7.1"
+STATE.version = "1.8.0"
 
 if running() then
 	elevate()
