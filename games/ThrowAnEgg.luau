@@ -1,0 +1,2510 @@
+-- Zinoos hub for Throw An Egg Into Space.
+-- Same WindUI window as the other Zinoos games. It tosses your egg with a PERFECT
+-- every time (through the game's own meter), lifts on your bench for Strength,
+-- plays Admin Abuse and Blizzards, buys bench bars and pen slots, puts your best
+-- pets in the pen, sells junk when the bag fills and claims the free rewards.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+if game.GameId ~= 10775691788 then
+	warn("[Zinoos hub] This only runs in Throw An Egg Into Space")
+	return
+end
+
+local function elevate()
+	if typeof(setthreadidentity) == "function" then
+		pcall(setthreadidentity, 8)
+	end
+end
+elevate()
+
+local LocalPlayer = Players.LocalPlayer
+local genv = getgenv()
+
+-- One copy at a time: a new run stops the old one first.
+if typeof(genv.ZinoosEggStop) == "function" then
+	pcall(genv.ZinoosEggStop)
+	elevate()
+end
+genv.ZinoosEggGen = (typeof(genv.ZinoosEggGen) == "number" and genv.ZinoosEggGen or 0) + 1
+local token = genv.ZinoosEggGen
+local function running()
+	return genv.ZinoosEggGen == token
+end
+
+local STATE = {
+	_gen = token,
+	autoToss = true,
+	perfectToss = true,
+	luckyMode = "Admin Abuse",
+	autoBench = true,
+	cycle = true,
+	benchMinutes = 5,
+	tossMinutes = 2,
+	playAbuse = true,
+	blizzardToss = true,
+	autoUpgradeBench = true,
+	autoUnlockSlots = true,
+	autoEquipBest = true,
+	sellMode = "Junk only",
+	autoClaim = true,
+	autoCodes = true,
+	walkSpeed = false,
+	speed = 32,
+	antiAfk = true,
+	autoReconnect = false,
+	noPausePopup = true,
+	fpsBoost = false,
+	disable3d = false,
+	hideOnStart = true,
+	streamerMode = false,
+	notifications = true,
+	toggleKey = "RightControl",
+	hubSize = "Compact",
+	windTheme = "Zinoos",
+	toggleControls = {},
+	status = "Starting",
+	detail = "",
+	mode = "idle",
+}
+genv.ZinoosEggState = STATE
+
+-- This account is the hub owner; the menu shows an Admin tag only for them.
+STATE.adminIds = {
+	[9346336323] = true,
+}
+STATE.admin = STATE.adminIds[LocalPlayer.UserId] == true
+
+local runtime = { connections = {}, cleanups = {} }
+local function trackConnection(connection)
+	table.insert(runtime.connections, connection)
+	return connection
+end
+local function hubCleanup(fn)
+	table.insert(runtime.cleanups, fn)
+end
+
+local function shutdownHub()
+	if genv.ZinoosEggGen == token then
+		genv.ZinoosEggGen = token + 1
+	end
+	STATE._unloaded = true
+	STATE.walkSpeed = false
+	STATE.noPausePopup = false
+	for _, connection in ipairs(runtime.connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(runtime.connections)
+	for index = #runtime.cleanups, 1, -1 do
+		pcall(runtime.cleanups[index])
+		runtime.cleanups[index] = nil
+	end
+end
+genv.ZinoosEggStop = shutdownHub
+local function unloadHub()
+	shutdownHub()
+end
+
+local CONFIG_PATH = "Rayfield/Configurations/ZinoosHub/ThrowAnEgg_" .. tostring(LocalPlayer.UserId) .. ".rfld"
+
+local FLAG_KEYS = {
+	AutoToss = "autoToss",
+	PerfectToss = "perfectToss",
+	AutoBench = "autoBench",
+	Cycle = "cycle",
+	PlayAbuse = "playAbuse",
+	BlizzardToss = "blizzardToss",
+	AutoUpgradeBench = "autoUpgradeBench",
+	AutoUnlockSlots = "autoUnlockSlots",
+	AutoEquipBest = "autoEquipBest",
+	AutoClaim = "autoClaim",
+	AutoCodes = "autoCodes",
+	WalkSpeed = "walkSpeed",
+	AntiAfk = "antiAfk",
+	AutoReconnect = "autoReconnect",
+	NoPausePopup = "noPausePopup",
+	FpsBoost = "fpsBoost",
+	Disable3d = "disable3d",
+	HideOnStart = "hideOnStart",
+	StreamerMode = "streamerMode",
+	Notifications = "notifications",
+}
+
+local LUCKY_OPTIONS = { "Admin Abuse", "Always", "Off" }
+local SELL_OPTIONS = { "Junk only", "All but the best", "Off" }
+local MINUTE_OPTIONS = { "1", "2", "3", "5", "10", "15", "30" }
+local SPEED_OPTIONS = { "16", "24", "32", "50", "75", "100" }
+local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
+local CHOICES = {
+	LuckyMode = { key = "luckyMode", options = LUCKY_OPTIONS },
+	SellMode = { key = "sellMode", options = SELL_OPTIONS },
+	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
+	WindTheme = { key = "windTheme" },
+	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
+}
+
+local function loadSaved()
+	if typeof(readfile) ~= "function" or typeof(isfile) ~= "function" or not isfile(CONFIG_PATH) then
+		return
+	end
+	local ok, saved = pcall(function()
+		return HttpService:JSONDecode(readfile(CONFIG_PATH))
+	end)
+	if not ok or type(saved) ~= "table" then
+		return
+	end
+	for flag, key in pairs(FLAG_KEYS) do
+		if type(saved[flag]) == "boolean" then
+			STATE[key] = saved[flag]
+		end
+	end
+	if type(saved.Speed) == "number" then
+		STATE.speed = math.clamp(saved.Speed, 16, 100)
+	end
+	if type(saved.BenchMinutes) == "number" then
+		STATE.benchMinutes = math.clamp(saved.BenchMinutes, 1, 60)
+	end
+	if type(saved.TossMinutes) == "number" then
+		STATE.tossMinutes = math.clamp(saved.TossMinutes, 1, 60)
+	end
+	if type(saved.CodesUsed) == "table" then
+		STATE.codesUsed = saved.CodesUsed
+	end
+	for flag, choice in pairs(CHOICES) do
+		local value = saved[flag]
+		if type(value) == "string" and (not choice.options or table.find(choice.options, value)) then
+			STATE[choice.key] = value
+		end
+	end
+end
+
+local function saveConfig()
+	if typeof(writefile) ~= "function" then
+		return
+	end
+	if typeof(makefolder) == "function" then
+		pcall(makefolder, "Rayfield")
+		pcall(makefolder, "Rayfield/Configurations")
+		pcall(makefolder, "Rayfield/Configurations/ZinoosHub")
+	end
+	local payload = {
+		Speed = STATE.speed,
+		BenchMinutes = STATE.benchMinutes,
+		TossMinutes = STATE.tossMinutes,
+		CodesUsed = STATE.codesUsed or {},
+	}
+	for flag, key in pairs(FLAG_KEYS) do
+		payload[flag] = STATE[key] == true
+	end
+	for flag, choice in pairs(CHOICES) do
+		payload[flag] = STATE[choice.key]
+	end
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode(payload)
+	end)
+	if ok then
+		pcall(writefile, CONFIG_PATH, encoded)
+	end
+end
+STATE.writeConfig = saveConfig
+
+local stats = { tosses = 0, perfects = 0, lucky = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, sold = 0, soldCash = 0, claimed = 0, best = 0, abuseTosses = 0 }
+STATE.stats = stats
+STATE.activity = {}
+local function noteActivity(text)
+	if STATE.activity[#STATE.activity] == text then
+		return
+	end
+	table.insert(STATE.activity, text)
+	while #STATE.activity > 8 do
+		table.remove(STATE.activity, 1)
+	end
+end
+
+local function notify(title, message)
+	noteActivity(tostring(title) .. (message and message ~= "" and (" · " .. tostring(message)) or ""))
+	if STATE.notifications == false then
+		return
+	end
+	if typeof(STATE.toast) == "function" then
+		pcall(STATE.toast, { title = tostring(title), message = tostring(message or "") })
+	end
+end
+
+local SUFFIXES = { "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td", "Qad", "Qid", "Sxd", "Spd", "Ocd", "Nod", "Vg" }
+local function shortNumber(value)
+	value = tonumber(value) or 0
+	local sign = value < 0 and "-" or ""
+	value = math.abs(value)
+	if value < 1000 then
+		return sign .. tostring(math.floor(value))
+	end
+	local index = 0
+	while value >= 1000 and index < #SUFFIXES do
+		value /= 1000
+		index += 1
+	end
+	if value >= 1000 then
+		return sign .. string.format("%.2e", value * 1000 ^ index)
+	end
+	return sign .. string.format(value >= 100 and "%.0f%s" or "%.2f%s", value, SUFFIXES[index])
+end
+STATE.shortNumber = shortNumber
+
+local function clockText(seconds)
+	seconds = math.max(0, math.floor(tonumber(seconds) or 0))
+	if seconds >= 3600 then
+		return string.format("%d:%02d:%02d", seconds // 3600, seconds % 3600 // 60, seconds % 60)
+	end
+	return string.format("%d:%02d", seconds // 60, seconds % 60)
+end
+
+local function attr(name)
+	return LocalPlayer:GetAttribute(name)
+end
+
+local function character()
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if root and hum and hum.Health > 0 then
+		return char, root, hum
+	end
+	return nil
+end
+
+-- Game modules. The game keeps your save in TossClient.State.data (the server
+-- sends it on the Data remote) and sends every action on the Act remote.
+local Shared = ReplicatedStorage:WaitForChild("Shared", 30)
+local PlayerScripts = LocalPlayer:WaitForChild("PlayerScripts", 30)
+local TossClient = PlayerScripts and PlayerScripts:WaitForChild("TossClient", 30)
+local function gameModule(parent, name)
+	if not parent then
+		return nil
+	end
+	local ok, result = pcall(function()
+		return require(parent:WaitForChild(name, 20))
+	end)
+	elevate()
+	return ok and result or nil
+end
+local Net = gameModule(Shared, "Net")
+local Config = gameModule(Shared, "Config")
+local Abuse = gameModule(Shared, "Abuse")
+local Quests = gameModule(Shared, "Quests")
+local SellPlan = gameModule(Shared, "SellPlan")
+local GameState = gameModule(TossClient, "State")
+local Toss = gameModule(TossClient, "Toss")
+local ThrowMeter = gameModule(TossClient, "ThrowMeter")
+elevate()
+
+local function data()
+	local d = GameState and GameState.data
+	return type(d) == "table" and d or nil
+end
+
+local function act(...)
+	if not running() or not (Net and Net.Act) then
+		return false
+	end
+	local packed = table.pack(...)
+	local ok = pcall(function()
+		Net.Act:FireServer(table.unpack(packed, 1, packed.n))
+	end)
+	elevate()
+	return ok
+end
+
+local function cash()
+	local d = data()
+	return d and tonumber(d.Cash) or 0
+end
+
+local function strength()
+	return tonumber(attr("Strength")) or 0
+end
+
+local function benching()
+	return attr("Benching") == true
+end
+
+local function tossInProgress()
+	return GameState ~= nil and GameState.run ~= nil
+end
+
+local function waitFor(check, timeout)
+	local started = os.clock()
+	while running() and os.clock() - started < timeout do
+		if check() then
+			return true
+		end
+		task.wait(0.1)
+	end
+	return check()
+end
+
+-- Admin Abuse ----------------------------------------------------------------
+-- The game runs Admin Abuse from workspace attributes: Abuse<Kind> is the
+-- multiplier and Abuse<Kind>Ends the server time it stops. Kinds: Luck, Cash,
+-- Lift (Strength) and the modes Triple (Triple Toss), Super (100x Luck Tosses)
+-- and Presents (2x Presents). AbuseCount is the countdown sign (Admin Abuse in,
+-- Update in, The Blizzard in).
+
+local function abuseOn(key)
+	if not Abuse then
+		return false
+	end
+	local ok, on = pcall(Abuse.on, key)
+	return ok and on == true
+end
+
+local function abuseList()
+	local list = {}
+	if not Abuse then
+		return list
+	end
+	local function add(key)
+		local okMult, mult = pcall(Abuse.mult, key)
+		if okMult and type(mult) == "number" and mult > 1 then
+			local okLeft, left = pcall(Abuse.left, key)
+			table.insert(list, {
+				key = key,
+				name = Abuse.NAMES and Abuse.NAMES[key] or key,
+				mult = mult,
+				left = okLeft and left or 0,
+			})
+		end
+	end
+	for _, key in ipairs(Abuse.KINDS or {}) do
+		add(key)
+	end
+	for _, key in ipairs(Abuse.MODES or {}) do
+		add(key)
+	end
+	return list
+end
+STATE.abuseList = abuseList
+
+local function abuseText()
+	local list = abuseList()
+	if #list > 0 then
+		local parts = {}
+		for _, item in ipairs(list) do
+			local name = tostring(item.name)
+			if item.key == "Luck" or item.key == "Cash" or item.key == "Lift" then
+				name = "x" .. tostring(item.mult) .. " " .. name
+			end
+			table.insert(parts, name .. " (" .. clockText(item.left) .. ")")
+		end
+		return "ADMIN ABUSE ON: " .. table.concat(parts, ", ")
+	end
+	if Abuse then
+		local ok, name, seconds = pcall(Abuse.count)
+		if ok and type(name) == "string" then
+			return name .. " " .. clockText(seconds)
+		end
+	end
+	return "No Admin Abuse right now"
+end
+STATE.abuseText = abuseText
+
+-- Blizzard: a storm every 30 minutes (5 minutes long); tosses in a storm can
+-- give Frozen pets (x2).
+local function blizzard()
+	if not Config or type(Config.blizzardStorm) ~= "function" then
+		return nil, 0
+	end
+	local ok, storm, left = pcall(Config.blizzardStorm)
+	if not ok or storm == nil then
+		return nil, 0
+	end
+	return storm == true, tonumber(left) or 0
+end
+
+local function blizzardText()
+	local storm, left = blizzard()
+	if storm == nil then
+		return "No Blizzard event"
+	end
+	if storm then
+		return "BLIZZARD NOW (" .. clockText(left) .. " left)"
+	end
+	return "Next Blizzard in " .. clockText(left)
+end
+STATE.blizzardText = blizzardText
+
+-- Tossing --------------------------------------------------------------------
+-- The hub uses the game's own toss: Toss.begin() opens the meter and the game's
+-- ThrowMeter stops itself at the top when State.autoPerfect is on (a switch the
+-- game has for its testers). The time sent to the server is the real time the
+-- meter ran, so it is a genuine PERFECT, the same as a perfect tap.
+
+local toss = { fails = 0, pauseUntil = 0, lastBest = 0 }
+
+local function bagFull()
+	local d = data()
+	if not d or not Config or type(Config.bagFull) ~= "function" then
+		return false
+	end
+	local ok, full = pcall(Config.bagFull, d)
+	return ok and full == true
+end
+
+local function bagCount()
+	local d = data()
+	local count = 0
+	for _, item in ipairs(d and d.Bag or {}) do
+		if type(item) == "table" and item.t == "pet" then
+			count += 1
+		end
+	end
+	local cap = 0
+	if d and Config and type(Config.bagCap) == "function" then
+		local ok, value = pcall(Config.bagCap, d)
+		cap = ok and tonumber(value) or 0
+	end
+	return count, cap
+end
+
+local function wantLucky()
+	local d = data()
+	if not d or (tonumber(d.LuckyThrows) or 0) <= 0 then
+		return false
+	end
+	if STATE.luckyMode == "Always" then
+		return true
+	end
+	if STATE.luckyMode == "Admin Abuse" then
+		return abuseOn("Super") or abuseOn("Luck")
+	end
+	return false
+end
+
+local function setBench(on)
+	if benching() == on then
+		return true
+	end
+	act("bench", on)
+	return waitFor(function()
+		return benching() == on
+	end, 3)
+end
+
+local function tossOnce()
+	local d = data()
+	if not d or not Toss or not GameState then
+		STATE.detail = "Waiting for the game to load"
+		return false
+	end
+	if tossInProgress() then
+		return false
+	end
+	if benching() and not setBench(false) then
+		STATE.detail = "Could not get off the bench"
+		return false
+	end
+	local okStart, canStart = pcall(Toss.canStart)
+	elevate()
+	if not okStart or not canStart then
+		STATE.detail = "The game isn't ready to toss yet"
+		return false
+	end
+	GameState.autoPerfect = STATE.perfectToss == true or nil
+	local before = tonumber(d.Tosses) or 0
+	local bestBefore = tonumber(d.Best) or 0
+	local okBegin, began = pcall(Toss.begin)
+	elevate()
+	if not okBegin or not began then
+		toss.fails += 1
+		STATE.detail = "Toss didn't start" .. (okBegin and "" or (": " .. tostring(began)))
+		return false
+	end
+	-- Lucky toss: the same as pressing the LUCKY button on the meter.
+	local usedLucky = false
+	if wantLucky() then
+		task.wait(0.15)
+		local run = GameState.run
+		if run and run.state == "meter" and (tonumber(d.LuckyThrows) or 0) > 0 then
+			run.lucky = true
+			if ThrowMeter and type(ThrowMeter.lock) == "function" then
+				pcall(ThrowMeter.lock)
+				elevate()
+			end
+			usedLucky = true
+		end
+	end
+	waitFor(function()
+		return GameState.run == nil
+	end, 45)
+	local now = data() or d
+	if (tonumber(now.Tosses) or 0) > before then
+		toss.fails = 0
+		stats.tosses += 1
+		if STATE.perfectToss then
+			stats.perfects += 1
+		end
+		if usedLucky then
+			stats.lucky += 1
+			noteActivity("Used a Lucky Toss")
+		end
+		if #abuseList() > 0 then
+			stats.abuseTosses += 1
+		end
+		if (tonumber(now.Best) or 0) > bestBefore and bestBefore > 0 then
+			noteActivity("New best height: " .. shortNumber(now.Best))
+		end
+		return true
+	end
+	toss.fails += 1
+	return false
+end
+STATE.tossOnce = tossOnce
+
+-- Selling: only when the bag is full. "Junk only" keeps every pet the game
+-- calls special (mutations, HUGE/COLOSSAL/giants, rare 1-in-25+ pets) on top of
+-- what the game always keeps (favourites, your pen, your best pets, paid-egg
+-- pets). "All but the best" is the game's own Sell button.
+local function sellPlan()
+	local d = data()
+	if not d or not SellPlan or type(SellPlan.make) ~= "function" then
+		return nil
+	end
+	local ok, plan = pcall(SellPlan.make, d)
+	elevate()
+	if not ok or type(plan) ~= "table" then
+		return nil
+	end
+	local ids, total = {}, 0
+	for _, pet in ipairs(plan.pets or {}) do
+		if not pet.keep and not pet.line and type(pet.it) == "table" and type(pet.it.id) == "number" then
+			local special = false
+			if STATE.sellMode ~= "All but the best" then
+				local okSpecial, isSpecial = pcall(SellPlan.special, pet.it)
+				special = not okSpecial or isSpecial == true
+			end
+			if not special then
+				table.insert(ids, pet.it.id)
+				total += tonumber(pet.price) or 0
+			end
+		end
+	end
+	return { ids = ids, total = total, plan = plan }
+end
+STATE.sellPlan = sellPlan
+
+local sell = { nextTry = 0 }
+local function stepSell(force)
+	if not force and (STATE.sellMode == "Off" or not bagFull() or os.clock() < sell.nextTry) then
+		return 0
+	end
+	sell.nextTry = os.clock() + 20
+	local result = sellPlan()
+	if not result or #result.ids == 0 then
+		return 0
+	end
+	local d = data()
+	local before = d and #d.Bag or 0
+	act("sellMany", { ids = result.ids, lines = {} })
+	waitFor(function()
+		local now = data()
+		return now ~= nil and #now.Bag < before
+	end, 5)
+	local now = data()
+	local sold = math.max(0, before - (now and #now.Bag or before))
+	if sold > 0 then
+		stats.sold += sold
+		stats.soldCash += result.total
+		notify("Sold " .. sold .. " pets", "+$" .. shortNumber(result.total))
+	end
+	return sold
+end
+STATE.sellNow = function()
+	return stepSell(true)
+end
+
+-- Shop: bench bars, pen slots, equip best ---------------------------------------
+
+local shop = { nextBench = 0, nextSlot = 0, nextEquip = 0, lastText = "" }
+
+local function nextBar()
+	local d = data()
+	if not d or not Config or type(Config.Benches) ~= "table" then
+		return nil
+	end
+	return Config.Benches[(tonumber(d.Bench) or 0) + 2]
+end
+STATE.nextBar = nextBar
+
+local function stepShop()
+	local d = data()
+	if not d or tossInProgress() then
+		return
+	end
+	-- Bench bars: more Strength every lift. Paid with cash ("upgrade", "Bench").
+	local bar = nextBar()
+	if STATE.autoUpgradeBench and bar and type(bar.cost) == "number" and os.clock() >= shop.nextBench then
+		if cash() >= bar.cost then
+			local before = tonumber(d.Bench) or 0
+			act("upgrade", "Bench")
+			shop.nextBench = os.clock() + 2
+			if waitFor(function()
+				local now = data()
+				return now ~= nil and (tonumber(now.Bench) or 0) > before
+			end, 4) then
+				stats.bars += 1
+				notify("New bar", tostring(bar.name) .. " for $" .. shortNumber(bar.cost))
+			else
+				shop.nextBench = os.clock() + 60
+			end
+		end
+		shop.lastText = bar and ("Next bar: " .. tostring(bar.name) .. " $" .. shortNumber(bar.cost)) or "All bars bought"
+	elseif not bar then
+		shop.lastText = "All bars bought"
+	end
+	-- Pen slots bought with cash. Slots past CASH_SLOTS are Robux only: never touched.
+	local slots = tonumber(d.Slots) or 0
+	local cashSlots = Config and tonumber(Config.CASH_SLOTS) or 0
+	if STATE.autoUnlockSlots and slots < cashSlots and os.clock() >= shop.nextSlot and type(Config.slotCost) == "function" then
+		local okCost, cost = pcall(Config.slotCost, slots + 1)
+		if okCost and type(cost) == "number" and cash() >= cost then
+			act("unlock")
+			shop.nextSlot = os.clock() + 2
+			if waitFor(function()
+				local now = data()
+				return now ~= nil and (tonumber(now.Slots) or 0) > slots
+			end, 4) then
+				stats.slots += 1
+				notify("New pen slot", "Slot " .. (slots + 1) .. " for $" .. shortNumber(cost))
+			else
+				shop.nextSlot = os.clock() + 60
+			end
+		end
+	end
+	-- Equip Best when a pet in the bag beats one in the pen.
+	if STATE.autoEquipBest and os.clock() >= shop.nextEquip then
+		shop.nextEquip = os.clock() + 30
+		local result = sellPlan()
+		local better = false
+		for _, pet in ipairs(result and result.plan.pets or {}) do
+			if pet.keep == "best" and not pet.line then
+				better = true
+				break
+			end
+		end
+		if better then
+			act("equipBest")
+			stats.equips += 1
+			noteActivity("Put your best pets in the pen")
+			shop.nextEquip = os.clock() + 90
+		end
+	end
+end
+
+-- Free rewards ----------------------------------------------------------------
+
+local CODES = { "10KLIKES", "RELEASE", "LUCKY" }
+STATE.codesUsed = STATE.codesUsed or {}
+local claims = { nextTry = 0, nextIndex = 0 }
+
+local function redeemCodes(force)
+	local count = 0
+	for _, code in ipairs(CODES) do
+		if force or STATE.codesUsed[code] ~= true then
+			act("code", code)
+			STATE.codesUsed[code] = true
+			count += 1
+			task.wait(1.5)
+		end
+	end
+	if count > 0 then
+		saveConfig()
+		noteActivity("Tried " .. count .. " codes")
+	end
+	return count
+end
+STATE.redeemCodes = redeemCodes
+
+local function stepClaims(force)
+	if not force and (STATE.autoClaim ~= true or os.clock() < claims.nextTry) then
+		return 0
+	end
+	claims.nextTry = os.clock() + 20
+	local d = data()
+	if not d or not GameState then
+		return 0
+	end
+	local count = 0
+	if GameState.dailyReady == true then
+		act("daily")
+		count += 1
+		noteActivity("Claimed the daily reward")
+	end
+	if GameState.adventReady == true then
+		act("advent")
+		count += 1
+		noteActivity("Opened today's Advent Calendar door")
+	end
+	local quest = d.DailyQuest
+	if Quests and type(quest) == "table" and type(quest.Ids) == "table" and type(Quests.canClaim) == "function" then
+		for index = 1, #quest.Ids do
+			local ok, can = pcall(Quests.canClaim, quest, index)
+			if ok and can then
+				act("dailyQuest", { cmd = "claim", i = index, on = quest.On, id = quest.Ids[index] })
+				count += 1
+				noteActivity("Quest done: " .. tostring(quest.Ids[index]))
+				task.wait(0.5)
+			end
+		end
+	end
+	if Config and type(Config.indexClaimable) == "function" and (force or os.clock() >= claims.nextIndex) then
+		claims.nextIndex = os.clock() + 60
+		local any = false
+		for name in pairs(type(d.Index) == "table" and d.Index or {}) do
+			local ok, can = pcall(Config.indexClaimable, d, name)
+			if ok and can then
+				any = true
+				break
+			end
+		end
+		if any then
+			act("indexClaim", "all")
+			count += 1
+			noteActivity("Claimed Pet Index rewards")
+		end
+	end
+	if STATE.autoCodes then
+		count += redeemCodes(false)
+	end
+	stats.claimed += count
+	return count
+end
+STATE.claimNow = function()
+	return stepClaims(true)
+end
+
+-- What to do right now: toss, bench or nothing ----------------------------------
+
+local plan = { phase = "toss", phaseEnds = 0 }
+
+local function decideMode()
+	local d = data()
+	if not d then
+		return "idle", "Waiting for your save to load"
+	end
+	local canToss = STATE.autoToss == true and os.clock() >= toss.pauseUntil
+	local canBench = STATE.autoBench == true
+	if canToss and bagFull() then
+		canToss = false
+	end
+	if STATE.playAbuse then
+		if abuseOn("Lift") and canBench then
+			return "bench", "Strength Admin Abuse"
+		end
+		for _, key in ipairs({ "Super", "Luck", "Triple", "Cash", "Presents" }) do
+			if abuseOn(key) and canToss then
+				return "toss", "Admin Abuse: " .. tostring(Abuse.NAMES and Abuse.NAMES[key] or key)
+			end
+		end
+	end
+	if STATE.blizzardToss and canToss and blizzard() == true then
+		return "toss", "Blizzard (frozen pets)"
+	end
+	if canToss and canBench and STATE.cycle then
+		if os.clock() >= plan.phaseEnds then
+			plan.phase = plan.phase == "toss" and "bench" or "toss"
+			local minutes = plan.phase == "toss" and STATE.tossMinutes or STATE.benchMinutes
+			plan.phaseEnds = os.clock() + math.max(1, tonumber(minutes) or 1) * 60
+		end
+		local left = clockText(plan.phaseEnds - os.clock())
+		if plan.phase == "toss" then
+			return "toss", "Toss turn · " .. left .. " left"
+		end
+		return "bench", "Lift turn · " .. left .. " left"
+	end
+	if canToss then
+		return "toss", "Tossing"
+	end
+	if canBench then
+		if STATE.autoToss and bagFull() then
+			return "bench", "Bag full: lifting instead"
+		end
+		return "bench", "Lifting"
+	end
+	if STATE.autoToss and bagFull() then
+		return "idle", "Bag full"
+	end
+	return "idle", "Everything is off"
+end
+STATE.decideMode = decideMode
+
+local function stepMain()
+	local mode, why = decideMode()
+	STATE.mode = mode
+	if mode == "toss" then
+		STATE.status = "Tossing"
+		STATE.detail = why
+		local tossed = tossOnce()
+		-- Shop between tosses (the shop loop waits while a toss is in the air).
+		pcall(stepShop)
+		elevate()
+		if not tossed then
+			if toss.fails >= 4 then
+				toss.pauseUntil = os.clock() + 20
+				toss.fails = 0
+				STATE.detail = "Tosses aren't going through, trying again soon"
+			end
+			task.wait(1)
+		end
+	elseif mode == "bench" then
+		STATE.status = "Lifting"
+		STATE.detail = why
+		if not tossInProgress() then
+			setBench(true)
+		end
+		task.wait(1)
+	else
+		STATE.status = "Idle"
+		STATE.detail = why
+		task.wait(1)
+	end
+end
+
+-- Strength gained while the hub runs (Strength is a player attribute).
+do
+	local last = strength()
+	trackConnection(LocalPlayer:GetAttributeChangedSignal("Strength"):Connect(function()
+		local now = strength()
+		if now > last then
+			stats.strengthGained += now - last
+		end
+		last = now
+	end))
+end
+
+hubCleanup(function()
+	if GameState then
+		GameState.autoPerfect = nil
+	end
+end)
+
+-- Player helpers.
+local walkSpeedsBefore = setmetatable({}, { __mode = "k" })
+local function restoreWalkSpeed()
+	for hum, speed in pairs(walkSpeedsBefore) do
+		if hum.Parent then
+			hum.WalkSpeed = speed
+		end
+	end
+	table.clear(walkSpeedsBefore)
+end
+hubCleanup(restoreWalkSpeed)
+
+local function stepSpeed()
+	local _, _, hum = character()
+	if hum and STATE.walkSpeed == true and not benching() and not tossInProgress() and hum.WalkSpeed > 0 then
+		if walkSpeedsBefore[hum] == nil then
+			walkSpeedsBefore[hum] = hum.WalkSpeed
+		end
+		hum.WalkSpeed = STATE.speed
+	end
+end
+
+-- Anti AFK. The game sends idle players to another server after about 17
+-- minutes (its AntiAfk script watches UserInputService mouse movement), and
+-- Roblox kicks after 20. A VirtualUser click covers Roblox; a tiny mouse move
+-- through VirtualInputManager covers the game's own idle timer.
+local pulseAntiAfk = function()
+	if not running() or STATE.antiAfk ~= true then
+		return false
+	end
+	local ok = pcall(function()
+		local virtual = game:GetService("VirtualUser") :: any
+		virtual:CaptureController()
+		virtual:ClickButton2(Vector2.new(-1, -1))
+	end)
+	pcall(function()
+		local vim = game:GetService("VirtualInputManager") :: any
+		local at = UserInputService:GetMouseLocation()
+		vim:SendMouseMoveEvent(at.X + 1, at.Y, game)
+		task.wait(0.05)
+		vim:SendMouseMoveEvent(at.X, at.Y, game)
+	end)
+	STATE.antiAfkOperational = ok
+	return ok
+end
+trackConnection(LocalPlayer.Idled:Connect(function()
+	pulseAntiAfk()
+end))
+
+local pauseGuisBefore = setmetatable({}, { __mode = "k" })
+local function restorePausePopup()
+	elevate()
+	for gui, enabled in pairs(pauseGuisBefore) do
+		if gui.Parent then
+			gui.Enabled = enabled
+		end
+	end
+	table.clear(pauseGuisBefore)
+end
+hubCleanup(restorePausePopup)
+local function hidePausePopup()
+	if STATE.noPausePopup ~= true then
+		restorePausePopup()
+		return
+	end
+	elevate()
+	local pause = CoreGui:FindFirstChild("RobloxNetworkPauseNotification")
+	if pause and pause:IsA("ScreenGui") then
+		if pauseGuisBefore[pause] == nil then
+			pauseGuisBefore[pause] = pause.Enabled
+		end
+		pause.Enabled = false
+	end
+end
+
+local reconnectPending = false
+pcall(function()
+	trackConnection(GuiService.ErrorMessageChanged:Connect(function(message)
+		if STATE.autoReconnect == true and reconnectPending ~= true and type(message) == "string" and message ~= "" then
+			reconnectPending = true
+			task.delay(2, function()
+				if not running() or STATE.autoReconnect ~= true then
+					reconnectPending = false
+					return
+				end
+				local ok = pcall(function()
+					TeleportService:Teleport(game.PlaceId, LocalPlayer)
+				end)
+				task.delay(ok and 15 or 0, function()
+					reconnectPending = false
+				end)
+			end)
+		end
+	end))
+end)
+
+-- AFK Black Screen + Potato Mode (shared Zinoos version).
+-- Black screen: stops drawing the world (GPU rests, PC runs cool) and covers
+-- the game with black and a live summary. It sits just under the hub menu, so
+-- the menu still opens on top. Potato: lowest graphics, plain materials, no
+-- decals, flat water, no shadows, fog, glow, particles or lights; all of it is
+-- remembered and put back when turned off.
+do
+	local perfRun = game:GetService("RunService")
+	local perfLighting = game:GetService("Lighting")
+	local perfWorkspace = game:GetService("Workspace")
+	local perfPlayers = game:GetService("Players")
+	local perfCore = game:GetService("CoreGui")
+	local perfStarted = os.clock()
+	local afkScreen = nil
+
+	local function perfShort(value)
+		if type(value) ~= "number" then
+			return tostring(value)
+		end
+		local suffixes = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td" }
+		local index = 1
+		local number = math.abs(value)
+		while number >= 1000 and index < #suffixes do
+			number /= 1000
+			index += 1
+		end
+		if index == #suffixes and number >= 1000 then
+			return string.format("%.2e", value)
+		end
+		local text = number >= 100 and string.format("%.0f", number) or string.format("%.2f", number):gsub("%.?0+$", "")
+		return (value < 0 and "-" or "") .. text .. suffixes[index]
+	end
+
+	local function perfLines()
+		local status = tostring(STATE.status or "Running")
+		if STATE.detail and tostring(STATE.detail) ~= "" then
+			status ..= "  ·  " .. tostring(STATE.detail)
+		end
+		local stats = {}
+		local board = perfPlayers.LocalPlayer and perfPlayers.LocalPlayer:FindFirstChild("leaderstats")
+		if board then
+			for _, value in ipairs(board:GetChildren()) do
+				if value:IsA("ValueBase") and #stats < 3 then
+					local ok, raw = pcall(function()
+						return value.Value
+					end)
+					if ok then
+						table.insert(stats, value.Name .. " " .. perfShort(tonumber(raw) or raw))
+					end
+				end
+			end
+		end
+		local seconds = math.floor(os.clock() - perfStarted)
+		local uptime = string.format("Running %d:%02d:%02d", seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+		return { status, table.concat(stats, "   ·   "), uptime }
+	end
+
+	local function perfParent()
+		local ok, hidden = pcall(function()
+			return typeof(gethui) == "function" and gethui() or nil
+		end)
+		return ok and hidden or perfCore
+	end
+
+	-- Just under the hub's menu (WindUI), wherever it lives.
+	local function perfOrder(parent)
+		local wind = parent:FindFirstChild("WindUI") or perfCore:FindFirstChild("WindUI", true)
+		if wind and wind:IsA("ScreenGui") then
+			return wind.DisplayOrder - 1
+		end
+		return 0
+	end
+
+	local function destroyScreen()
+		if afkScreen then
+			local gui = afkScreen
+			afkScreen = nil
+			pcall(function()
+				gui:Destroy()
+			end)
+		end
+	end
+
+	local function buildScreen()
+		local parent = perfParent()
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosAfkScreen"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		gui.DisplayOrder = perfOrder(parent)
+		local back = Instance.new("Frame")
+		back.Size = UDim2.fromScale(1, 1)
+		back.BackgroundColor3 = Color3.new(0, 0, 0)
+		back.BorderSizePixel = 0
+		back.Active = true
+		back.Parent = gui
+		local function label(y, size, color, bold)
+			local text = Instance.new("TextLabel")
+			text.BackgroundTransparency = 1
+			text.AnchorPoint = Vector2.new(0.5, 0.5)
+			text.Position = UDim2.fromScale(0.5, y)
+			text.Size = UDim2.new(0.9, 0, 0, size + 8)
+			text.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+			text.TextSize = size
+			text.TextColor3 = color
+			text.TextWrapped = true
+			text.Text = ""
+			text.Parent = back
+			return text
+		end
+		label(0.38, 30, Color3.fromRGB(162, 75, 255), true).Text = "ZINOOS HUB"
+		label(0.43, 13, Color3.fromRGB(150, 150, 160), true).Text = "AFK MODE  ·  THE HUB IS STILL RUNNING"
+		local rows = {
+			label(0.50, 18, Color3.fromRGB(235, 235, 245)),
+			label(0.55, 17, Color3.fromRGB(195, 195, 210)),
+			label(0.60, 15, Color3.fromRGB(150, 150, 165)),
+		}
+		label(0.68, 13, Color3.fromRGB(115, 115, 130)).Text = "Open the hub to turn off AFK Black Screen."
+		gui.Parent = parent
+		afkScreen = gui
+		task.spawn(function()
+			while afkScreen == gui and gui.Parent and running() do
+				local ok, lines = pcall(perfLines)
+				if ok then
+					for index, row in ipairs(rows) do
+						row.Text = lines[index] or ""
+					end
+				end
+				-- The menu may be built after the black screen: stay under it.
+				pcall(function()
+					local order = perfOrder(gui.Parent)
+					if gui.DisplayOrder ~= order then
+						gui.DisplayOrder = order
+					end
+				end)
+				task.wait(1)
+			end
+		end)
+	end
+
+	function STATE.apply3d()
+		local on = STATE.disable3d == true and running()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(not on)
+		end)
+		if on and not (afkScreen and afkScreen.Parent) then
+			pcall(buildScreen)
+		elseif not on then
+			destroyScreen()
+		end
+	end
+
+	local POTATO_EFFECTS = {
+		ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true, Sparkles = true,
+		PointLight = true, SpotLight = true, SurfaceLight = true,
+		BloomEffect = true, BlurEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true, ColorCorrectionEffect = true,
+	}
+	local potato = nil
+
+	local function potatoOne(profile, instance)
+		if potato ~= profile then
+			return
+		end
+		local class = instance.ClassName
+		if POTATO_EFFECTS[class] then
+			local ok, enabled = pcall(function()
+				return instance.Enabled
+			end)
+			if ok and enabled then
+				profile.enabled[instance] = true
+				pcall(function()
+					instance.Enabled = false
+				end)
+			end
+		elseif instance:IsA("BasePart") then
+			if profile.parts[instance] == nil then
+				local ok, saved = pcall(function()
+					return { instance.Material, instance.Reflectance, instance.CastShadow }
+				end)
+				if ok then
+					profile.parts[instance] = saved
+					pcall(function()
+						instance.Material = Enum.Material.SmoothPlastic
+						instance.Reflectance = 0
+						instance.CastShadow = false
+					end)
+				end
+			end
+		elseif class == "Decal" or class == "Texture" then
+			if profile.decals[instance] == nil then
+				profile.decals[instance] = instance.Transparency
+				pcall(function()
+					instance.Transparency = 1
+				end)
+			end
+		elseif class == "Atmosphere" then
+			if profile.atmosphere[instance] == nil then
+				profile.atmosphere[instance] = { instance.Density, instance.Haze, instance.Glare }
+				pcall(function()
+					instance.Density = 0
+					instance.Haze = 0
+					instance.Glare = 0
+				end)
+			end
+		end
+	end
+
+	function STATE.applyFpsBoost()
+		if STATE.fpsBoost == true and running() then
+			if potato then
+				return
+			end
+			local weak = { __mode = "k" }
+			local profile = {
+				enabled = setmetatable({}, weak),
+				parts = setmetatable({}, weak),
+				decals = setmetatable({}, weak),
+				atmosphere = setmetatable({}, weak),
+				connections = {},
+			}
+			potato = profile
+			pcall(function()
+				profile.quality = settings().Rendering.QualityLevel
+				settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+			end)
+			pcall(function()
+				profile.shadows = perfLighting.GlobalShadows
+				perfLighting.GlobalShadows = false
+			end)
+			pcall(function()
+				local terrain = perfWorkspace.Terrain
+				profile.water = { terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance }
+				terrain.WaterWaveSize = 0
+				terrain.WaterWaveSpeed = 0
+				terrain.WaterReflectance = 0
+			end)
+			for _, root in ipairs({ perfWorkspace, perfLighting }) do
+				table.insert(profile.connections, root.DescendantAdded:Connect(function(instance)
+					task.defer(potatoOne, profile, instance)
+				end))
+			end
+			task.spawn(function()
+				local stack = { perfWorkspace, perfLighting }
+				local done = 0
+				while #stack > 0 and potato == profile do
+					local current = table.remove(stack)
+					local ok, children = pcall(current.GetChildren, current)
+					if ok then
+						for _, child in ipairs(children) do
+							stack[#stack + 1] = child
+							potatoOne(profile, child)
+							done += 1
+							if done % 400 == 0 then
+								perfRun.Heartbeat:Wait()
+							end
+						end
+					end
+				end
+			end)
+		elseif potato then
+			local profile = potato
+			potato = nil
+			for _, connection in ipairs(profile.connections) do
+				pcall(function()
+					connection:Disconnect()
+				end)
+			end
+			pcall(function()
+				if profile.quality then
+					settings().Rendering.QualityLevel = profile.quality
+				end
+				if profile.shadows ~= nil then
+					perfLighting.GlobalShadows = profile.shadows
+				end
+				if profile.water then
+					local terrain = perfWorkspace.Terrain
+					terrain.WaterWaveSize = profile.water[1]
+					terrain.WaterWaveSpeed = profile.water[2]
+					terrain.WaterReflectance = profile.water[3]
+				end
+			end)
+			task.spawn(function()
+				local done = 0
+				local function step()
+					done += 1
+					if done % 400 == 0 then
+						perfRun.Heartbeat:Wait()
+					end
+				end
+				for instance in pairs(profile.enabled) do
+					pcall(function()
+						instance.Enabled = true
+					end)
+					step()
+				end
+				for part, saved in pairs(profile.parts) do
+					pcall(function()
+						part.Material = saved[1]
+						part.Reflectance = saved[2]
+						part.CastShadow = saved[3]
+					end)
+					step()
+				end
+				for decal, transparency in pairs(profile.decals) do
+					pcall(function()
+						decal.Transparency = transparency
+					end)
+					step()
+				end
+				for atmosphere, saved in pairs(profile.atmosphere) do
+					pcall(function()
+						atmosphere.Density = saved[1]
+						atmosphere.Haze = saved[2]
+						atmosphere.Glare = saved[3]
+					end)
+				end
+			end)
+		end
+	end
+
+	hubCleanup(function()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(true)
+		end)
+		destroyScreen()
+		STATE.fpsBoost = false
+		STATE.applyFpsBoost()
+	end)
+end
+
+function STATE.rejoin()
+	pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+	end)
+end
+
+local function publicServers()
+	local ok, body = pcall(function()
+		return game:HttpGet("https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100")
+	end)
+	local decoded = ok and select(2, pcall(HttpService.JSONDecode, HttpService, body))
+	local list = {}
+	for _, server in ipairs(type(decoded) == "table" and decoded.data or {}) do
+		if server.id ~= game.JobId and (tonumber(server.playing) or 0) < (tonumber(server.maxPlayers) or 0) then
+			list[#list + 1] = server
+		end
+	end
+	return list
+end
+
+function STATE.hop(lowest)
+	local list = publicServers()
+	if #list == 0 then
+		return false
+	end
+	local pick = list[math.random(1, #list)]
+	if lowest then
+		table.sort(list, function(a, b)
+			return (tonumber(a.playing) or 0) < (tonumber(b.playing) or 0)
+		end)
+		pick = list[1]
+	end
+	pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.id, LocalPlayer)
+	end)
+	return true
+end
+
+-- The dashboard is the same WindUI window the other Zinoos games use.
+local WINDUI_URL = "https://github.com/Footagesus/WindUI/releases/download/1.6.66/main.lua"
+
+local function loadWindUI()
+	local caches = type(genv.ZinoosWindUISources) == "table" and genv.ZinoosWindUISources or {}
+	genv.ZinoosWindUISources = caches
+	local source = caches[WINDUI_URL]
+	if type(source) ~= "string" or #source < 1000 then
+		local ok, body = pcall(function()
+			return game:HttpGet(WINDUI_URL)
+		end)
+		elevate()
+		if not ok or type(body) ~= "string" or #body < 1000 then
+			return nil, "download failed"
+		end
+		source = body
+		caches[WINDUI_URL] = source
+	end
+	local chunk, compileError = loadstring(source, "=WindUI")
+	if not chunk then
+		caches[WINDUI_URL] = nil
+		return nil, compileError
+	end
+	local ok, library = pcall(chunk)
+	elevate()
+	if not ok or type(library) ~= "table" then
+		caches[WINDUI_URL] = nil
+		return nil, tostring(library)
+	end
+	return library
+end
+
+local ZINOOS_THEME = {
+	Name = "Zinoos",
+	Accent = Color3.fromHex("#1c1733"),
+	Dialog = Color3.fromHex("#15111f"),
+	Outline = Color3.fromHex("#FFFFFF"),
+	Text = Color3.fromHex("#F5F7FB"),
+	Placeholder = Color3.fromHex("#9BA8BA"),
+	Background = Color3.fromHex("#0d0b14"),
+	Button = Color3.fromHex("#5b4bb5"),
+	Icon = Color3.fromHex("#b4a7ff"),
+	Toggle = Color3.fromHex("#8268FF"),
+	Slider = Color3.fromHex("#8268FF"),
+	Checkbox = Color3.fromHex("#8268FF"),
+	PanelBackground = Color3.fromHex("#FFFFFF"),
+	PanelBackgroundTransparency = 0.96,
+	SliderIcon = Color3.fromHex("#908F95"),
+	Primary = Color3.fromHex("#8268FF"),
+	LabelBackground = Color3.fromHex("#000000"),
+	LabelBackgroundTransparency = 0.83,
+	ElementBackground = Color3.fromHex("#1a1628"),
+	ElementBackgroundTransparency = 0,
+}
+
+local function installHub()
+	elevate()
+
+	local WindUI, loadError = loadWindUI()
+	if not WindUI then
+		warn("[Zinoos hub] Menu could not load (" .. tostring(loadError) .. "). Automation is still running with your saved settings.")
+		return
+	end
+	pcall(WindUI.AddTheme, WindUI, ZINOOS_THEME)
+	pcall(WindUI.SetNotificationLower, WindUI, true)
+	elevate()
+
+	local camera = Workspace.CurrentCamera
+	local view = camera and camera.ViewportSize or Vector2.new(1280, 720)
+	local touch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+	local small = touch or view.X < 900 or view.Y < 560
+	local themeName = type(STATE.windTheme) == "string" and STATE.windTheme ~= "" and STATE.windTheme or "Zinoos"
+	if type(WindUI.Themes) == "table" and WindUI.Themes[themeName] == nil then
+		themeName = "Zinoos"
+	end
+
+	local Window = WindUI:CreateWindow({
+		Title = "Zinoos Hub",
+		Icon = "sparkles",
+		Author = "Throw An Egg Into Space",
+		Folder = "ZinoosHub",
+		Size = small and UDim2.fromOffset(520, 330) or UDim2.fromOffset(720, 520),
+		MinSize = small and Vector2.new(420, 260) or Vector2.new(560, 360),
+		MaxSize = Vector2.new(900, 620),
+		Theme = themeName,
+		Resizable = true,
+		SideBarWidth = small and 150 or 190,
+		HideSearchBar = false,
+		ScrollBarEnabled = not small,
+		AutoScale = true,
+		ToggleKey = Enum.KeyCode[STATE.toggleKey] or Enum.KeyCode.RightControl,
+		User = { Enabled = true, Anonymous = false },
+		OpenButton = {
+			Title = "Zinoos Hub",
+			Icon = "sparkles",
+			CornerRadius = UDim.new(1, 0),
+			StrokeThickness = 2,
+			Color = ColorSequence.new(Color3.fromHex("8268FF"), Color3.fromHex("C084FC")),
+			OnlyMobile = false,
+			Enabled = true,
+			Draggable = true,
+			Position = UDim2.new(0.5, 0, 0, 6),
+		},
+	})
+	elevate()
+	if not Window then
+		warn("[Zinoos hub] Menu window could not be created.")
+		return
+	end
+
+	local okFit, fitScale = pcall(Window.GetUIScale, Window)
+	fitScale = okFit and tonumber(fitScale) or 1
+	local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
+	do
+		local scale = fitScale * (SIZE_FACTORS[STATE.hubSize] or 1)
+		if small then
+			scale = math.min(scale, fitScale)
+		end
+		if math.abs(scale - fitScale) > 0.001 then
+			pcall(Window.SetUIScale, Window, scale)
+		end
+		elevate()
+	end
+	pcall(Window.Tag, Window, { Title = "v" .. tostring(STATE.version or "1.0.0"), Color = Color3.fromHex("#8268FF") })
+	if STATE.admin then
+		pcall(Window.Tag, Window, { Title = "Admin", Color = Color3.fromHex("#F6BE3A") })
+	end
+
+	local windowGone = false
+	hubCleanup(function()
+		if not windowGone then
+			windowGone = true
+			elevate()
+			pcall(Window.Destroy, Window)
+		end
+		for _, name in ipairs({ "ScreenGui", "NotificationGui", "DropdownGui", "TooltipGui" }) do
+			local layer = WindUI[name]
+			if typeof(layer) == "Instance" then
+				pcall(layer.Destroy, layer)
+			end
+		end
+		STATE.toast = nil
+	end)
+
+	local function rebuildMenu()
+		if windowGone then
+			return
+		end
+		windowGone = true
+		elevate()
+		pcall(Window.Destroy, Window)
+		task.delay(0.35, function()
+			if running() then
+				elevate()
+				local ok, err = pcall(installHub)
+				if not ok then
+					warn("[Zinoos hub] Menu rebuild failed: " .. tostring(err))
+				end
+			end
+		end)
+	end
+	pcall(Window.OnDestroy, Window, function()
+		if not windowGone then
+			windowGone = true
+			if running() then
+				task.defer(unloadHub)
+			end
+		end
+	end)
+
+	STATE.toast = function(entry)
+		task.spawn(function()
+			elevate()
+			pcall(WindUI.Notify, WindUI, {
+				Title = tostring(entry.title),
+				Content = tostring(entry.message),
+				Icon = "bell",
+				Duration = 4.5,
+			})
+		end)
+		return true
+	end
+
+	local streamer = { names = {}, boards = {}, images = {}, watched = {}, conns = {} }
+	local function maskNames(hide)
+		local aliases = {}
+		if type(LocalPlayer.Name) == "string" and #LocalPlayer.Name >= 4 then
+			table.insert(aliases, LocalPlayer.Name)
+		end
+		if type(LocalPlayer.DisplayName) == "string" and #LocalPlayer.DisplayName >= 4 and LocalPlayer.DisplayName ~= LocalPlayer.Name then
+			table.insert(aliases, LocalPlayer.DisplayName)
+		end
+		local userId = tostring(LocalPlayer.UserId)
+		local function isPlayerThumb(image)
+			local at = string.find(image, userId, 1, true)
+			if not at then
+				return false
+			end
+			local after = string.sub(image, at + #userId, at + #userId)
+			return after == "" or string.match(after, "%d") == nil
+		end
+		local function hideInText(text)
+			local changed = false
+			for _, name in ipairs(aliases) do
+				if string.find(text, name, 1, true) then
+					local parts = {}
+					local startAt = 1
+					while true do
+						local found = string.find(text, name, startAt, true)
+						if not found then
+							table.insert(parts, string.sub(text, startAt))
+							break
+						end
+						table.insert(parts, string.sub(text, startAt, found - 1))
+						table.insert(parts, "Anonymous")
+						startAt = found + #name
+						changed = true
+					end
+					text = table.concat(parts)
+				end
+			end
+			return text, changed
+		end
+		local function cover(inst)
+			if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+				local text, changed = hideInText(inst.Text)
+				if changed then
+					if streamer.names[inst] == nil then
+						streamer.names[inst] = inst.Text
+					end
+					inst.Text = text
+				end
+			elseif (inst:IsA("ImageLabel") or inst:IsA("ImageButton")) and type(inst.Image) == "string" and isPlayerThumb(inst.Image) then
+				if streamer.images[inst] == nil then
+					streamer.images[inst] = inst.Image
+				end
+				inst.Image = "rbxthumb://type=AvatarHeadShot&id=1&w=420&h=420"
+			end
+		end
+		local function scan(root)
+			if typeof(root) ~= "Instance" then
+				return
+			end
+			for _, inst in root:GetDescendants() do
+				cover(inst)
+			end
+		end
+		local function scanHubs(root)
+			if typeof(root) ~= "Instance" then
+				return
+			end
+			for _, child in root:GetChildren() do
+				if child:IsA("ScreenGui") and string.sub(child.Name, 1, 6) == "Zinoos" then
+					scan(child)
+				end
+			end
+		end
+		local function watch(root)
+			if typeof(root) ~= "Instance" or streamer.watched[root] then
+				return
+			end
+			streamer.watched[root] = true
+			local conn = root.DescendantAdded:Connect(function(inst)
+				if STATE.streamerMode == true then
+					cover(inst)
+				end
+			end)
+			table.insert(streamer.conns, conn)
+		end
+		local function hold()
+			for inst in pairs(streamer.names) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.names[inst] = nil
+				else
+					local text, changed = hideInText(inst.Text)
+					if changed and inst.Text ~= text then
+						inst.Text = text
+					end
+				end
+			end
+			for inst in pairs(streamer.images) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.images[inst] = nil
+				elseif type(inst.Image) == "string" and isPlayerThumb(inst.Image) then
+					inst.Image = "rbxthumb://type=AvatarHeadShot&id=1&w=420&h=420"
+				end
+			end
+			for board in pairs(streamer.boards) do
+				if typeof(board) ~= "Instance" or board.Parent == nil then
+					streamer.boards[board] = nil
+				elseif board.Enabled then
+					board.Enabled = false
+				end
+			end
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.DisplayDistanceType ~= Enum.HumanoidDisplayDistanceType.None then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			end
+		end
+		local function bindHold()
+			if streamer.step then
+				return
+			end
+			local runService = game:GetService("RunService")
+			local stepName = "ZinoosStreamer" .. tostring(os.clock())
+			streamer.step = stepName
+			runService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function()
+				if not running() or STATE.streamerMode ~= true then
+					pcall(function()
+						runService:UnbindFromRenderStep(stepName)
+					end)
+					if streamer.step == stepName then
+						streamer.step = nil
+					end
+					return
+				end
+				hold()
+			end)
+		end
+		local function unbindHold()
+			if not streamer.step then
+				return
+			end
+			local stepName = streamer.step
+			streamer.step = nil
+			pcall(function()
+				game:GetService("RunService"):UnbindFromRenderStep(stepName)
+			end)
+		end
+		if hide then
+			for inst in pairs(streamer.names) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.names[inst] = nil
+				end
+			end
+			for inst in pairs(streamer.images) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.images[inst] = nil
+				end
+			end
+			if type(Window) == "table" and streamer.anon ~= true then
+				local user = Window.User
+				if type(user) == "table" and type(user.SetAnonymous) == "function" then
+					pcall(user.SetAnonymous, user, true)
+					streamer.anon = true
+				end
+			end
+			local core = game:GetService("CoreGui")
+			local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+			scan(playerGui)
+			scan(core:FindFirstChild("PlayerList"))
+			scan(core:FindFirstChild("ExperienceChat"))
+			local robloxGui = core:FindFirstChild("RobloxGui")
+			scan(robloxGui and robloxGui:FindFirstChild("WindUI"))
+			scanHubs(core)
+			if typeof(gethui) == "function" then
+				pcall(function()
+					scanHubs(gethui())
+				end)
+			end
+			watch(playerGui)
+			watch(core:FindFirstChild("PlayerList"))
+			watch(robloxGui and robloxGui:FindFirstChild("WindUI"))
+			watch(LocalPlayer.Character)
+			local function pin(label, original)
+				if typeof(label) ~= "Instance" or not (label:IsA("TextLabel") or label:IsA("TextButton") or label:IsA("TextBox")) then
+					return
+				end
+				if streamer.names[label] == nil then
+					streamer.names[label] = original or label.Text
+				end
+				local text, changed = hideInText(label.Text)
+				if changed then
+					label.Text = text
+				end
+			end
+			if robloxGui then
+				local wind = robloxGui:FindFirstChild("WindUI")
+				if wind then
+					pin(wind:FindFirstChild("DisplayName", true), LocalPlayer.DisplayName)
+					pin(wind:FindFirstChild("UserName", true), LocalPlayer.Name)
+				end
+			end
+			local list = core:FindFirstChild("PlayerList")
+			if list then
+				local id = tostring(LocalPlayer.UserId)
+				for _, inst in list:GetDescendants() do
+					if inst:IsA("TextLabel") and string.find(inst:GetFullName(), id, 1, true) then
+						pin(inst, LocalPlayer.DisplayName)
+					end
+				end
+			end
+			if not streamer.charHook then
+				streamer.charHook = LocalPlayer.CharacterAdded:Connect(function(character)
+					if STATE.streamerMode == true then
+						watch(character)
+					end
+				end)
+			end
+			bindHold()
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			end
+			if character then
+				for _, board in character:GetDescendants() do
+					if board:IsA("BillboardGui") and board.Enabled then
+						board.Enabled = false
+						streamer.boards[board] = true
+					end
+				end
+			end
+		else
+			unbindHold()
+			for _, conn in ipairs(streamer.conns) do
+				pcall(function()
+					conn:Disconnect()
+				end)
+			end
+			table.clear(streamer.conns)
+			table.clear(streamer.watched)
+			if streamer.charHook then
+				pcall(function()
+					streamer.charHook:Disconnect()
+				end)
+				streamer.charHook = nil
+			end
+			streamer.anon = false
+			if type(Window) == "table" then
+				local user = Window.User
+				if type(user) == "table" and type(user.SetAnonymous) == "function" then
+					pcall(user.SetAnonymous, user, false)
+				end
+			end
+			for inst, text in pairs(streamer.names) do
+				if typeof(inst) == "Instance" and inst.Parent then
+					inst.Text = text
+				end
+			end
+			table.clear(streamer.names)
+			for inst, image in pairs(streamer.images) do
+				if typeof(inst) == "Instance" and inst.Parent then
+					inst.Image = image
+				end
+			end
+			table.clear(streamer.images)
+			for board in pairs(streamer.boards) do
+				if typeof(board) == "Instance" and board.Parent then
+					board.Enabled = true
+				end
+			end
+			table.clear(streamer.boards)
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.Viewer
+			end
+		end
+	end
+	local function applyStreamer(on)
+		maskNames(on == true)
+	end
+	STATE.applyStreamer = applyStreamer
+	task.spawn(function()
+		while running() do
+			if STATE.streamerMode == true then
+				maskNames(true)
+			end
+			task.wait(1)
+		end
+	end)
+
+	local function onToggle(key, on)
+		STATE[key] = on
+		if key == "streamerMode" and STATE.applyStreamer then
+			STATE.applyStreamer(on)
+		end
+		if key == "antiAfk" and on then
+			task.defer(pulseAntiAfk)
+		elseif key == "disable3d" then
+			STATE.apply3d()
+		elseif key == "fpsBoost" then
+			STATE.applyFpsBoost()
+		elseif key == "noPausePopup" then
+			hidePausePopup()
+		elseif key == "walkSpeed" and not on then
+			restoreWalkSpeed()
+		elseif key == "autoClaim" and on then
+			task.spawn(STATE.claimNow)
+		elseif (key == "autoBench" or key == "cycle") and not on and benching() then
+			task.spawn(setBench, false)
+		elseif key == "cycle" then
+			plan.phaseEnds = 0
+		end
+		elevate()
+		saveConfig()
+	end
+
+	local function toggle(parent, title, key, desc)
+		if type(parent) ~= "table" or type(parent.Toggle) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Toggle({
+				Title = title,
+				Desc = desc,
+				Value = STATE[key] == true,
+				Callback = function(value)
+					value = value == true
+					if (STATE[key] == true) == value then
+						return
+					end
+					elevate()
+					onToggle(key, value)
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		STATE.toggleControls[key] = element
+		return element
+	end
+
+	local function syncToggle(key)
+		local element = STATE.toggleControls[key]
+		if type(element) == "table" and element.Value ~= (STATE[key] == true) then
+			elevate()
+			pcall(element.Set, element, STATE[key] == true, false)
+		end
+	end
+
+	local function choice(parent, title, desc, options, getValue, setValue)
+		if type(parent) ~= "table" or type(parent.Dropdown) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Dropdown({
+				Title = title,
+				Desc = desc,
+				Values = options,
+				Value = getValue(),
+				Callback = function(value)
+					if type(value) == "table" then
+						value = value.Title or value.Name
+					end
+					if type(value) ~= "string" or value == getValue() then
+						return
+					end
+					elevate()
+					setValue(value)
+					saveConfig()
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		return element
+	end
+
+	local sections = {}
+	local paragraphSection = {}
+	local pendingReflow = {}
+	local function isShown(box)
+		local frame = typeof(box.ElementFrame) == "Instance" and box.ElementFrame or nil
+		if not frame or not frame.Parent then
+			return false
+		end
+		local node = frame
+		while node and not node:IsA("ScreenGui") do
+			if node:IsA("GuiObject") and not node.Visible then
+				return false
+			end
+			node = node.Parent
+		end
+		return node ~= nil and node.Enabled
+	end
+	local function reflow(box)
+		elevate()
+		if not box or windowGone or box.Opened ~= true or not isShown(box) then
+			return
+		end
+		pcall(box.Open, box, true)
+	end
+	local function reflowShown()
+		for _, box in ipairs(sections) do
+			reflow(box)
+		end
+	end
+	local function queueReflow(box)
+		if not box or pendingReflow[box] then
+			return
+		end
+		pendingReflow[box] = true
+		task.delay(0.1, function()
+			pendingReflow[box] = nil
+			reflow(box)
+		end)
+	end
+
+	local liveText = {}
+	local function info(parent, title, text)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({ Title = title, Desc = text })
+		end)
+		if not ok or type(paragraph) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(paragraph))
+			return nil
+		end
+		liveText[paragraph] = text
+		if parent.__type == "Section" then
+			paragraphSection[paragraph] = parent
+		end
+		return paragraph
+	end
+	local function setInfo(paragraph, text)
+		if paragraph and liveText[paragraph] ~= text then
+			liveText[paragraph] = text
+			elevate()
+			pcall(paragraph.SetDesc, paragraph, text)
+			queueReflow(paragraphSection[paragraph])
+		end
+	end
+
+	local function button(parent, title, desc, icon, callback)
+		if type(parent) ~= "table" or type(parent.Button) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Button({
+				Title = title,
+				Desc = desc,
+				Icon = icon,
+				Callback = function()
+					elevate()
+					local ran, err = pcall(callback)
+					if not ran then
+						notify(title .. " failed", tostring(err))
+					end
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		return element
+	end
+
+	local function section(tab, title, icon)
+		if type(tab) ~= "table" or type(tab.Section) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, box = pcall(function()
+			return tab:Section({ Title = title, Icon = icon, Box = true, Opened = true })
+		end)
+		if not ok or type(box) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(box))
+			return nil
+		end
+		table.insert(sections, box)
+		return box
+	end
+
+	local function confirm(title, content, onYes)
+		local ok = pcall(Window.Dialog, Window, {
+			Title = title,
+			Content = content,
+			Buttons = {
+				{ Title = "Cancel", Variant = "Secondary", Callback = function() end },
+				{ Title = "Confirm", Variant = "Primary", Callback = function()
+					elevate()
+					onYes()
+				end },
+			},
+		})
+		if not ok then
+			onYes()
+		end
+	end
+
+	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
+	local farmTab = Window:Tab({ Title = "Farming", Icon = "egg" })
+	local abuseTab = Window:Tab({ Title = "Admin Abuse", Icon = "zap" })
+	local upgradeTab = Window:Tab({ Title = "Upgrades", Icon = "dumbbell" })
+	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
+	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
+	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
+	elevate()
+
+	-- Home dashboard: a status card on top (with Recommended Settings), then the
+	-- stats and activity as cards.
+	local function card(parent, title, text, icon, color, buttons)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({
+				Title = title,
+				Desc = text,
+				Image = icon,
+				ImageSize = 22,
+				Color = color,
+				Buttons = buttons,
+			})
+		end)
+		if not ok or type(paragraph) ~= "table" then
+			return info(parent, title, text)
+		end
+		liveText[paragraph] = text
+		return paragraph
+	end
+	local function setCardTitle(paragraph, title)
+		if paragraph and paragraph.__zTitle ~= title then
+			paragraph.__zTitle = title
+			elevate()
+			pcall(paragraph.SetTitle, paragraph, title)
+		end
+	end
+	local overview = card(homeTab, "Starting", "Loading your stats...", "activity", Color3.fromHex("#8268FF"), {
+		{
+			Title = "Recommended Settings",
+			Icon = "sparkles",
+			Callback = function()
+				elevate()
+				confirm("Use the recommended settings?", "Puts every feature back to the hub's recommended setup. Your sell setting, walk speed and look settings stay as they are.", function()
+					for key, value in pairs(STATE.recommended or {}) do
+						STATE[key] = value
+					end
+					saveConfig()
+					notify("Recommended settings on", "")
+					rebuildMenu()
+				end)
+			end,
+		},
+	})
+	local abuseCard = card(homeTab, "Admin Abuse", "Checking...", "zap", Color3.fromHex("#F6BE3A"))
+	button(homeTab, "Start / Stop Tossing", "Turns Auto Toss on or off", "power", function()
+		local on = STATE.autoToss ~= true
+		onToggle("autoToss", on)
+		syncToggle("autoToss")
+		notify(on and "Tossing started" or "Tossing stopped", "")
+	end)
+	button(homeTab, "Claim Now", "Daily reward, Advent Calendar, daily quests, Pet Index and codes", "gift", function()
+		task.spawn(function()
+			local count = STATE.claimNow()
+			notify(count > 0 and ("Claimed " .. count) or "Nothing ready", "")
+		end)
+	end)
+	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
+
+	local tossInfo, bagInfo
+	do
+		local tossBox = section(farmTab, "Tossing", "egg")
+		toggle(tossBox, "Auto Toss", "autoToss", "Tosses your egg over and over with the game's own toss and meter")
+		toggle(tossBox, "Perfect Every Toss", "perfectToss", "Stops the meter right at the top every time: PERFECT, more height and luck")
+		choice(tossBox, "Use Lucky Tosses", "Admin Abuse: only during Luck or 100x Luck Tosses abuse. Always: every toss while you have them", LUCKY_OPTIONS, function()
+			return STATE.luckyMode
+		end, function(option)
+			STATE.luckyMode = option
+		end)
+		tossInfo = info(tossBox, "Status", "Starting")
+
+		local liftBox = section(farmTab, "Strength", "dumbbell")
+		toggle(liftBox, "Auto Lift", "autoBench", "Lifts on your bench for Strength. More Strength = higher tosses")
+		toggle(liftBox, "Lift & Toss Cycle", "cycle", "Takes turns: lifts for a while, then tosses for a while. Off = only tosses (lifts when the bag is full)")
+		choice(liftBox, "Lift For (minutes)", nil, MINUTE_OPTIONS, function()
+			return tostring(STATE.benchMinutes)
+		end, function(option)
+			STATE.benchMinutes = tonumber(option) or STATE.benchMinutes
+			plan.phaseEnds = 0
+		end)
+		choice(liftBox, "Toss For (minutes)", nil, MINUTE_OPTIONS, function()
+			return tostring(STATE.tossMinutes)
+		end, function(option)
+			STATE.tossMinutes = tonumber(option) or STATE.tossMinutes
+			plan.phaseEnds = 0
+		end)
+
+		local bagBox = section(farmTab, "Bag", "backpack")
+		choice(bagBox, "Sell When Bag Is Full", "Junk only: keeps favourites, your pen, your best pets and anything special (mutations, HUGE, rare). All but the best: the game's own Sell button", SELL_OPTIONS, function()
+			return STATE.sellMode
+		end, function(option)
+			STATE.sellMode = option
+		end)
+		bagInfo = info(bagBox, "Bag", "Checking...")
+		button(bagBox, "Sell Now", "Sells what the setting above allows, right now", "coins", function()
+			confirm("Sell now?", "Sells the pets your 'Sell When Bag Is Full' setting allows (" .. tostring(STATE.sellMode) .. ").", function()
+				task.spawn(function()
+					local sold = STATE.sellNow()
+					if sold == 0 then
+						notify("Nothing to sell", "")
+					end
+				end)
+			end)
+		end)
+	end
+
+	local abuseInfo, blizzardInfo
+	do
+		local abuseBox = section(abuseTab, "Admin Abuse", "zap")
+		toggle(abuseBox, "Play Admin Abuse", "playAbuse", "When Admin Abuse starts: Strength abuse = lift, Luck / Cash / Triple Toss / 100x Luck Tosses / 2x Presents = toss non-stop. Goes back to normal after")
+		abuseInfo = info(abuseBox, "Live", "Checking...")
+
+		local stormBox = section(abuseTab, "Blizzard", "snowflake")
+		toggle(stormBox, "Toss During Blizzards", "blizzardToss", "A Blizzard comes every 30 minutes for 5 minutes and can freeze your pets (x2). The hub tosses the whole storm")
+		blizzardInfo = info(stormBox, "Storm", "Checking...")
+
+		local newsBox = section(abuseTab, "Update", "newspaper")
+		info(newsBox, "Update 2: Blizzard Part 2", "3 new arenas (Clockwork Heavens, Starlit Garden, Mirror Realm), 18 new pets, 12 new bars, Blizzards, daily quests, Pet Index (up to +100%) and the in-game Auto Toss pass.\nNext: Sunday 13 Dec, The Origin (arena 22), Winter Pass and 6 new bars.")
+	end
+
+	local upgradeInfo
+	do
+		local benchBox = section(upgradeTab, "Bench & Pen", "dumbbell")
+		toggle(benchBox, "Auto Buy Bars", "autoUpgradeBench", "Buys the next bench bar as soon as you have the cash (more Strength per lift)")
+		toggle(benchBox, "Auto Buy Pen Slots", "autoUnlockSlots", "Buys pen slots with cash. Robux-only slots are never touched")
+		toggle(benchBox, "Auto Equip Best", "autoEquipBest", "Puts your best pets in the pen when you get a better one")
+		upgradeInfo = info(benchBox, "Next", "Checking...")
+	end
+
+	do
+		local claimBox = section(rewardTab, "Free Rewards", "gift")
+		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily quests and Pet Index rewards")
+		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Tries every known code once: " .. table.concat(CODES, ", "))
+		button(claimBox, "Redeem Codes Again", "Sends every known code again", "ticket", function()
+			task.spawn(function()
+				local count = STATE.redeemCodes(true)
+				notify("Codes sent", tostring(count))
+			end)
+		end)
+	end
+
+	do
+		local moveBox = section(playerTab, "Movement", "footprints")
+		toggle(moveBox, "Custom Walk Speed", "walkSpeed")
+		choice(moveBox, "Walk Speed", "16 is the normal speed", SPEED_OPTIONS, function()
+			return tostring(STATE.speed)
+		end, function(option)
+			STATE.speed = tonumber(option) or STATE.speed
+		end)
+
+		local clientBox = section(playerTab, "Performance & AFK", "cpu")
+		toggle(clientBox, "Anti AFK", "antiAfk", "Stops Roblox's 20 minute kick and the game's AFK server move")
+		toggle(clientBox, "Auto Reconnect on Kick", "autoReconnect")
+		toggle(clientBox, "Hide Roblox Pause Popup", "noPausePopup")
+		toggle(clientBox, "Potato Mode", "fpsBoost", "Lowest graphics: plain materials, no decals, flat water, no shadows, fog, glow, particles or lights. Turn off to get it all back")
+		toggle(clientBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
+
+		local serverBox = section(playerTab, "Server", "server")
+		info(serverBox, "This Server", "Job " .. string.sub(game.JobId, 1, 8) .. "... · Place " .. tostring(game.PlaceId))
+		button(serverBox, "Rejoin", nil, "rotate-ccw", function()
+			STATE.rejoin()
+		end)
+		button(serverBox, "Server Hop", nil, "shuffle", function()
+			if not STATE.hop(false) then
+				notify("No other server found", "Try again in a moment")
+			end
+		end)
+		button(serverBox, "Lowest Player Server", nil, "users", function()
+			if not STATE.hop(true) then
+				notify("No other server found", "Try again in a moment")
+			end
+		end)
+		button(serverBox, "Copy Job ID", nil, "copy", function()
+			if typeof(setclipboard) == "function" and pcall(setclipboard, game.JobId) then
+				notify("Job ID copied", game.JobId)
+			else
+				notify("Copy is not available", game.JobId)
+			end
+		end)
+	end
+
+	do
+		local lookBox = section(settingsTab, "Look", "palette")
+		local themes = { "Zinoos" }
+		local okThemes, list = pcall(WindUI.GetThemes, WindUI)
+		if okThemes and type(list) == "table" then
+			for key, value in pairs(list) do
+				local name = type(key) == "string" and key or value
+				if type(name) == "string" and name ~= "Zinoos" and not table.find(themes, name) then
+					table.insert(themes, name)
+				end
+			end
+			table.sort(themes, function(a, b)
+				if a == "Zinoos" then
+					return true
+				end
+				if b == "Zinoos" then
+					return false
+				end
+				return a < b
+			end)
+		end
+		choice(lookBox, "Theme", nil, themes, function()
+			return themeName
+		end, function(option)
+			themeName = option
+			STATE.windTheme = option
+			pcall(WindUI.SetTheme, WindUI, option)
+		end)
+		choice(lookBox, "Menu Size", nil, { "Compact", "Normal", "Large" }, function()
+			return STATE.hubSize or "Compact"
+		end, function(option)
+			STATE.hubSize = option
+			saveConfig()
+			rebuildMenu()
+		end)
+		choice(lookBox, "Open / Close Key (PC)", nil, KEY_OPTIONS, function()
+			return STATE.toggleKey
+		end, function(option)
+			STATE.toggleKey = option
+			pcall(Window.SetToggleKey, Window, Enum.KeyCode[option])
+		end)
+		toggle(lookBox, "Start Hidden", "hideOnStart", "Opens with the key or the Zinoos button")
+		toggle(lookBox, "Streamer Mode", "streamerMode", "Hides your username and display name on the hub, the player list and your nametag")
+		toggle(lookBox, "Hub Notifications", "notifications")
+
+		local configBox = section(settingsTab, "Config", "save")
+		info(configBox, "Saving", "Changes save automatically for this Roblox account.")
+		button(configBox, "Save Now", nil, "save", function()
+			saveConfig()
+			notify("Saved", "Settings saved for " .. LocalPlayer.DisplayName)
+		end)
+
+		local communityBox = section(settingsTab, "Community", "message-circle")
+		button(communityBox, "Copy Discord Invite", "discord.gg/94pC3T6NZG", "copy", function()
+			local invite = "https://discord.gg/94pC3T6NZG"
+			if typeof(setclipboard) == "function" and pcall(setclipboard, invite) then
+				notify("Invite copied", "Paste it in your browser")
+			else
+				notify("Discord invite", invite)
+			end
+		end)
+		button(communityBox, "Unload Hub", "Stops everything and removes the menu", "log-out", function()
+			confirm("Unload Zinoos Hub?", "All automation stops until you run the loader again.", function()
+				task.defer(unloadHub)
+			end)
+		end)
+	end
+
+	pcall(Window.SelectTab, Window, 1)
+	for _, delay in ipairs({ 0.2, 0.6, 1.5 }) do
+		task.delay(delay, reflowShown)
+	end
+	local tabModule = Window.TabModule
+	if type(tabModule) == "table" and type(tabModule.OnChange) == "function" then
+		local previous = tabModule.OnChangeFunc
+		pcall(tabModule.OnChange, tabModule, function(...)
+			if type(previous) == "function" then
+				pcall(previous, ...)
+			end
+			task.delay(0.15, reflowShown)
+			task.delay(0.5, reflowShown)
+		end)
+	end
+
+	local sessionStarted = os.time()
+	local function refresh()
+		local elapsed = math.max(0, os.time() - sessionStarted)
+		elevate()
+		local d = data() or {}
+		local bagNow, bagCap = bagCount()
+		setInfo(overview, string.format(
+			"%s\n$%s  ·  %s/s  ·  Strength %s\nBest %s  ·  Bar %s/%s  ·  Pen %s slots\nBag %d/%d  ·  Lucky Tosses %s  ·  Session %s",
+			tostring(STATE.detail ~= "" and STATE.detail or STATE.status or "Waiting"),
+			shortNumber(cash()),
+			(function()
+				local board = LocalPlayer:FindFirstChild("leaderstats")
+				local value = board and board:FindFirstChild("Money/s")
+				return value and tostring(value.Value) or "?"
+			end)(),
+			(function()
+				local board = LocalPlayer:FindFirstChild("leaderstats")
+				local value = board and board:FindFirstChild("Strength")
+				return value and shortNumber(tonumber(value.Value) or 0) or shortNumber(strength())
+			end)(),
+			shortNumber(d.Best),
+			tostring((tonumber(d.Bench) or 0) + 1),
+			tostring(Config and type(Config.Benches) == "table" and #Config.Benches or "?"),
+			tostring(d.Slots or "?"),
+			bagNow,
+			bagCap,
+			tostring(d.LuckyThrows or 0),
+			clockText(elapsed)
+		))
+		local storm = blizzard()
+		setInfo(abuseCard, STATE.abuseText() .. "\n" .. STATE.blizzardText() .. (STATE.playAbuse and "" or "\nPlay Admin Abuse is off"))
+		local lines = {
+			string.format("Tosses %d (%d perfect, %d lucky, %d in Admin Abuse)", stats.tosses, stats.perfects, stats.lucky, stats.abuseTosses),
+			string.format("Strength +%s  ·  Bars %d  ·  Pen slots %d", shortNumber(stats.strengthGained), stats.bars, stats.slots),
+			string.format("Sold %d pets (+$%s)  ·  Equip best %d  ·  Claimed %d", stats.sold, shortNumber(stats.soldCash), stats.equips, stats.claimed),
+		}
+		if STATE.antiAfk == true then
+			lines[#lines + 1] = STATE.antiAfkOperational == true and "Anti AFK active" or "Anti AFK waiting for idle"
+		end
+		for _, item in ipairs(STATE.activity) do
+			lines[#lines + 1] = tostring(item)
+		end
+		setInfo(activityInfo, table.concat(lines, "\n"))
+		setInfo(tossInfo, tostring(STATE.status or "Waiting") .. (STATE.detail ~= "" and ("\n" .. tostring(STATE.detail)) or "") .. "\nLucky Tosses: " .. tostring(d.LuckyThrows or 0))
+		if STATE.sellMode ~= "Off" and (os.clock() >= (STATE._sellableAt or 0) or STATE._sellableMode ~= STATE.sellMode) then
+			STATE._sellableAt = os.clock() + 5
+			STATE._sellableMode = STATE.sellMode
+			local result = STATE.sellPlan()
+			STATE._sellable = result and tostring(#result.ids) or "?"
+		end
+		local sellable = STATE._sellable or "?"
+		setInfo(bagInfo, string.format("%d / %d pets%s\nSellable now: %s", bagNow, bagCap, bagFull() and "  (FULL)" or "", STATE.sellMode == "Off" and "selling is off" or sellable))
+		local abuseLines = { STATE.abuseText() }
+		if STATE.mode == "toss" or STATE.mode == "bench" then
+			abuseLines[#abuseLines + 1] = "Doing now: " .. tostring(STATE.detail)
+		end
+		setInfo(abuseInfo, table.concat(abuseLines, "\n"))
+		setInfo(blizzardInfo, STATE.blizzardText() .. (storm and STATE.blizzardToss and "\nTossing for frozen pets" or ""))
+		local bar = STATE.nextBar()
+		local slotText = ""
+		local slots = tonumber(d.Slots) or 0
+		if Config and slots < (tonumber(Config.CASH_SLOTS) or 0) and type(Config.slotCost) == "function" then
+			local ok, cost = pcall(Config.slotCost, slots + 1)
+			slotText = ok and ("\nNext pen slot: $" .. shortNumber(cost)) or ""
+		else
+			slotText = "\nPen: every cash slot bought"
+		end
+		setInfo(upgradeInfo, (bar and ("Next bar: " .. tostring(bar.name) .. " · $" .. shortNumber(bar.cost)) or "Every bar bought") .. slotText .. "\nYou have $" .. shortNumber(cash()))
+	end
+
+	task.spawn(function()
+		while running() and not windowGone do
+			pcall(refresh)
+			setCardTitle(overview, tostring(STATE.status or "Running"))
+			task.wait(1)
+		end
+	end)
+
+
+	if STATE.hideOnStart == true then
+		-- WindUI opens itself again just after it is made (with an animation),
+		-- so an immediate Close left the menu open. Close it once it settles,
+		-- and only while it is showing, so a close can never flip it open.
+		for _, delay in ipairs({ 0.8, 1.6, 3 }) do
+			task.delay(delay, function()
+				if windowGone or not running() then
+					return
+				end
+				elevate()
+				local frame = Window.UIElements and Window.UIElements.Main
+				if typeof(frame) == "Instance" and frame.Parent and frame:IsA("GuiObject") and frame.Visible then
+					pcall(Window.Close, Window)
+				end
+			end)
+		end
+	end
+end
+
+-- Recommended settings = this hub's own defaults, saved before your settings
+-- load. Your sell setting, walk speed and look settings are never part of it.
+do
+	local personal = { walkSpeed = true, streamerMode = true, hideOnStart = true, notifications = true, fpsBoost = true, disable3d = true, showFps = true, admin = true }
+	local snapshot = {}
+	for key, value in pairs(STATE) do
+		if type(key) == "string" and type(value) == "boolean" and not personal[key] and string.sub(key, 1, 1) ~= "_" then
+			local lower = string.lower(key)
+			if not string.find(lower, "sell", 1, true) and not string.find(lower, "keep", 1, true) then
+				snapshot[key] = value
+			end
+		end
+	end
+	STATE.recommended = snapshot
+end
+loadSaved()
+STATE.version = "1.0.0"
+
+if running() then
+	elevate()
+	local ok, err = xpcall(installHub, debug.traceback)
+	if not ok then
+		warn("[Zinoos hub] " .. tostring(err))
+	end
+end
+
+-- Tossing and lifting.
+task.spawn(function()
+	elevate()
+	waitFor(function()
+		return data() ~= nil
+	end, 60)
+	while running() do
+		local ok, err = pcall(stepMain)
+		elevate()
+		if not ok then
+			STATE.detail = tostring(err)
+			warn("[Zinoos hub] " .. tostring(err))
+			task.wait(2)
+		else
+			task.wait(0.2)
+		end
+	end
+end)
+
+-- Shop, selling and rewards.
+task.spawn(function()
+	elevate()
+	task.wait(3)
+	while running() do
+		pcall(stepShop)
+		pcall(stepSell)
+		pcall(stepClaims)
+		elevate()
+		task.wait(2)
+	end
+end)
+
+task.spawn(function()
+	elevate()
+	while running() do
+		pcall(stepSpeed)
+		pcall(hidePausePopup)
+		task.wait(0.25)
+	end
+end)
+
+pcall(STATE.apply3d)
+pcall(STATE.applyFpsBoost)
+
+task.spawn(function()
+	while running() do
+		task.wait(2 * 60)
+		pulseAntiAfk()
+	end
+end)

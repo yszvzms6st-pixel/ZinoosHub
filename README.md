@@ -11,6 +11,7 @@ Client automation for Roblox. One loadstring works in every supported game:
 | **Throw Food For Animals** (Game ID `10766972131`) | `games/ThrowFoodAnimals.luau` |
 | **Ant Evolution** (Game ID `10773487349`) | `games/AntEvolution.luau` |
 | **Snipe For Animals** (Game ID `10776692342`) | `games/SnipeForAnimals.luau` |
+| **Throw An Egg Into Space** (Game ID `10775691788`) | `games/ThrowAnEgg.luau` |
 
 ## Load it
 
