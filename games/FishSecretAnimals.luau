@@ -78,7 +78,6 @@ local STATE = {
 	autoPrestige = false,
 	playAbuse = false,
 	popBubbles = false,
-	saveForAbuse = false,
 	rodSkin = "Don't change",
 	walkSpeed = false,
 	speed = 32,
@@ -170,7 +169,6 @@ local FLAG_KEYS = {
 	AutoPrestige = "autoPrestige",
 	PlayAbuse = "playAbuse",
 	PopBubbles = "popBubbles",
-	SaveForAbuse = "saveForAbuse",
 	WalkSpeed = "walkSpeed",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
@@ -1742,6 +1740,71 @@ function stepPirateShop(force)
 end
 
 -- Kept potions sit in the Potions attribute as "Luck=2,Kaiju=1".
+local luckSeen = { luck = nil, base = nil, biome = nil, at = 0 }
+STATE.luckSeen = luckSeen
+
+local function baitLuckOf(id)
+	local bait = Config.BaitById and Config.BaitById[id or ""]
+	return math.max(1, tonumber(bait and bait.Luck) or 1)
+end
+
+local function noteCastLuck(reply, baitId)
+	local luck = tonumber(reply.Luck)
+	local biome = Config.BiomeById and Config.BiomeById[tostring(reply.Biome or "")]
+	if not luck or luck <= 0 or not biome or reply.Secret == true then
+		return
+	end
+	luckSeen.luck = luck
+	luckSeen.base = luck / baitLuckOf(baitId)
+	luckSeen.biome = biome
+	luckSeen.at = os.clock()
+end
+
+do
+	local original = Net.invoke
+	if type(original) == "function" then
+		local wrapper
+		wrapper = function(name, ...)
+			local baitId = name == "Cast" and attr("Bait") or nil
+			local results = table.pack(original(name, ...))
+			if name == "Cast" and type(results[1]) == "table" and running() then
+				pcall(noteCastLuck, results[1], baitId)
+			end
+			return table.unpack(results, 1, results.n)
+		end
+		Net.invoke = wrapper
+		hubCleanup(function()
+			if Net.invoke == wrapper then
+				Net.invoke = original
+			end
+		end)
+	end
+end
+
+local function luckMaxedWith(mult)
+	if not luckSeen.base or not luckSeen.biome or os.clock() - luckSeen.at > 300 or type(Config.LuckMaxed) ~= "function" then
+		return nil
+	end
+	local ok, maxed = pcall(Config.LuckMaxed, luckSeen.biome, luckSeen.base * (mult or 1))
+	if not ok then
+		return nil
+	end
+	return maxed == true
+end
+STATE.luckMaxedWith = luckMaxedWith
+
+function STATE.luckText()
+	local maxed = luckMaxedWith(1)
+	if maxed == nil then
+		return nil
+	end
+	local sea = tostring(luckSeen.biome.Name or luckSeen.biome.Id)
+	if maxed then
+		return "Luck maxed in " .. sea .. " even without bait: luck baits are kept"
+	end
+	return "Luck not maxed in " .. sea .. " yet: using luck baits"
+end
+
 local function keptPotions()
 	local list = {}
 	for entry in string.gmatch(tostring(attr("Potions") or ""), "[^,]+") do
@@ -1775,7 +1838,7 @@ local function stepPotions()
 	end
 	ghost.potionAt = os.clock() + 20
 	local kept = keptPotions()
-	local holdLuck = STATE.saveForAbuse == true and STATE.abusePlaying ~= true
+	local holdLuck = luckMaxedWith(baitLuckOf(attr("Bait"))) == true
 	if not holdLuck and (kept.Luck or 0) > 0 and (tonumber(attr("LuckBoostEnds")) or 0) < Workspace:GetServerTimeNow() then
 		local ok, message = call("Lair", "use", "Luck")
 		if ok == true then
@@ -2052,7 +2115,7 @@ local function stepMain()
 	-- Admin Abuse and boosts: fish the lane non-stop. Ghost Sea catches,
 	-- training and the Treasury get none of the luck, so they wait.
 	local playing = abuseTime()
-	STATE.abusePlaying = playing or (STATE.saveForAbuse == true and (abuseLive() or #liveBoosts() > 0))
+	STATE.abusePlaying = playing
 	if playing ~= abuse.wasOn then
 		abuse.wasOn = playing
 		hunt.pickAt = 0
@@ -2295,18 +2358,7 @@ end
 -- Guaranteed-rarity baits beat luck baits; then the luckiest one wins.
 -- Jackpot Bait is only used by Index hunting, when its slot spin is the best
 -- chance at a missing Sea Beast; otherwise it's worse than a normal cast.
--- Free-only baits (Lucky Charm, Neptune Pearl, Rainbow Worm, Divine...) are
--- worth most on top of Admin Abuse's server luck, so they can wait for it.
-local function heldForAbuse(bait)
-	return STATE.saveForAbuse == true and STATE.abusePlaying ~= true
-		and bait.Id ~= "Worm" and bait.SecretCast ~= true and (tonumber(bait.Price) or 0) == 0
-end
-STATE.heldForAbuse = heldForAbuse
-
 local function baitScore(bait)
-	if heldForAbuse(bait) then
-		return 0
-	end
 	if bait.SecretCast == true then
 		return (bait.Id == "JackpotBait" and hunt.target and hunt.target.jackpot) and 1e9 or 0
 	end
@@ -2354,6 +2406,37 @@ local function stepBait()
 		for _, bait in ipairs(Config.Baits) do
 			if baitCount(bait.Id) > 0 and baitScore(bait) > (best and baitScore(best) or 1) then
 				best = bait
+			end
+		end
+		-- Plain luck baits: once your luck is past the sea's cap, more luck only
+		-- helps mutations and sizes. Then a bought bait does the job and the
+		-- free-only ones (Lucky Charm, Neptune Pearl, Rainbow Worm) are kept.
+		-- Below the cap, use the weakest bait that still reaches it.
+		if best and baitScore(best) == (tonumber(best.Luck) or 1) and luckMaxedWith(1) ~= nil then
+			local owned = {}
+			for _, bait in ipairs(Config.Baits) do
+				if baitCount(bait.Id) > 0 and bait.SecretCast ~= true and baitScore(bait) == (tonumber(bait.Luck) or 1) then
+					table.insert(owned, bait)
+				end
+			end
+			table.sort(owned, function(a, b)
+				return (tonumber(a.Luck) or 1) < (tonumber(b.Luck) or 1)
+			end)
+			local bought
+			for _, bait in ipairs(owned) do
+				if (tonumber(bait.Price) or 0) > 0 or bait.Id == "Worm" then
+					bought = bait
+				end
+			end
+			if luckMaxedWith(1) then
+				best = bought or Config.BaitById.Worm
+			else
+				for _, bait in ipairs(owned) do
+					if luckMaxedWith(tonumber(bait.Luck) or 1) then
+						best = bait
+						break
+					end
+				end
 			end
 		end
 		if best and attr("Bait") ~= best.Id then
@@ -3913,7 +3996,6 @@ local function installHub()
 
 		local playBox = section(abuseTab, "Play It", "zap")
 		toggle(playBox, "Play Admin Abuse", "playAbuse", "While Admin Abuse, Server Luck, x2 Mutations, Secret Cast Rush or a storm is on, fishes non-stop and casts all the way down the lane (Index Hunting waits). No training, Treasury or Ghost Sea till it ends. Needs Auto Fish")
-		toggle(playBox, "Save Luck Items For It", "saveForAbuse", "Keeps Lucky Charms, Neptune Pearls, Rainbow Worms, Divine and other free-only baits and your Luck Potions for Admin Abuse and server boosts, so they stack with the server luck")
 
 		local boostBox = section(abuseTab, "Boosts", "sparkles")
 		toggle(boostBox, "Pop Luck Bubbles", "popBubbles", "Pops the luck bubbles that float up while you fish: x2 Luck for 30 seconds each")
@@ -3930,7 +4012,7 @@ local function installHub()
 		toggle(buyBox, "Auto Buy Pull-Up Bar", "autoBuyBar", "More XP per rep")
 
 		local baitBox = section(shopTab, "Bait", "bug")
-		toggle(baitBox, "Use Best Bait", "autoBestBait", "Equips the luckiest bait you own")
+		toggle(baitBox, "Use Best Bait", "autoBestBait", "Equips the bait that gets you the most. Once your luck is maxed for the sea you fish (more luck no longer makes rarer catches) it keeps Lucky Charms, Neptune Pearls and Rainbow Worms and uses a bought bait")
 		toggle(baitBox, "Use Special Baits", "useSpecialBait", "Always-Divine, Always-Secret and Mythic Magnet baits go first. Turn off to save them")
 		toggle(baitBox, "Auto Buy Bait", "autoBuyBait", "Buys the luckiest cash bait that costs under 1% of your money")
 
@@ -4144,8 +4226,9 @@ local function installHub()
 		elseif abuse.wasOn then
 			playNote = "\nFishing non-stop for it"
 		end
-		if STATE.saveForAbuse == true then
-			playNote ..= STATE.abusePlaying == true and "\nUsing your saved luck items now" or "\nSaving your luck items for it"
+		local luckLine = STATE.luckText and STATE.luckText()
+		if luckLine then
+			playNote ..= "\n" .. luckLine
 		end
 		setInfo(abuseCard, abuseText .. playNote)
 		setInfo(abuseInfo, abuseText .. playNote)
@@ -4225,14 +4308,13 @@ STATE.recommended = {
 	autoPrestige = false,
 	playAbuse = true,
 	popBubbles = true,
-	saveForAbuse = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
 	pirateShop = "Save for Kaiju",
 }
 loadSaved()
-STATE.version = "1.8.0"
+STATE.version = "1.8.1"
 
 if running() then
 	elevate()
