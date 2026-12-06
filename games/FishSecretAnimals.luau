@@ -631,7 +631,9 @@ local function jackpotRarityOdds(state, power)
 end
 
 local function pickHuntTarget()
-	if STATE.indexHunt ~= true then
+	-- During Admin Abuse / boosts the luck is worth most far down the lane, so
+	-- index hunting waits and the cast goes back to full power.
+	if STATE.indexHunt ~= true or STATE.abusePlaying == true then
 		hunt.target = nil
 		return nil
 	end
@@ -2047,8 +2049,10 @@ local function stepMain()
 	-- Admin Abuse and boosts: fish the lane non-stop. Ghost Sea catches,
 	-- training and the Treasury get none of the luck, so they wait.
 	local playing = abuseTime()
+	STATE.abusePlaying = playing
 	if playing ~= abuse.wasOn then
 		abuse.wasOn = playing
+		hunt.pickAt = 0
 		if playing then
 			abuse.castsAtStart = stats.casts
 			notify("Admin Abuse", "Fishing non-stop while it lasts")
@@ -2154,6 +2158,45 @@ local function nextRod()
 		return nil
 	end
 	return rod, rodPrice(best + 1)
+end
+
+-- Something in Update 5 (prestige or the free rod trial) can leave you holding
+-- the Wooden Rod (luck x1) while you own far better ones. Equip works any time,
+-- even mid-cast. A trial rod that is better than yours is left alone.
+local function rodLuck(id, owned)
+	local ok, luck = pcall(Config.RodLuckFor, id, owned)
+	return ok and tonumber(luck) or 0
+end
+
+local function stepBestRod()
+	if (STATE.autoFish ~= true and STATE.autoBuyRod ~= true) or os.clock() < (fish.nextRodCheck or 0) then
+		return
+	end
+	fish.nextRodCheck = os.clock() + 5
+	local state = gameState()
+	local owned = type(state.OwnedRods) == "table" and state.OwnedRods or nil
+	if not owned then
+		return
+	end
+	local best, bestLuck
+	for _, rod in ipairs(Config.Rods) do
+		if owned[rod.Id] then
+			local luck = rodLuck(rod.Id, owned)
+			if not bestLuck or luck > bestLuck then
+				best, bestLuck = rod, luck
+			end
+		end
+	end
+	local current = attr("Rod") or state.Rod
+	if best and current ~= best.Id and rodLuck(current, owned) < bestLuck then
+		local ok = call("Equip", "Rod", best.Id)
+		if ok then
+			notify("Equipped your best rod", tostring(best.Name or best.Id))
+			noteActivity("Was holding the " .. tostring(current) .. " rod, switched to " .. tostring(best.Name or best.Id))
+		else
+			fish.nextRodCheck = os.clock() + 30
+		end
+	end
 end
 
 local function nextPen()
@@ -2268,7 +2311,7 @@ local function baitScore(bait)
 end
 
 local function stepBait()
-	if os.clock() < fish.nextBait or Cast.busy() then
+	if os.clock() < fish.nextBait then
 		return
 	end
 	fish.nextBait = os.clock() + 5
@@ -3856,7 +3899,7 @@ local function installHub()
 
 	do
 		local buyBox = section(shopTab, "Upgrades", "arrow-up-circle")
-		toggle(buyBox, "Auto Buy Rods", "autoBuyRod", "Buys the next rod as soon as you can afford it")
+		toggle(buyBox, "Auto Buy Rods", "autoBuyRod", "Buys the next rod as soon as you can afford it and keeps your best rod in your hand")
 		toggle(buyBox, "Auto Buy Pen", "autoBuyPen", "More pen slots for more $/s")
 		toggle(buyBox, "Auto Buy Pull-Up Bar", "autoBuyBar", "More XP per rep")
 
@@ -4159,7 +4202,7 @@ STATE.recommended = {
 	pirateShop = "Save for Kaiju",
 }
 loadSaved()
-STATE.version = "1.7.0"
+STATE.version = "1.7.1"
 
 if running() then
 	elevate()
@@ -4192,6 +4235,7 @@ task.spawn(function()
 	while running() do
 		pcall(stepFillPen)
 		pcall(stepSellExtras)
+		pcall(stepBestRod)
 		pcall(stepBuy)
 		pcall(stepBait)
 		pcall(stepDoubloons)
