@@ -47,8 +47,10 @@ local STATE = {
 	perfectToss = true,
 	skipReveal = true,
 	luckyMode = "Admin Abuse",
+	hitPresents = true,
 	autoBench = true,
 	hitBubbles = true,
+	showTimer = true,
 	cycle = true,
 	benchMinutes = 5,
 	tossMinutes = 2,
@@ -221,7 +223,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { tosses = 0, perfects = 0, lucky = 0, skips = 0, bubbles = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, sold = 0, soldCash = 0, claimed = 0, best = 0, abuseTosses = 0 }
+local stats = { tosses = 0, perfects = 0, lucky = 0, skips = 0, bubbles = 0, presents = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, sold = 0, soldCash = 0, claimed = 0, best = 0, abuseTosses = 0 }
 STATE.stats = stats
 STATE.activity = {}
 local function noteActivity(text)
@@ -614,6 +616,62 @@ local function tossOnce()
 end
 STATE.tossOnce = tossOnce
 
+-- x2 Luck presents: while the egg flies the game pops up to 4 presents
+-- (PlayerGui.TossPresents.Present1..4); each tap doubles the toss's luck up to
+-- the game's cap. The hub taps each one a moment after it shows, through the
+-- game's own tap handler, or the same "present" call if the executor can't.
+do
+	local rng = Random.new()
+	local tapped = setmetatable({}, { __mode = "k" })
+	local tossId = nil
+	if Net and Net.Note then
+		trackConnection(Net.Note.OnClientEvent:Connect(function(kind, info)
+			if kind == "tossed" and type(info) == "table" then
+				tossId = info.id
+			end
+		end))
+	end
+	local function tap(frame, button)
+		if not running() or STATE.hitPresents ~= true or not frame.Parent then
+			return
+		end
+		local done = false
+		if typeof(getconnections) == "function" then
+			pcall(function()
+				for _, connection in ipairs(getconnections(button.MouseButton1Down)) do
+					connection:Fire()
+					done = true
+				end
+			end)
+			elevate()
+		end
+		if not done then
+			local index = tonumber(string.match(frame.Name, "%d+"))
+			if tossId ~= nil and index then
+				done = act("present", tossId, index)
+			end
+		end
+		if done then
+			stats.presents += 1
+		end
+	end
+	task.spawn(function()
+		local gui = LocalPlayer:WaitForChild("PlayerGui"):WaitForChild("TossPresents", 60)
+		while running() and gui do
+			if STATE.hitPresents == true and tossInProgress() then
+				for _, frame in ipairs(gui:GetChildren()) do
+					local button = frame:IsA("GuiObject") and frame:FindFirstChild("Button", true)
+					if button and button:IsA("GuiButton") and not tapped[button] then
+						tapped[button] = true
+						task.delay(rng:NextNumber(0.3, 0.7), tap, frame, button)
+					end
+				end
+			end
+			task.wait(0.1)
+		end
+	end)
+end
+
 -- Selling: only when the bag is full. "Junk only" keeps every pet the game
 -- calls special (mutations, HUGE/COLOSSAL/giants, rare 1-in-25+ pets) on top of
 -- what the game always keeps (favourites, your pen, your best pets, paid-egg
@@ -921,6 +979,96 @@ local function stepMain()
 		STATE.detail = why
 		task.wait(1)
 	end
+end
+
+-- On-screen timer: shows what the hub is doing and how long the lift / toss
+-- turn has left, so you can see it without opening the menu.
+do
+	local gui, label
+	local function build()
+		gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosEggTimer"
+		gui.ResetOnSpawn = false
+		gui.DisplayOrder = 50
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		local pill = Instance.new("Frame")
+		pill.Name = "Pill"
+		pill.AnchorPoint = Vector2.new(0, 0)
+		pill.Position = UDim2.new(0, 12, 0, 62)
+		pill.Size = UDim2.fromOffset(0, 30)
+		pill.AutomaticSize = Enum.AutomaticSize.X
+		pill.BackgroundColor3 = Color3.fromRGB(18, 14, 32)
+		pill.BackgroundTransparency = 0.2
+		pill.Parent = gui
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = pill
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(130, 104, 255)
+		stroke.Thickness = 1.5
+		stroke.Parent = pill
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 12)
+		pad.PaddingRight = UDim.new(0, 12)
+		pad.Parent = pill
+		label = Instance.new("TextLabel")
+		label.Name = "Text"
+		label.BackgroundTransparency = 1
+		label.Size = UDim2.new(0, 0, 1, 0)
+		label.AutomaticSize = Enum.AutomaticSize.X
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 14
+		label.TextColor3 = Color3.new(1, 1, 1)
+		label.Text = ""
+		label.Parent = pill
+		local parent = nil
+		pcall(function()
+			parent = typeof(gethui) == "function" and gethui() or nil
+		end)
+		if not pcall(function()
+			gui.Parent = parent or CoreGui
+		end) then
+			gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+		end
+	end
+	local function timerText()
+		local mode = STATE.mode
+		if mode ~= "toss" and mode ~= "bench" then
+			return nil
+		end
+		local why = tostring(STATE.detail or "")
+		local turn = string.find(why, "turn", 1, true) ~= nil
+		if turn and plan.phaseEnds > 0 then
+			local left = clockText(math.max(0, plan.phaseEnds - os.clock()))
+			if plan.phase == "toss" then
+				return "TOSS TURN  " .. left .. "   ·   next: lift " .. tostring(STATE.benchMinutes) .. " min"
+			end
+			return "LIFT TURN  " .. left .. "   ·   next: toss " .. tostring(STATE.tossMinutes) .. " min"
+		end
+		return (mode == "toss" and "TOSSING" or "LIFTING") .. "   ·   " .. why
+	end
+	hubCleanup(function()
+		if gui then
+			gui:Destroy()
+			gui = nil
+		end
+	end)
+	task.spawn(function()
+		while running() do
+			local text = STATE.showTimer == true and timerText() or nil
+			if text and not gui then
+				pcall(build)
+				elevate()
+			end
+			if gui then
+				gui.Enabled = text ~= nil
+				if text and label.Text ~= text then
+					label.Text = text
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
 end
 
 -- Strength gained while the hub runs (Strength is a player attribute).
@@ -2177,6 +2325,8 @@ local function installHub()
 		toggle(tossBox, "Auto Toss", "autoToss", "Tosses your egg over and over with the game's own toss and meter")
 		toggle(tossBox, "Perfect Every Toss", "perfectToss", "Stops the meter right at the top every time: PERFECT, more height and luck")
 		toggle(tossBox, "Skip Reward Screen", "skipReveal", "Taps to skip the pet reveal after landing (about 7 s faster per toss). New pets still show")
+		toggle(tossBox, "Tap x2 Luck Presents", "hitPresents", "Taps every present that pops up while the egg flies: each one doubles that toss's luck")
+		toggle(tossBox, "Show Turn Timer", "showTimer", "Small timer on screen: what the hub is doing and how long the lift / toss turn has left")
 		choice(tossBox, "Use Lucky Tosses", "Admin Abuse: only during Luck or 100x Luck Tosses abuse. Always: every toss while you have them", LUCKY_OPTIONS, function()
 			return STATE.luckyMode
 		end, function(option)
@@ -2413,7 +2563,7 @@ local function installHub()
 		local lines = {
 			string.format("Tosses %d (%d perfect, %d lucky, %d in Admin Abuse)", stats.tosses, stats.perfects, stats.lucky, stats.abuseTosses),
 			string.format("Strength +%s  ·  2x bubbles %d  ·  Reveals skipped %d", shortNumber(stats.strengthGained), stats.bubbles, stats.skips),
-			string.format("Bars %d  ·  Pen slots %d", stats.bars, stats.slots),
+			string.format("Luck presents %d  ·  Bars %d  ·  Pen slots %d", stats.presents, stats.bars, stats.slots),
 			string.format("Sold %d pets (+$%s)  ·  Equip best %d  ·  Claimed %d", stats.sold, shortNumber(stats.soldCash), stats.equips, stats.claimed),
 		}
 		if STATE.antiAfk == true then
@@ -2494,7 +2644,7 @@ do
 	STATE.recommended = snapshot
 end
 loadSaved()
-STATE.version = "1.1.0"
+STATE.version = "1.2.0"
 
 if running() then
 	elevate()
