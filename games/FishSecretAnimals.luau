@@ -82,6 +82,7 @@ local STATE = {
 	autoBuyLegend = false,
 	autoFrozen = false,
 	autoBuyFrozen = false,
+	frozenTimer = false,
 	frostShop = "Off",
 	frozenTime = "5 min",
 	rodSkin = "Don't change",
@@ -179,6 +180,7 @@ local FLAG_KEYS = {
 	AutoBuyLegend = "autoBuyLegend",
 	AutoFrozen = "autoFrozen",
 	AutoBuyFrozen = "autoBuyFrozen",
+	FrozenTimer = "frozenTimer",
 	WalkSpeed = "walkSpeed",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
@@ -1129,12 +1131,29 @@ local function stepSellTrip()
 	end
 	STATE.status = "Selling"
 	STATE.detail = "At the SELL stall"
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.CFrame = CFrame.new(spot + Vector3.new(0, 3.2, 0))
-	task.wait(0.6)
+	-- Right after a trip to the Sea of Legends (or back) the game can still move
+	-- you to the arrival spot: stand on the stall again before every sale, or
+	-- the game says "Walk up to the SELL stall".
+	local stand = spot + Vector3.new(0, 3.2, 0)
+	local function toStall()
+		local _, now = character()
+		if not now then
+			return false
+		end
+		if (now.Position - stand).Magnitude > 6 then
+			now.AssemblyLinearVelocity = Vector3.zero
+			now.CFrame = CFrame.new(stand)
+			task.wait(0.6)
+		end
+		return true
+	end
+	-- Buying and pen filling in the other loop can move you off the stall: they
+	-- wait while a sell trip runs.
+	fish.tripUntil = os.clock() + 30
+	toStall()
 	local sold, earned = 0, 0
 	for _, beast in ipairs(list) do
-		if not running() then
+		if not running() or not toStall() then
 			break
 		end
 		local ok, value = sellBeast(beast)
@@ -1144,6 +1163,7 @@ local function stepSellTrip()
 		end
 		task.wait(0.6)
 	end
+	fish.tripUntil = 0
 	if sold > 0 then
 		local why = fish.sellFull and "Storage full: sold " or "Sold "
 		-- The game doesn't always say what a sale paid (and Legend Sea Beasts
@@ -2253,6 +2273,51 @@ local function currentPhase()
 	return fish.phase
 end
 
+-- Frozen Depths timer: how long the Frozen turn has left, or how long until
+-- the next one (the turns go round in order: fish, train, Treasury, Frozen).
+function fish.frozenTimer()
+	if STATE.autoFrozen ~= true or not Config.Frozen or Config.FrozenOn ~= true then
+		return nil
+	end
+	local list = phaseList()
+	local at = table.find(list, fish.phase)
+	local frostAt = table.find(list, "frost")
+	if not frostAt then
+		return nil
+	end
+	local left = math.max(0, fish.phaseUntil - os.clock())
+	if #list == 1 then
+		return "now", nil
+	end
+	if fish.phase == "frost" and at then
+		return "now", left
+	end
+	if not at then
+		return "next", nil
+	end
+	local wait = left
+	local index = at
+	while true do
+		index = index % #list + 1
+		if index == frostAt then
+			break
+		end
+		wait += phaseLength(list[index])
+	end
+	return "next", wait
+end
+
+function fish.frozenTimerText()
+	local kind, seconds = fish.frozenTimer()
+	if kind == "now" then
+		return seconds and ("FROZEN DEPTHS  " .. clockText(seconds) .. " left") or "FROZEN DEPTHS  (only turn on)"
+	elseif kind == "next" then
+		return seconds and ("NEXT FROZEN DEPTHS TRIP IN  " .. clockText(seconds)) or "NEXT FROZEN DEPTHS TRIP SOON"
+	end
+	return nil
+end
+STATE.frozenTimerText = fish.frozenTimerText
+
 -- Sea of Legends (Update 5) ---------------------------------------------------
 -- World 2, entered through the rune gate (Prestige 1 or 20T Power). It has its
 -- own four seas, Legend Coins, Legend bars (Legend Level), a Legend pen and the
@@ -2816,6 +2881,78 @@ local function stepFrozen()
 	frost.stateAt = 0
 end
 
+-- On-screen Frozen Depths timer, so you can see it without opening the menu.
+do
+	local gui, label
+	local function build()
+		gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosFrozenTimer"
+		gui.ResetOnSpawn = false
+		gui.DisplayOrder = 50
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		local pill = Instance.new("Frame")
+		pill.Name = "Pill"
+		pill.Position = UDim2.new(0, 12, 0, 62)
+		pill.Size = UDim2.fromOffset(0, 30)
+		pill.AutomaticSize = Enum.AutomaticSize.X
+		pill.BackgroundColor3 = Color3.fromRGB(14, 24, 38)
+		pill.BackgroundTransparency = 0.2
+		pill.Parent = gui
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = pill
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(150, 228, 255)
+		stroke.Thickness = 1.5
+		stroke.Parent = pill
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 12)
+		pad.PaddingRight = UDim.new(0, 12)
+		pad.Parent = pill
+		label = Instance.new("TextLabel")
+		label.Name = "Text"
+		label.BackgroundTransparency = 1
+		label.Size = UDim2.new(0, 0, 1, 0)
+		label.AutomaticSize = Enum.AutomaticSize.X
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 14
+		label.TextColor3 = Color3.fromRGB(200, 240, 255)
+		label.Text = ""
+		label.Parent = pill
+		local parent = nil
+		pcall(function()
+			parent = typeof(gethui) == "function" and gethui() or nil
+		end)
+		if not pcall(function()
+			gui.Parent = parent or CoreGui
+		end) then
+			gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+		end
+	end
+	hubCleanup(function()
+		if gui then
+			gui:Destroy()
+			gui = nil
+		end
+	end)
+	task.spawn(function()
+		while running() do
+			local text = STATE.frozenTimer == true and fish.frozenTimerText() or nil
+			if text and not gui then
+				pcall(build)
+				elevate()
+			end
+			if gui then
+				gui.Enabled = text ~= nil
+				if text and label.Text ~= text then
+					label.Text = text
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
+end
+
 -- Leaves the cave when its turn is over (or for Admin Abuse / a Pirate Raid).
 local function stepLeaveFrozen(playing)
 	if not inFrozen() then
@@ -2868,6 +3005,12 @@ function STATE.frozenText()
 	end
 	local lines = {}
 	lines[#lines + 1] = inFrozen() and "You're in the Frozen Depths" or "You're not in the Frozen Depths"
+	local kind, seconds = fish.frozenTimer()
+	if kind == "now" and seconds then
+		lines[#lines + 1] = "Frozen turn: " .. clockText(seconds) .. " left"
+	elseif kind == "next" and seconds then
+		lines[#lines + 1] = "Next Frozen trip in " .. clockText(seconds)
+	end
 	local drills = Config.Frozen.Drills or {}
 	local drill = drills[tonumber(state.Drill) or 1]
 	lines[#lines + 1] = "Frost Coins " .. shortNumber(tonumber(state.Coins) or 0) .. "  ·  " .. tostring(drill and drill.Name or "Drill") .. " (" .. tostring(state.Drill or 1) .. "/" .. #drills .. ")"
@@ -4823,6 +4966,7 @@ local function installHub()
 			STATE.frozenTime = option
 			fish.phaseUntil = 0
 		end)
+		toggle(farmBox, "Show Frozen Timer", "frozenTimer", "Shows on screen how long your Frozen Depths turn has left, or how long until the next trip")
 		toggle(farmBox, "Auto Buy Frozen Upgrades", "autoBuyFrozen", "Spends Frost Coins on the next drill (deeper ice, more coins per net) and hires Ice Gramps (he nets for you, even offline). Then on the Frost Shop pick below")
 		choice(farmBox, "Frost Shop", "What Frost Coins buy once every drill and Ice Gramps are bought", FROST_SHOP_OPTIONS, function()
 			return STATE.frostShop
@@ -5173,6 +5317,7 @@ STATE.recommended = {
 	autoBuyLegend = true,
 	autoFrozen = true,
 	autoBuyFrozen = true,
+	frozenTimer = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -5181,7 +5326,7 @@ STATE.recommended = {
 	frozenTime = "5 min",
 }
 loadSaved()
-STATE.version = "1.10.1"
+STATE.version = "1.11.0"
 
 if running() then
 	elevate()
@@ -5212,6 +5357,9 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
+		while running() and os.clock() < (fish.tripUntil or 0) do
+			task.wait(0.25)
+		end
 		pcall(stepFillPen)
 		pcall(stepSellExtras)
 		pcall(stepBestRod)
