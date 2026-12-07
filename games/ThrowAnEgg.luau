@@ -861,6 +861,9 @@ end
 local CODES = { "10KLIKES", "RELEASE", "LUCKY" }
 STATE.codesUsed = STATE.codesUsed or {}
 local claims = { nextTry = 0, nextIndex = 0 }
+-- Xmas Booth (rewards for presents popped) and the Forever chest's free steps.
+claims.Presents = gameModule(Shared, "Presents")
+claims.Forever = gameModule(Shared, "Forever")
 
 local function redeemCodes(force)
 	local count = 0
@@ -926,6 +929,30 @@ local function stepClaims(force)
 			act("indexClaim", "all")
 			count += 1
 			noteActivity("Claimed Pet Index rewards")
+		end
+	end
+	local Presents = claims.Presents
+	if Presents and type(Presents.claimable) == "function" then
+		local claimed = type(d.Xmas) == "table" and type(d.Xmas.Claimed) == "table" and d.Xmas.Claimed or {}
+		for index = 1, 40 do
+			if not table.find(claimed, index) then
+				local ok, can = pcall(Presents.claimable, d, index)
+				if ok and can then
+					act("xmasClaim", index)
+					count += 1
+					noteActivity("Claimed Xmas Booth reward " .. index)
+					task.wait(0.5)
+				end
+			end
+		end
+	end
+	local Forever = claims.Forever
+	if Forever and type(Forever.claimable) == "function" and type(d.Forever) == "table" then
+		local ok, can = pcall(Forever.claimable, d.Forever, workspace:GetServerTimeNow())
+		if ok and can then
+			act("forever", "claim")
+			count += 1
+			noteActivity("Claimed a free Forever reward")
 		end
 	end
 	if STATE.autoCodes then
@@ -2441,7 +2468,7 @@ local function installHub()
 
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
-		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily quests and Pet Index rewards")
+		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily quests, Pet Index, Xmas Booth and free Forever rewards")
 		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Tries every known code once: " .. table.concat(CODES, ", "))
 		button(claimBox, "Redeem Codes Again", "Sends every known code again", "ticket", function()
 			task.spawn(function()
@@ -2744,7 +2771,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.4"
+STATE.version = "1.2.5"
 
 if running() then
 	elevate()
