@@ -829,7 +829,38 @@ local function sellPlan()
 		ids, total = collect(true)
 		loose = true
 	end
-	return { ids = ids, total = total, plan = plan, loose = loose }
+	-- Last resort: the bag is full of keepers too (Diamond and up everywhere).
+	-- Sell the cheapest 100 so tossing never stops. Favourites, the
+	-- pen, the game's best pets and HUGE / COLOSSAL / giants are never sold.
+	local cheapest = false
+	if #ids == 0 and STATE.sellMode ~= "All but the best" and bagFull() then
+		local pool = {}
+		for _, pet in ipairs(plan.pets or {}) do
+			local it = pet.it
+			if not pet.keep and not pet.line and type(it) == "table" and type(it.id) == "number" then
+				local w = tonumber(it.w) or 0
+				local big = false
+				if w > 0 then
+					local okClass, class = pcall(Config.weightClass, w)
+					local okGiant, giant = pcall(Config.giantClass, w)
+					big = not okClass or not okGiant or giant ~= nil or (class ~= nil and (class.name == "HUGE" or class.name == "COLOSSAL"))
+				end
+				if not big then
+					table.insert(pool, pet)
+				end
+			end
+		end
+		table.sort(pool, function(a, b)
+			return (tonumber(a.price) or 0) < (tonumber(b.price) or 0)
+		end)
+		local count = math.min(#pool, 100)
+		for index = 1, count do
+			table.insert(ids, pool[index].it.id)
+			total += tonumber(pool[index].price) or 0
+		end
+		cheapest = #ids > 0
+	end
+	return { ids = ids, total = total, plan = plan, loose = loose, cheapest = cheapest }
 end
 STATE.sellPlan = sellPlan
 
@@ -855,7 +886,7 @@ local function stepSell(force)
 	if sold > 0 then
 		stats.sold += sold
 		stats.soldCash += result.total
-		notify("Sold " .. sold .. " pets" .. (result.loose and " (bag was all keepers: sold plain, Gold and Frozen)" or ""), "+$" .. shortNumber(result.total))
+		notify("Sold " .. sold .. " pets" .. (result.cheapest and " (bag was full of keepers: sold the cheapest 100)" or result.loose and " (bag was all keepers: sold plain, Gold and Frozen)" or ""), "+$" .. shortNumber(result.total))
 	end
 	return sold
 end
@@ -3117,7 +3148,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.1"
+STATE.version = "1.3.2"
 
 if running() then
 	elevate()
