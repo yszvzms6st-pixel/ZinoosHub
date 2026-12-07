@@ -17,7 +17,6 @@ local GAMES = {
 	{ name = "Snipe For Animals", file = "SnipeForAnimals.luau", gameId = 10776692342 },
 	{ name = "Steal an Anime Pack", file = "StealAnAnimePack.luau", gameId = 10701622575 },
 	{ name = "Throw An Egg Into Space", file = "ThrowAnEgg.luau", gameId = 10775691788 },
-	{ name = "Draw Me!", file = "DrawMe.luau", gameId = 7628118889 },
 }
 
 local entry = nil
