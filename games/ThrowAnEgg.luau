@@ -52,6 +52,8 @@ local STATE = {
 	hitBubbles = true,
 	showTimer = true,
 	cycle = true,
+	leaderboardMode = false,
+	boardTarget = "Highest Throw",
 	benchMinutes = 5,
 	tossMinutes = 2,
 	playAbuse = true,
@@ -131,6 +133,7 @@ local FLAG_KEYS = {
 	HitBubbles = "hitBubbles",
 	ShowTimer = "showTimer",
 	Cycle = "cycle",
+	LeaderboardMode = "leaderboardMode",
 	PlayAbuse = "playAbuse",
 	BlizzardToss = "blizzardToss",
 	AutoUpgradeBench = "autoUpgradeBench",
@@ -154,8 +157,10 @@ local SELL_OPTIONS = { "Junk only", "All but the best", "Off" }
 local MINUTE_OPTIONS = { "1", "2", "3", "5", "10", "15", "30" }
 local SPEED_OPTIONS = { "16", "24", "32", "50", "75", "100" }
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
+local BOARD_OPTIONS = { "Highest Throw", "Cash Per Second", "Luckiest Catch" }
 local CHOICES = {
 	LuckyMode = { key = "luckyMode", options = LUCKY_OPTIONS },
+	BoardTarget = { key = "boardTarget", options = BOARD_OPTIONS },
 	SellMode = { key = "sellMode", options = SELL_OPTIONS },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	WindTheme = { key = "windTheme" },
@@ -230,6 +235,14 @@ STATE.writeConfig = saveConfig
 local stats = { tosses = 0, perfects = 0, lucky = 0, skips = 0, bubbles = 0, presents = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, sold = 0, soldCash = 0, claimed = 0, best = 0, abuseTosses = 0 }
 STATE.stats = stats
 STATE.activity = {}
+
+-- Leaderboard Mode: plays to climb one of the game's 3 boards.
+local function boardOn(target)
+	return STATE.leaderboardMode == true and (target == nil or STATE.boardTarget == target)
+end
+local function wantPerfect()
+	return STATE.perfectToss == true or boardOn()
+end
 local function noteActivity(text)
 	if STATE.activity[#STATE.activity] == text then
 		return
@@ -496,7 +509,7 @@ function toss.tapMeter(openedAt)
 	if not view then
 		return
 	end
-	if view.locked or (STATE.perfectToss ~= true and os.clock() - openedAt >= 0.9) then
+	if view.locked or (not wantPerfect() and os.clock() - openedAt >= 0.9) then
 		pcall(view.stopNow)
 	end
 end
@@ -540,9 +553,41 @@ local function wantLucky()
 	return false
 end
 
+-- The server only lets you lift while you stand at your own bench (the Curl in
+-- your plot), so Auto Lift did nothing when you were somewhere else.
+local function ownBench()
+	local map = workspace:FindFirstChild("Map")
+	local plots = map and map:FindFirstChild("Plots")
+	if not plots then
+		return nil
+	end
+	for _, plot in ipairs(plots:GetChildren()) do
+		if plot:GetAttribute("Owner") == LocalPlayer.UserId then
+			return plot:FindFirstChild("Curl")
+		end
+	end
+	return nil
+end
+local function goToBench()
+	local bench = ownBench()
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not (bench and root) then
+		return
+	end
+	local ok, pivot = pcall(bench.GetPivot, bench)
+	if ok and (pivot.Position - root.Position).Magnitude > 15 then
+		pcall(character.PivotTo, character, CFrame.new(pivot.Position + Vector3.new(0, 3, 0)))
+		task.wait(0.5)
+	end
+end
+
 local function setBench(on)
 	if benching() == on then
 		return true
+	end
+	if on then
+		goToBench()
 	end
 	act("bench", on)
 	return waitFor(function()
@@ -595,7 +640,7 @@ local function tossOnce()
 		STATE.detail = "The game isn't ready to toss yet"
 		return false
 	end
-	GameState.autoPerfect = STATE.perfectToss == true or nil
+	GameState.autoPerfect = wantPerfect() or nil
 	local before = tonumber(d.Tosses) or 0
 	local bestBefore = tonumber(d.Best) or 0
 	local okBegin, began = pcall(Toss.begin)
@@ -640,7 +685,7 @@ local function tossOnce()
 	if (tonumber(now.Tosses) or 0) > before then
 		toss.fails = 0
 		stats.tosses += 1
-		if STATE.perfectToss then
+		if wantPerfect() then
 			stats.perfects += 1
 		end
 		if usedLucky then
@@ -875,7 +920,7 @@ local function stepShop()
 		end
 	end
 	-- Equip Best when a pet in the bag beats one in the pen.
-	if STATE.autoEquipBest and os.clock() >= shop.nextEquip then
+	if (STATE.autoEquipBest or boardOn("Cash Per Second")) and os.clock() >= shop.nextEquip then
 		shop.nextEquip = os.clock() + 30
 		local result = sellPlan()
 		local better = false
@@ -1012,7 +1057,171 @@ end
 
 -- What to do right now: toss, bench or nothing ----------------------------------
 
-local plan = { phase = "toss", phaseEnds = 0 }
+local plan: { [string]: any } = { phase = "toss", phaseEnds = 0, recordTried = 0, liftStart = nil, liftStallUntil = 0 }
+
+-- The game's 3 boards. ReplicatedStorage.Leaderboards.<key> = JSON top 10
+-- ({name, id, value}); the BoardYou attribute = JSON {{key, rank, value}, ...}
+-- (rank 101 = not in the top 100).
+local Fmt = gameModule(Shared, "Fmt")
+local BOARDS = {
+	{ key = "Throw", name = "Highest Throw" },
+	{ key = "Money", name = "Cash Per Second", prefix = "$", suffix = "/s" },
+	{ key = "Luck", name = "Luckiest Catch", prefix = "1 in " },
+}
+-- Same number style as the boards in the game.
+local function boardNumber(board, value)
+	value = tonumber(value) or 0
+	local fn = Fmt and (board.key == "Throw" and Fmt.mShort or Fmt.n)
+	local text
+	if type(fn) == "function" then
+		local ok, out = pcall(fn, value)
+		if ok and type(out) == "string" then
+			text = out
+		end
+	end
+	if not text then
+		text = shortNumber(value) .. (board.key == "Throw" and " m" or "")
+	end
+	return (board.prefix or "") .. text .. (board.suffix or "")
+end
+local function boardRead()
+	local you = {}
+	local okYou, list = pcall(HttpService.JSONDecode, HttpService, LocalPlayer:GetAttribute("BoardYou") or "")
+	if okYou and type(list) == "table" then
+		for _, entry in ipairs(list) do
+			if type(entry) == "table" and type(entry[1]) == "string" then
+				you[entry[1]] = { rank = tonumber(entry[2]) or 0, value = tonumber(entry[3]) or 0 }
+			end
+		end
+	end
+	local folder = ReplicatedStorage:FindFirstChild("Leaderboards")
+	local result = {}
+	for _, board in ipairs(BOARDS) do
+		local top = {}
+		local holder = folder and folder:FindFirstChild(board.key)
+		if holder and type(holder.Value) == "string" then
+			local ok, decoded = pcall(HttpService.JSONDecode, HttpService, holder.Value)
+			if ok and type(decoded) == "table" then
+				top = decoded
+			end
+		end
+		result[board.key] = { board = board, top = top, you = you[board.key] or { rank = 0, value = 0 } }
+	end
+	return result
+end
+STATE.boardRead = boardRead
+-- One readable block per board: your rank, how far off the next goal is, and #1.
+local function boardText()
+	local all = boardRead()
+	local blocks = {}
+	for _, board in ipairs(BOARDS) do
+		local entry = all[board.key]
+		local top, rank, mine = entry.top, entry.you.rank, entry.you.value
+		local rankText = rank <= 0 and "not ranked yet" or (rank > 100 and "#100+" or ("#" .. rank))
+		local lines = { board.name .. (boardOn(board.name) and "  (climbing)" or "") .. ": " .. rankText .. " · you " .. boardNumber(board, mine) }
+		local goal, goalName
+		if rank > 1 and rank <= #top then
+			goal, goalName = top[rank - 1], "pass #" .. (rank - 1) .. " " .. tostring(top[rank - 1].name)
+		elseif #top > 0 and (rank <= 0 or rank > #top) then
+			goal, goalName = top[#top], "get into the top " .. #top
+		end
+		if goal and tonumber(goal.value) then
+			local need = tonumber(goal.value)
+			local times = mine > 0 and need / mine or 0
+			lines[#lines + 1] = "To " .. goalName .. ": " .. boardNumber(board, need) .. (times > 1 and (" (x" .. shortNumber(times) .. " yours)") or "")
+		elseif rank == 1 then
+			lines[#lines + 1] = "You're #1!"
+		end
+		local first = top[1]
+		if type(first) == "table" and rank ~= 1 then
+			lines[#lines + 1] = "#1 " .. tostring(first.name) .. " · " .. boardNumber(board, first.value)
+		end
+		blocks[#blocks + 1] = table.concat(lines, "\n")
+	end
+	return table.concat(blocks, "\n\n")
+end
+STATE.boardText = boardText
+
+-- Highest Throw: a toss only counts when it beats your best, so lift and toss
+-- once each time a PERFECT toss would set a new record.
+local function recordHeight(d)
+	if not (Config and type(Config.tossHeight) == "function") then
+		return nil
+	end
+	local source = d
+	if type(Config.powered) == "function" then
+		local okPowered, powered = pcall(Config.powered, d)
+		if okPowered and type(powered) == "table" then
+			source = powered
+		end
+	end
+	local ok, height = pcall(Config.tossHeight, source, 1)
+	return ok and tonumber(height) or nil
+end
+local function recordReady(d)
+	local height = recordHeight(d)
+	if not height then
+		return false, nil
+	end
+	local best = math.max(tonumber(d.Best) or 0, plan.recordTried)
+	return height > best * 1.000001, height
+end
+STATE.recordReady = function()
+	local d = data()
+	if not d then
+		return nil
+	end
+	return recordReady(d)
+end
+
+-- When lifting can't raise your toss any more: tosses are capped at the top
+-- arena (Config.ARENA_CAP), and at the last bars a lift adds too little to
+-- change Strength at all. Then Highest Throw tosses for luck until it can climb.
+local function liftHelps(d)
+	if not (Config and type(Config.tossHeight) == "function") then
+		return true
+	end
+	local copy = table.clone(d)
+	copy.Strength = (tonumber(d.Strength) or 0) * 10
+	local okNow, now = pcall(Config.tossHeight, d, 1)
+	local okMore, more = pcall(Config.tossHeight, copy, 1)
+	if not (okNow and okMore and tonumber(now) and tonumber(more)) then
+		return true
+	end
+	return more > now * 1.0001
+end
+local function maxLift(d)
+	if Config and type(Config.benchTier) == "function" and type(Config.Benches) == "table" then
+		local ok, tier = pcall(Config.benchTier, d)
+		return ok and tonumber(tier) ~= nil and tier >= #Config.Benches
+	end
+	return false
+end
+local function throwStuck(d)
+	if maxLift(d) then
+		return "you're max lift"
+	end
+	if not liftHelps(d) then
+		return "your toss is at the top arena's cap (new arena Sun 13 Dec)"
+	end
+	local strengthNow = tonumber(d.Strength) or 0
+	if benching() then
+		if not plan.liftStart then
+			plan.liftStart = { at = os.clock(), strength = strengthNow }
+		elseif os.clock() - plan.liftStart.at >= 90 then
+			if strengthNow <= plan.liftStart.strength then
+				plan.liftStallUntil = os.clock() + 900
+			end
+			plan.liftStart = nil
+		end
+	else
+		plan.liftStart = nil
+	end
+	if os.clock() < (plan.liftStallUntil or 0) then
+		return "lifting isn't adding Strength right now"
+	end
+	return nil
+end
 
 local function decideMode()
 	local d = data()
@@ -1020,7 +1229,9 @@ local function decideMode()
 		return "idle", "Waiting for your save to load"
 	end
 	-- Lift & Toss Cycle does both on its own, even with Auto Toss / Auto Lift off.
-	local cycling = STATE.cycle == true
+	-- Leaderboard Mode does too.
+	local board = STATE.leaderboardMode == true
+	local cycling = STATE.cycle == true or board
 	local canToss = (STATE.autoToss == true or cycling) and os.clock() >= toss.pauseUntil
 	local canBench = STATE.autoBench == true or cycling
 	if canToss and bagFull() then
@@ -1036,20 +1247,41 @@ local function decideMode()
 			end
 		end
 	end
-	if STATE.blizzardToss and canToss and blizzard() == true then
+	if STATE.blizzardToss and canToss and blizzard() == true and not boardOn("Highest Throw") then
 		return "toss", "Blizzard (frozen pets)"
 	end
-	if canToss and canBench and STATE.cycle then
+	if boardOn("Highest Throw") then
+		local ready, height = recordReady(d)
+		if ready and canToss then
+			return "toss", "Leaderboard: new best toss ready (" .. boardNumber(BOARDS[1], height) .. ")"
+		end
+		local stuck = throwStuck(d)
+		if stuck and canToss then
+			return "toss", "Leaderboard: " .. stuck .. ", tossing for luck meanwhile"
+		end
+		return "bench", "Leaderboard: lifting for a higher toss (best " .. boardNumber(BOARDS[1], d.Best) .. ")"
+	end
+	if boardOn("Luckiest Catch") then
+		if canToss then
+			return "toss", "Leaderboard: tossing for a luckier catch"
+		end
+		return "bench", "Leaderboard: bag full, lifting until it's sold"
+	end
+	if boardOn("Cash Per Second") and canToss and maxLift(d) then
+		return "toss", "Leaderboard: tossing for better pets (you're max lift)"
+	end
+	if canToss and canBench and cycling then
 		if os.clock() >= plan.phaseEnds then
 			plan.phase = plan.phase == "toss" and "bench" or "toss"
 			local minutes = plan.phase == "toss" and STATE.tossMinutes or STATE.benchMinutes
 			plan.phaseEnds = os.clock() + math.max(1, tonumber(minutes) or 1) * 60
 		end
 		local left = clockText(plan.phaseEnds - os.clock())
+		local tag = board and "Leaderboard: " or ""
 		if plan.phase == "toss" then
-			return "toss", "Toss turn · " .. left .. " left"
+			return "toss", tag .. "Toss turn · " .. left .. " left"
 		end
-		return "bench", "Lift turn · " .. left .. " left"
+		return "bench", tag .. "Lift turn · " .. left .. " left"
 	end
 	if canToss then
 		return "toss", "Tossing"
@@ -1073,7 +1305,21 @@ local function stepMain()
 	if mode == "toss" then
 		STATE.status = "Tossing"
 		STATE.detail = why
+		local recordTry = boardOn("Highest Throw") and data()
+		local recordAim = recordTry and select(2, recordReady(recordTry)) or nil
+		local bestBefore = recordTry and tonumber(recordTry.Best) or 0
 		local tossed = tossOnce()
+		if tossed and recordAim then
+			local now = data() or {}
+			local bestNow = tonumber(now.Best) or 0
+			if bestNow > bestBefore then
+				notify("New best toss", boardNumber(BOARDS[1], bestNow))
+			else
+				-- The toss landed lower than the game's own PERFECT number (it
+				-- happens): don't toss again until Strength beats it.
+				plan.recordTried = math.max(plan.recordTried, recordAim)
+			end
+		end
 		-- Shop between tosses (the shop loop waits while a toss is in the air).
 		pcall(stepShop)
 		elevate()
@@ -2165,7 +2411,9 @@ local function installHub()
 			task.spawn(STATE.claimNow)
 		elseif (key == "autoBench" or key == "cycle") and not on and benching() then
 			task.spawn(setBench, false)
-		elseif key == "cycle" then
+		elseif key == "leaderboardMode" and not on and benching() and not (STATE.autoBench or STATE.cycle) then
+			task.spawn(setBench, false)
+		elseif key == "cycle" or key == "leaderboardMode" then
 			plan.phaseEnds = 0
 		end
 		elevate()
@@ -2368,6 +2616,7 @@ local function installHub()
 
 	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
 	local farmTab = Window:Tab({ Title = "Farming", Icon = "egg" })
+	local boardTab = Window:Tab({ Title = "Leaderboard", Icon = "trophy" })
 	local abuseTab = Window:Tab({ Title = "Admin Abuse", Icon = "zap" })
 	local upgradeTab = Window:Tab({ Title = "Upgrades", Icon = "dumbbell" })
 	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
@@ -2486,6 +2735,21 @@ local function installHub()
 				end)
 			end)
 		end)
+	end
+
+	local boardInfo, boardModeInfo
+	do
+		local modeBox = section(boardTab, "Leaderboard Mode", "trophy")
+		toggle(modeBox, "Leaderboard Mode", "leaderboardMode", "Plays to climb the board you pick below. Takes over from Lift & Toss Cycle while it's on (Admin Abuse still comes first)")
+		choice(modeBox, "Climb", "Highest Throw: lifts and tosses a PERFECT only when it beats your best. Cash Per Second: lift & toss turns, keeps your best pets in the pen. Luckiest Catch: tosses non-stop with PERFECT", BOARD_OPTIONS, function()
+			return STATE.boardTarget
+		end, function(option)
+			STATE.boardTarget = option
+			plan.phaseEnds = 0
+		end)
+		boardModeInfo = info(modeBox, "Doing", "Checking...")
+		local liveBox = section(boardTab, "Your Ranks", "list-ordered")
+		boardInfo = info(liveBox, "Live", "Loading the boards...")
 	end
 
 	local abuseInfo, blizzardInfo
@@ -2706,6 +2970,19 @@ local function installHub()
 		end
 		setInfo(abuseInfo, table.concat(abuseLines, "\n"))
 		setInfo(blizzardInfo, STATE.blizzardText() .. (storm and STATE.blizzardToss and "\nTossing for frozen pets" or ""))
+		setInfo(boardInfo, boardText())
+		if STATE.leaderboardMode then
+			local modeLines = { "Climbing " .. tostring(STATE.boardTarget), tostring(STATE.detail ~= "" and STATE.detail or STATE.status) }
+			if STATE.boardTarget == "Highest Throw" then
+				local height = recordHeight(d)
+				if height then
+					modeLines[#modeLines + 1] = "PERFECT toss now " .. boardNumber(BOARDS[1], height) .. " · your best " .. boardNumber(BOARDS[1], d.Best)
+				end
+			end
+			setInfo(boardModeInfo, table.concat(modeLines, "\n"))
+		else
+			setInfo(boardModeInfo, "Off")
+		end
 		local bar = STATE.nextBar()
 		local slotText = ""
 		local slots = tonumber(d.Slots) or 0
@@ -2816,7 +3093,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.6"
+STATE.version = "1.3.0"
 
 if running() then
 	elevate()
