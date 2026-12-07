@@ -730,21 +730,59 @@ local function sellPlan()
 	if not ok or type(plan) ~= "table" then
 		return nil
 	end
-	local ids, total = {}, 0
-	for _, pet in ipairs(plan.pets or {}) do
-		if not pet.keep and not pet.line and type(pet.it) == "table" and type(pet.it.id) == "number" then
-			local special = false
-			if STATE.sellMode ~= "All but the best" then
-				local okSpecial, isSpecial = pcall(SellPlan.special, pet.it)
-				special = not okSpecial or isSpecial == true
-			end
-			if not special then
-				table.insert(ids, pet.it.id)
-				total += tonumber(pet.price) or 0
+	-- Loose junk: once nearly every pet counts as special (late game: Gold/Diamond/
+	-- Frozen mutations everywhere and every pet is 1 in 50+), keep only HUGE /
+	-- COLOSSAL / giants and mutations x3 and up (Diamond, Frozen Gold, Rainbow,
+	-- Dark Matter...). Otherwise a full bag would stop tossing for good.
+	local function keeper(it)
+		local mut = tonumber(it.m) or 0
+		if mut > 0 then
+			local def = type(Config.Mutations) == "table" and Config.Mutations[mut]
+			if type(def) ~= "table" or (tonumber(def.mult) or 99) >= 3 then
+				return true
 			end
 		end
+		local w = tonumber(it.w) or 0
+		if w > 0 then
+			local okClass, class = pcall(Config.weightClass, w)
+			if not okClass or (class and (class.name == "HUGE" or class.name == "COLOSSAL")) then
+				return true
+			end
+			local okGiant, giant = pcall(Config.giantClass, w)
+			if not okGiant or giant ~= nil then
+				return true
+			end
+		end
+		return false
 	end
-	return { ids = ids, total = total, plan = plan }
+	local function collect(loose)
+		local ids, total = {}, 0
+		for _, pet in ipairs(plan.pets or {}) do
+			if not pet.keep and not pet.line and type(pet.it) == "table" and type(pet.it.id) == "number" then
+				local special = false
+				if STATE.sellMode ~= "All but the best" then
+					if loose then
+						special = keeper(pet.it)
+					else
+						local okSpecial, isSpecial = pcall(SellPlan.special, pet.it)
+						special = not okSpecial or isSpecial == true
+					end
+				end
+				if not special then
+					table.insert(ids, pet.it.id)
+					total += tonumber(pet.price) or 0
+				end
+			end
+		end
+		return ids, total
+	end
+	local ids, total = collect(false)
+	local loose = false
+	if #ids == 0 and STATE.sellMode ~= "All but the best" and bagFull() then
+		ids, total = collect(true)
+		loose = true
+	end
+	return { ids = ids, total = total, plan = plan, loose = loose }
 end
 STATE.sellPlan = sellPlan
 
@@ -770,7 +808,7 @@ local function stepSell(force)
 	if sold > 0 then
 		stats.sold += sold
 		stats.soldCash += result.total
-		notify("Sold " .. sold .. " pets", "+$" .. shortNumber(result.total))
+		notify("Sold " .. sold .. " pets" .. (result.loose and " (bag was all keepers: sold plain, Gold and Frozen)" or ""), "+$" .. shortNumber(result.total))
 	end
 	return sold
 end
@@ -915,14 +953,21 @@ local function stepClaims(force)
 			end
 		end
 	end
-	if Config and type(Config.indexClaimable) == "function" and (force or os.clock() >= claims.nextIndex) then
+	if Config and (force or os.clock() >= claims.nextIndex) then
 		claims.nextIndex = os.clock() + 60
+		-- Config.indexWaiting = the number on the game's Index button (pets and
+		-- finished arena collections). indexClaimable takes the Config.Pets key.
 		local any = false
-		for name in pairs(type(d.Index) == "table" and d.Index or {}) do
-			local ok, can = pcall(Config.indexClaimable, d, name)
-			if ok and can then
-				any = true
-				break
+		if type(Config.indexWaiting) == "function" then
+			local ok, waiting = pcall(Config.indexWaiting, d)
+			any = ok and (tonumber(waiting) or 0) > 0
+		elseif type(Config.indexClaimable) == "function" and type(Config.Pets) == "table" then
+			for key in pairs(Config.Pets) do
+				local ok, can = pcall(Config.indexClaimable, d, key)
+				if ok and can then
+					any = true
+					break
+				end
 			end
 		end
 		if any then
@@ -2425,7 +2470,7 @@ local function installHub()
 		end)
 
 		local bagBox = section(farmTab, "Bag", "backpack")
-		choice(bagBox, "Sell When Bag Is Full", "Junk only: keeps favourites, your pen, your best pets and anything special (mutations, HUGE, rare). All but the best: the game's own Sell button", SELL_OPTIONS, function()
+		choice(bagBox, "Sell When Bag Is Full", "Junk only: keeps favourites, your pen, your best pets and anything special (mutations, HUGE, rare). If the whole bag is special, it sells plain pets and Gold / Frozen ones, and keeps HUGE, giants and Diamond or better. All but the best: the game's own Sell button", SELL_OPTIONS, function()
 			return STATE.sellMode
 		end, function(option)
 			STATE.sellMode = option
@@ -2771,7 +2816,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.5"
+STATE.version = "1.2.6"
 
 if running() then
 	elevate()
