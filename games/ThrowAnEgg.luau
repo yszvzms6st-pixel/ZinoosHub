@@ -64,6 +64,7 @@ local STATE = {
 	autoEquipTrail = true,
 	sellMode = "Junk only",
 	autoClaim = true,
+	autoHatch = true,
 	autoCodes = true,
 	walkSpeed = false,
 	speed = 32,
@@ -142,6 +143,7 @@ local FLAG_KEYS = {
 	AutoEquipBest = "autoEquipBest",
 	AutoEquipTrail = "autoEquipTrail",
 	AutoClaim = "autoClaim",
+	AutoHatch = "autoHatch",
 	AutoCodes = "autoCodes",
 	WalkSpeed = "walkSpeed",
 	AntiAfk = "antiAfk",
@@ -234,7 +236,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { tosses = 0, perfects = 0, lucky = 0, skips = 0, bubbles = 0, presents = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, trails = 0, sold = 0, soldCash = 0, claimed = 0, best = 0, abuseTosses = 0 }
+local stats = { tosses = 0, perfects = 0, lucky = 0, skips = 0, bubbles = 0, presents = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, trails = 0, sold = 0, soldCash = 0, claimed = 0, hatched = 0, best = 0, abuseTosses = 0 }
 STATE.stats = stats
 STATE.activity = {}
 
@@ -557,7 +559,7 @@ end
 
 -- The server only lets you lift while you stand at your own bench (the Curl in
 -- your plot), so Auto Lift did nothing when you were somewhere else.
-local function ownBench()
+local function myPlot()
 	local map = workspace:FindFirstChild("Map")
 	local plots = map and map:FindFirstChild("Plots")
 	if not plots then
@@ -565,10 +567,14 @@ local function ownBench()
 	end
 	for _, plot in ipairs(plots:GetChildren()) do
 		if plot:GetAttribute("Owner") == LocalPlayer.UserId then
-			return plot:FindFirstChild("Curl")
+			return plot
 		end
 	end
 	return nil
+end
+local function ownBench()
+	local plot = myPlot()
+	return plot and plot:FindFirstChild("Curl")
 end
 local function goToBench()
 	local bench = ownBench()
@@ -1001,6 +1007,40 @@ local claims = { nextTry = 0, nextIndex = 0 }
 -- Xmas Booth (rewards for presents popped) and the Forever chest's free steps.
 claims.Presents = gameModule(Shared, "Presents")
 claims.Forever = gameModule(Shared, "Forever")
+-- Playtime gifts: the server sets GiftT0 (start time) and GiftGot (bitmask of
+-- claimed gifts) on the player while the event is on; PlayGifts.ready lists them.
+claims.PlayGifts = gameModule(Shared, "PlayGifts")
+claims.nextHatch = 0
+claims.nextOffline = 0
+
+-- Pen eggs: a Slots child with State "egg" hatches once its ReadyAt has passed.
+local function stepHatch(force)
+	if not force and (STATE.autoHatch ~= true or os.clock() < claims.nextHatch) then
+		return 0
+	end
+	claims.nextHatch = os.clock() + 5
+	local plot = myPlot()
+	local slots = plot and plot:FindFirstChild("Slots")
+	if not slots then
+		return 0
+	end
+	local now = workspace:GetServerTimeNow()
+	local count = 0
+	for _, slot in ipairs(slots:GetChildren()) do
+		local n = tonumber(string.match(slot.Name, "%d+"))
+		local readyAt = slot:GetAttribute("ReadyAt")
+		if n and slot:GetAttribute("State") == "egg" and not slot:GetAttribute("ToBag") and type(readyAt) == "number" and readyAt <= now then
+			act("hatch", n)
+			count += 1
+			task.wait(0.2)
+		end
+	end
+	if count > 0 then
+		stats.hatched += count
+		noteActivity("Hatched " .. count .. " pen egg" .. (count == 1 and "" or "s"))
+	end
+	return count
+end
 
 local function redeemCodes(force)
 	local count = 0
@@ -1099,6 +1139,25 @@ local function stepClaims(force)
 			noteActivity("Claimed a free Forever reward")
 		end
 	end
+	local PlayGifts = claims.PlayGifts
+	local giftStart = LocalPlayer:GetAttribute("GiftT0")
+	if PlayGifts and type(PlayGifts.ready) == "function" and type(giftStart) == "number" then
+		local elapsed = math.max(0, workspace:GetServerTimeNow() - giftStart)
+		local got = tonumber(LocalPlayer:GetAttribute("GiftGot")) or 0
+		local ok, ready = pcall(PlayGifts.ready, elapsed, got)
+		if ok and type(ready) == "table" and #ready > 0 then
+			act("playGift", "all")
+			count += #ready
+			noteActivity("Claimed " .. #ready .. " playtime gift" .. (#ready == 1 and "" or "s"))
+		end
+	end
+	-- Offline cash: the free claim only (the x10 is a Robux product).
+	if (tonumber(d.Offline) or 0) > 0 and (force or os.clock() >= claims.nextOffline) then
+		claims.nextOffline = os.clock() + 30
+		act("offline", "claim")
+		count += 1
+		noteActivity("Claimed offline cash ($" .. shortNumber(d.Offline) .. ")")
+	end
 	if STATE.autoCodes then
 		count += redeemCodes(false)
 	end
@@ -1106,7 +1165,7 @@ local function stepClaims(force)
 	return count
 end
 STATE.claimNow = function()
-	return stepClaims(true)
+	return stepClaims(true) + stepHatch(true)
 end
 
 -- What to do right now: toss, bench or nothing ----------------------------------
@@ -2732,7 +2791,7 @@ local function installHub()
 		syncToggle("autoToss")
 		notify(on and "Tossing started" or "Tossing stopped", "")
 	end)
-	button(homeTab, "Claim Now", "Daily reward, Advent Calendar, daily quests, Pet Index and codes", "gift", function()
+	button(homeTab, "Claim Now", "Daily reward, Advent Calendar, daily quests, Pet Index, playtime gifts, offline cash, ready pen eggs and codes", "gift", function()
 		task.spawn(function()
 			local count = STATE.claimNow()
 			notify(count > 0 and ("Claimed " .. count) or "Nothing ready", "")
@@ -2832,7 +2891,8 @@ local function installHub()
 
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
-		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily quests, Pet Index, Xmas Booth and free Forever rewards")
+		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily quests, Pet Index, Xmas Booth, free Forever rewards, playtime gifts and offline cash")
+		toggle(claimBox, "Auto Hatch Pen Eggs", "autoHatch", "Hatches eggs in your pen as soon as they are ready")
 		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Tries every known code once: " .. table.concat(CODES, ", "))
 		button(claimBox, "Redeem Codes Again", "Sends every known code again", "ticket", function()
 			task.spawn(function()
@@ -3001,7 +3061,7 @@ local function installHub()
 			string.format("Tosses %d (%d perfect, %d lucky, %d in Admin Abuse)", stats.tosses, stats.perfects, stats.lucky, stats.abuseTosses),
 			string.format("Strength +%s  ·  2x bubbles %d  ·  Reveals skipped %d", shortNumber(stats.strengthGained), stats.bubbles, stats.skips),
 			string.format("Luck presents %d  ·  Bars %d  ·  Pen slots %d", stats.presents, stats.bars, stats.slots),
-			string.format("Sold %d pets (+$%s)  ·  Equip best %d  ·  Claimed %d", stats.sold, shortNumber(stats.soldCash), stats.equips, stats.claimed),
+			string.format("Sold %d pets (+$%s)  ·  Equip best %d  ·  Claimed %d  ·  Hatched %d", stats.sold, shortNumber(stats.soldCash), stats.equips, stats.claimed, stats.hatched),
 		}
 		if STATE.antiAfk == true then
 			lines[#lines + 1] = STATE.antiAfkOperational == true and "Anti AFK active" or "Anti AFK waiting for idle"
@@ -3148,7 +3208,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.2"
+STATE.version = "1.3.3"
 
 if running() then
 	elevate()
@@ -3185,6 +3245,7 @@ task.spawn(function()
 		pcall(stepShop)
 		pcall(stepSell)
 		pcall(stepClaims)
+		pcall(stepHatch)
 		elevate()
 		task.wait(2)
 	end
