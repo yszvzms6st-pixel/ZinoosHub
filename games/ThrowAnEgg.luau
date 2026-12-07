@@ -61,6 +61,7 @@ local STATE = {
 	autoUpgradeBench = true,
 	autoUnlockSlots = true,
 	autoEquipBest = true,
+	autoEquipTrail = true,
 	sellMode = "Junk only",
 	autoClaim = true,
 	autoCodes = true,
@@ -139,6 +140,7 @@ local FLAG_KEYS = {
 	AutoUpgradeBench = "autoUpgradeBench",
 	AutoUnlockSlots = "autoUnlockSlots",
 	AutoEquipBest = "autoEquipBest",
+	AutoEquipTrail = "autoEquipTrail",
 	AutoClaim = "autoClaim",
 	AutoCodes = "autoCodes",
 	WalkSpeed = "walkSpeed",
@@ -232,7 +234,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { tosses = 0, perfects = 0, lucky = 0, skips = 0, bubbles = 0, presents = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, sold = 0, soldCash = 0, claimed = 0, best = 0, abuseTosses = 0 }
+local stats = { tosses = 0, perfects = 0, lucky = 0, skips = 0, bubbles = 0, presents = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, trails = 0, sold = 0, soldCash = 0, claimed = 0, best = 0, abuseTosses = 0 }
 STATE.stats = stats
 STATE.activity = {}
 
@@ -863,7 +865,8 @@ end
 
 -- Shop: bench bars, pen slots, equip best ---------------------------------------
 
-local shop = { nextBench = 0, nextSlot = 0, nextEquip = 0, lastText = "" }
+local shop = { nextBench = 0, nextSlot = 0, nextEquip = 0, nextTrail = 0, lastText = "" }
+local Trails = gameModule(Shared, "Trails")
 
 local function nextBar()
 	local d = data()
@@ -935,6 +938,26 @@ local function stepShop()
 			stats.equips += 1
 			noteActivity("Put your best pets in the pen")
 			shop.nextEquip = os.clock() + 90
+		end
+	end
+	-- Best trail: the owned trail with the biggest x Strength. The game's trail
+	-- button takes off the one you're wearing, so only send it for a different
+	-- trail, and only for one you own (on a trail you don't own it buys it).
+	if STATE.autoEquipTrail and Trails and os.clock() >= shop.nextTrail then
+		shop.nextTrail = os.clock() + 15
+		local best, bestMult = nil, 0
+		for _, trail in ipairs(type(Trails.List) == "table" and Trails.List or {}) do
+			local okOwn, owns = pcall(Trails.owns, d, trail.id)
+			local mult = tonumber(trail.mult) or 0
+			if okOwn and owns and mult > bestMult then
+				best, bestMult = trail, mult
+			end
+		end
+		if best and d.Trail ~= best.id then
+			act("trail", { id = best.id })
+			stats.trails += 1
+			noteActivity("Put on your best trail: " .. tostring(best.name) .. " (x" .. shortNumber(bestMult) .. ")")
+			shop.nextTrail = os.clock() + 30
 		end
 	end
 end
@@ -2772,6 +2795,7 @@ local function installHub()
 		toggle(benchBox, "Auto Buy Bars", "autoUpgradeBench", "Buys the next bench bar as soon as you have the cash (more Strength per lift)")
 		toggle(benchBox, "Auto Buy Pen Slots", "autoUnlockSlots", "Buys pen slots with cash. Robux-only slots are never touched")
 		toggle(benchBox, "Auto Equip Best", "autoEquipBest", "Puts your best pets in the pen when you get a better one")
+		toggle(benchBox, "Auto Equip Best Trail", "autoEquipTrail", "Wears your best trail (biggest x Strength) and puts it back on if it comes off. Only trails you own, never buys one")
 		upgradeInfo = info(benchBox, "Next", "Checking...")
 	end
 
@@ -3093,7 +3117,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.0"
+STATE.version = "1.3.1"
 
 if running() then
 	elevate()
