@@ -79,6 +79,7 @@ local STATE = {
 	autoSecretBoss = true,
 	autoCraftMythic = true,
 	autoSalvage = true,
+	autoSalvageEpic = true,
 	autoUpgradeGear = false,
 	antiAfk = true,
 	autoReconnect = false,
@@ -166,6 +167,7 @@ local FLAG_KEYS = {
 	AutoSecretBoss = "autoSecretBoss",
 	AutoCraftMythic = "autoCraftMythic",
 	AutoSalvage = "autoSalvage",
+	AutoSalvageEpic = "autoSalvageEpic",
 	AutoUpgradeGear = "autoUpgradeGear",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
@@ -2481,6 +2483,53 @@ local function stepGear()
 				end
 			end
 		end
+		-- A full bag throws away new drops and stops Legendary crafts. At 90
+		-- it turns Epics you don't wear into ore (spare copies of the same
+		-- piece first) until the bag is back to 75.
+		local cap = tonumber(Meta.GearCap) or 100
+		local count = gearCount(d)
+		if STATE.autoSalvageEpic == true and count >= cap - 10 then
+			local worn = wornSet(d)
+			local spares, singles, seen = {}, {}, {}
+			local ids = {}
+			for id, piece in pairs(d.gear) do
+				if tonumber(piece.r) == 3 and not worn[id] and not piece.lk and (tonumber(piece.l) or 0) == 0 then
+					table.insert(ids, id)
+				end
+			end
+			table.sort(ids)
+			for _, id in ipairs(ids) do
+				local kind = tostring(d.gear[id].t)
+				if seen[kind] then
+					table.insert(spares, id)
+				else
+					seen[kind] = true
+					table.insert(singles, id)
+				end
+			end
+			local need = count - (cap - 25)
+			local list = {}
+			for _, group in ipairs({ spares, singles }) do
+				for _, id in ipairs(group) do
+					if #list >= need then
+						break
+					end
+					table.insert(list, id)
+				end
+			end
+			if #list > 0 then
+				local reply = invoke("Gear", "salvagemany", list)
+				if type(reply) == "table" and reply.ok then
+					for _, id in ipairs(list) do
+						d.gear[id] = nil
+					end
+					gear.salvaged += #list
+					noteActivity("Bag was full: salvaged " .. #list .. " unworn Epic gear for ore")
+				else
+					noteActivity("Epic salvage refused: " .. replyText(reply))
+				end
+			end
+		end
 	end
 	-- Crafting only costs story map fragments: 150 makes a Legendary. It picks
 	-- the Legendary from that map you own the fewest copies of.
@@ -3919,6 +3968,7 @@ local function installHub()
 		local gearBox = section(extrasTab, "Gear", "sword")
 		toggle(gearBox, "Auto Equip Best Gear", "autoGear", "Puts the gear that adds the most team power on your team (2 slots per hero, the same item doesn't stack)")
 		toggle(gearBox, "Auto Salvage Commons", "autoSalvage", "When your gear bag passes 60/100, turns Common gear you don't wear into ore so new drops aren't lost. Epic and up, upgraded and locked gear are never touched")
+		toggle(gearBox, "Salvage Epics When Bag Is Full", "autoSalvageEpic", "When the bag hits 90/100, turns Epic gear you don't wear into ore (spare copies first) until it's back to 75, so Legendary drops and crafts aren't lost. Worn, locked and upgraded gear and Legendary and up are never touched")
 		toggle(gearBox, "Auto Craft Legendary Gear", "autoCraft", "Crafts a Legendary as soon as a story map has 150 fragments (fragments are all it costs). Picks the one you own the fewest of")
 		toggle(gearBox, "Auto Craft Mythic Hero", "autoCraftMythic", "With 10 Mythic tokens (from extra copies of a +5 Mythic, or trades) crafts the Mythic that's strongest when maxed at the Blacksmith")
 		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades the gear your team wears (lowest first). This costs GEMS and keeps the Keep Gems amount from the Summon tab")
