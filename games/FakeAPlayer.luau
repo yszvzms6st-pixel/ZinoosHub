@@ -46,6 +46,7 @@ local STATE = {
 	stayIn = true,
 	autoPlay = true,
 	autoJuke = true,
+	baitChasers = false,
 	autoVoteMode = false,
 	voteMode = "Chase Tag",
 	chaserEsp = true,
@@ -114,6 +115,7 @@ local FLAG_KEYS = {
 	StayIn = "stayIn",
 	AutoPlay = "autoPlay",
 	AutoJuke = "autoJuke",
+	BaitChasers = "baitChasers",
 	AutoVoteMode = "autoVoteMode",
 	ChaserEsp = "chaserEsp",
 	AutoClaim = "autoClaim",
@@ -195,7 +197,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { votes = 0, unAfk = 0, claims = 0, spins = 0, jukes = 0, breaks = 0, shots = 0, steals = 0 }
+local stats = { votes = 0, unAfk = 0, claims = 0, spins = 0, jukes = 0, breaks = 0, shots = 0, steals = 0, combos = 0 }
 STATE.stats = stats
 STATE.activity = {}
 
@@ -742,6 +744,9 @@ end
 -- jukes when one closes in (that's how ankles get broken). As a chaser it
 -- runs at the nearest runner and pounces. Press any move key to take over.
 local bot = { steering = false, jukeAt = 0, pounceAt = 0, userAt = 0, cutDir = nil, cutUntil = 0, status = "Waiting for a round" }
+-- Smooth steering state: the direction you're "holding" right now, plus a tiny
+-- wobble so the line is never perfectly straight.
+local drive = { heading = nil, lastAt = os.clock(), wobbleT = math.random() * 10, wobbleRate = 0.6 + math.random() * 0.8 }
 local moveActionRef = nil
 local function moveAction()
 	if moveActionRef and moveActionRef.Parent then
@@ -817,6 +822,7 @@ local function setMove(direction)
 	local unit = flat(direction).Unit
 	pcall(action.Fire, action, Vector2.new(unit:Dot(right), unit:Dot(forward)))
 	bot.steering = true
+	drive.heading = unit
 end
 
 local function releaseBot()
@@ -871,10 +877,13 @@ end
 
 local function bestDirection(root, want)
 	local best, bestScore = nil, -math.huge
-	for step = 0, 15 do
-		local angle = step * math.pi / 8
+	-- 24 directions, with a pull toward where you're already going so it
+	-- doesn't flip-flop (flip-flopping kills your sprint and looks like a bot).
+	local heading = drive.heading
+	for step = 0, 23 do
+		local angle = step * math.pi / 12
 		local direction = Vector3.new(math.cos(angle), 0, math.sin(angle))
-		local score = direction:Dot(want) * 2 + pathScore(root, direction)
+		local score = direction:Dot(want) * 2 + pathScore(root, direction) + (heading and direction:Dot(heading) * 0.45 or 0)
 		if score > bestScore then
 			best, bestScore = direction, score
 		end
@@ -909,15 +918,71 @@ local function velocityOf(model, part)
 	return entry.vel
 end
 
+-- Smooth, human steering. Turns toward where it wants to go at a thumbstick-like
+-- rate instead of snapping, with a small wobble, and never into an edge.
+local function rotateFlat(vector, angle)
+	local c, s = math.cos(angle), math.sin(angle)
+	return Vector3.new(vector.X * c - vector.Z * s, 0, vector.X * s + vector.Z * c)
+end
+
+local function turnToward(current, desired, maxAngle)
+	local angle = math.acos(math.clamp(current:Dot(desired), -1, 1))
+	if angle <= maxAngle or angle < 1e-3 then
+		return desired
+	end
+	local sign = (current.X * desired.Z - current.Z * desired.X) >= 0 and 1 or -1
+	return rotateFlat(current, maxAngle * sign).Unit
+end
+
+local function smoothMove(root, desired, turnRate)
+	desired = flat(desired)
+	if desired.Magnitude < 0.05 then
+		setMove(nil)
+		return
+	end
+	desired = desired.Unit
+	local now = os.clock()
+	local dt = math.clamp(now - drive.lastAt, 0.01, 0.2)
+	drive.lastAt = now
+	local heading = drive.heading or desired
+	if heading:Dot(desired) < -0.6 and now - (drive.snapAt or 0) > 0.8 then
+		-- A real U-turn: humans flick the stick, so snap (but not over and over,
+		-- that spams Reverse moves and looks like a bot).
+		heading = desired
+		drive.snapAt = now
+	else
+		heading = turnToward(heading, desired, (turnRate or 10) * dt)
+	end
+	drive.wobbleT += dt * drive.wobbleRate
+	local wobble = math.sin(drive.wobbleT * 2.3) * 0.05 + math.sin(drive.wobbleT * 5.9) * 0.025
+	local out = rotateFlat(heading, wobble)
+	local score = pathScore(root, out)
+	if score <= -10 then
+		-- Edge ahead: no time to be smooth.
+		out = desired
+		heading = desired
+	elseif score < 0 then
+		-- Wall ahead: curve off it quickly, but still curve.
+		heading = turnToward(heading, desired, 22 * dt)
+		out = heading
+	end
+	setMove(out)
+	drive.heading = heading
+end
+
 -- Returns true when it is steering (or you are), false when you'd stand still.
 -- Moves every mode shares.
 local function steerTo(root, target, closeRange)
 	local want = flat(target - root.Position)
-	if want.Magnitude < 0.5 then
+	if want.Magnitude < 2.5 then
+		-- Basically there: keep going the same way instead of jittering on top of it.
+		if drive.heading then
+			smoothMove(root, drive.heading, 6)
+		end
 		return
 	end
 	local direct = want.Magnitude < (closeRange or 12) and pathScore(root, want.Unit) >= 0
-	setMove(direct and want or bestDirection(root, want.Unit))
+	smoothMove(root, direct and want or bestDirection(root, want.Unit), direct and 14 or 10)
 end
 
 -- F / left click. The game works out who is grabbable (GrabTarget) in every mode.
@@ -933,30 +998,231 @@ local function pressGrab(mod, now, force)
 	return true
 end
 
--- Juke when someone is closing in fast (how ankles get broken).
-local function jukeFrom(root, mod, now, userControl, threatRoot, threatVel)
-	if STATE.autoJuke ~= true or not threatRoot or not mod or type(mod.DemoJuke) ~= "function" or now < bot.jukeAt then
+-- Ankle breaker. The game breaks the chaser's ankles when they commit at you
+-- (closing fast, inside ~8 studs) and you change direction by 46°+ and keep
+-- your speed. Breaks inside 4 s of each other are a combo (bonus ankles).
+-- Q picks the move from the way you steer: sideways = Crossover, forward =
+-- Hesi, back = Stepback. E = Spin. A sharp turn at speed = Cut (chains for a
+-- burst within 0.5 s). So each move here is: steer a way, press the key.
+local COMBOS = {
+	{ name = "Crossover → Cut back", steps = { { "cross", 1 }, { "cut", -1, 0.26 } }, headOn = true },
+	{ name = "Hesi → Crossover", steps = { { "hesi" }, { "cross", 1, 0.9 } }, headOn = true },
+	{ name = "Spin → Cut", steps = { { "spin", 1 }, { "cut", 1, 0.36 } }, lunge = true },
+	{ name = "Double Crossover", steps = { { "cross", 1 }, { "cross", -1, 0.9 } }, headOn = true },
+	{ name = "Stepback → Crossover", steps = { { "stepback" }, { "cross", 1, 0.9 } }, lunge = true },
+	{ name = "Crossover → Spin", steps = { { "cross", 1 }, { "spin", -1, 0.9 } } },
+	{ name = "Triple Cut", steps = { { "cut", 1 }, { "cut", -1, 0.3 }, { "cut", 1, 0.3 } } },
+	{ name = "Slide Under", steps = { { "slide" } }, lunge = true, headOn = true, weight = 0.5, needSpeed = 14 },
+}
+
+local combo = { active = false, i = 1, nextAt = 0, side = 1, lastIndex = 0, lastEndAt = 0, encounter = nil, encounterAt = 0, ttc = 0.4, skip = false, name = nil, lastName = nil, lastAt = 0 }
+
+local function moveClock(mod)
+	local state = mod and mod.S
+	return os.clock() - (state and state.timeDebt or 0)
+end
+
+local function myForward(root)
+	local velocity = flat(root.AssemblyLinearVelocity)
+	if velocity.Magnitude > 2 then
+		return velocity.Unit
+	end
+	local look = flat(root.CFrame.LookVector)
+	return look.Magnitude > 0.01 and look.Unit or Vector3.new(0, 0, -1)
+end
+
+local function holdDirection(root, direction, seconds, now)
+	if pathScore(root, direction) <= -10 then
+		direction = bestDirection(root, direction)
+	end
+	bot.cutDir = direction
+	bot.cutUntil = now + seconds
+end
+
+-- One move of a combo. Returns false if it has to wait (juke cooldown).
+local function comboStep(step, root, mod, now, userControl)
+	local kind, relative = step[1], step[2] or 1
+	local side = combo.side * relative
+	local forward = myForward(root)
+	local right = Vector3.new(-forward.Z, 0, forward.X)
+	local state = mod.S
+	local steer = STATE.autoPlay == true and not userControl
+	local isJuke = kind == "cross" or kind == "hesi" or kind == "stepback" or kind == "spin"
+	if isJuke and state and type(state.jukeReadyAt) == "number" and moveClock(mod) < state.jukeReadyAt then
+		return false
+	end
+	if kind == "cross" then
+		if steer then
+			setMove(right * side)
+		end
+		pcall(mod.DemoJuke, "Juke")
+		if steer then
+			holdDirection(root, (right * side * 0.8 + forward * 0.6).Unit, 0.45, now)
+		end
+	elseif kind == "hesi" then
+		if steer then
+			setMove(forward)
+		end
+		pcall(mod.DemoJuke, "Juke")
+		if steer then
+			holdDirection(root, forward, 0.3, now)
+		end
+	elseif kind == "stepback" then
+		if steer then
+			setMove(-forward)
+		end
+		pcall(mod.DemoJuke, "Juke")
+		if steer then
+			holdDirection(root, right * side, 0.4, now)
+		end
+	elseif kind == "spin" then
+		if steer then
+			setMove(right * side)
+		end
+		pcall(mod.DemoJuke, "Spin")
+		if steer then
+			holdDirection(root, (right * side * 0.7 + forward * 0.7).Unit, 0.45, now)
+		end
+	elseif kind == "cut" then
+		if not steer then
+			return true
+		end
+		local exit = rotateFlat(forward, math.rad(68 + math.random() * 24) * side).Unit
+		setMove(exit)
+		holdDirection(root, exit, 0.32 + math.random() * 0.1, now)
+	elseif kind == "slide" then
+		if state then
+			state.slideRequestAt = moveClock(mod)
+			state.slideHeld = true
+			task.delay(0.45 + math.random() * 0.15, function()
+				state.slideHeld = false
+			end)
+		end
+		if steer then
+			holdDirection(root, forward, 0.55, now)
+		end
+	end
+	if isJuke then
+		stats.jukes += 1
+	end
+	return true
+end
+
+local function pickCombo(root, threatRoot, threatVel)
+	local forward = myForward(root)
+	local toThreat = flat(threatRoot.Position - root.Position)
+	local headOn = toThreat.Magnitude > 0.1 and forward:Dot(toThreat.Unit) > 0.25
+	local lunging = threatVel.Magnitude >= 24
+	local mySpeed = flat(root.AssemblyLinearVelocity).Magnitude
+	-- Side: the exit that leads away from them and into open floor.
+	local right = Vector3.new(-forward.Z, 0, forward.X)
+	local side, sideScore = 1, -math.huge
+	for _, s in ipairs({ 1, -1 }) do
+		local exit = (right * s * 0.8 + forward * 0.6).Unit
+		local score = pathScore(root, exit) + (toThreat.Magnitude > 0.1 and -exit:Dot(toThreat.Unit) * 1.5 or 0) + math.random() * 0.5
+		if score > sideScore then
+			side, sideScore = s, score
+		end
+	end
+	-- Weighted pick that fits the situation, never the same one twice in a row.
+	local total, pool = 0, {}
+	for index, entry in ipairs(COMBOS) do
+		local weight = entry.weight or 1
+		if entry.headOn and headOn then
+			weight *= 1.8
+		end
+		if entry.lunge and lunging then
+			weight *= 1.8
+		end
+		if entry.needSpeed and mySpeed < entry.needSpeed then
+			weight = 0
+		end
+		if index == combo.lastIndex then
+			weight *= 0.1
+		end
+		total += weight
+		pool[#pool + 1] = { index, weight }
+	end
+	local roll = math.random() * total
+	for _, item in ipairs(pool) do
+		roll -= item[2]
+		if roll <= 0 then
+			return item[1], side
+		end
+	end
+	return 1, side
+end
+
+-- Watches the closest threat and runs combos on it with human timing.
+local function ankleBreaker(root, mod, now, userControl, threatModel, threatRoot, threatVel)
+	if STATE.autoJuke ~= true or not mod or type(mod.DemoJuke) ~= "function" then
+		return false
+	end
+	if combo.active then
+		local stillThere = threatRoot and flat(threatRoot.Position - root.Position).Magnitude < 14
+		if not stillThere and combo.i > 1 then
+			combo.active = false
+			combo.lastEndAt = now
+			return false
+		end
+		if now >= combo.nextAt then
+			local step = combo.steps[combo.i]
+			if comboStep(step, root, mod, now, userControl) then
+				combo.i += 1
+				local nextStep = combo.steps[combo.i]
+				if nextStep then
+					combo.nextAt = now + (nextStep[3] or 0.3) + (math.random() - 0.5) * 0.08
+				else
+					combo.active = false
+					combo.lastEndAt = now
+				end
+			else
+				combo.nextAt = now + 0.03
+			end
+		end
+		return true
+	end
+	if not threatRoot then
 		return false
 	end
 	local toMe = flat(root.Position - threatRoot.Position)
 	local distance = toMe.Magnitude
 	local closing = distance > 0.1 and flat(threatVel - root.AssemblyLinearVelocity):Dot(toMe.Unit) or 0
-	if distance >= 10 or closing <= 4 then
+	-- New encounter: roll this one's reaction timing, like a person would vary.
+	if combo.encounter ~= threatModel or now - combo.encounterAt > 3 then
+		combo.encounter = threatModel
+		combo.encounterAt = now
+		combo.ttc = 0.28 + math.random() * 0.2
+		combo.skip = math.random() < 0.05
+	end
+	if combo.skip or now - combo.lastEndAt < 0.3 then
 		return false
 	end
-	bot.jukeAt = now + 1
-	local side = Vector3.new(-toMe.Z, 0, toMe.X).Unit
-	if pathScore(root, -side) > pathScore(root, side) then
-		side = -side
+	if distance > 9 or closing < 4 or threatVel.Magnitude < 10 then
+		return false
 	end
-	if not userControl and STATE.autoPlay == true then
-		bot.cutDir = (side * 0.85 + toMe.Unit * 0.5).Unit
-		bot.cutUntil = now + 0.4
-		setMove(bot.cutDir)
+	local timeToContact = distance / math.max(closing, 0.1)
+	if timeToContact > combo.ttc and distance > 2.6 then
+		return false
 	end
-	pcall(mod.DemoJuke, "Juke")
-	stats.jukes += 1
+	local index, side = pickCombo(root, threatRoot, threatVel)
+	local chosen = COMBOS[index]
+	combo.active = true
+	combo.i = 1
+	combo.steps = chosen.steps
+	combo.side = side
+	combo.lastIndex = index
+	combo.nextAt = now
+	combo.name = chosen.name
+	combo.lastName = chosen.name
+	combo.lastAt = now
+	stats.combos = (stats.combos or 0) + 1
 	return true
+end
+
+-- Old name, used by the special modes.
+local function jukeFrom(root, mod, now, userControl, threatRoot, threatVel, threatModel)
+	return ankleBreaker(root, mod, now, userControl, threatModel or (threatRoot and threatRoot.Parent), threatRoot, threatVel)
 end
 
 -- The closest of a list (within this arena), with its speed.
@@ -986,7 +1252,7 @@ local function fleeFrom(root, list, range)
 	if away.Magnitude < 1e-4 then
 		return false
 	end
-	setMove(bestDirection(root, away.Unit))
+	smoothMove(root, bestDirection(root, away.Unit), 9)
 	return true
 end
 
@@ -1205,6 +1471,9 @@ local function specialLogic(mode, root, mod, now, userControl)
 		return true, sportLogic(root, mod, now, userControl)
 	end
 	local playing = STATE.autoPlay == true and not userControl
+	if combo.active and combo.encounter then
+		ankleBreaker(root, mod, now, userControl, combo.encounter, combo.encounter:FindFirstChild("HumanoidRootPart"), Vector3.zero)
+	end
 	if bot.cutDir and now < bot.cutUntil then
 		setMove(bot.cutDir)
 		return true, true
@@ -1371,7 +1640,7 @@ local function botLogic()
 			local lead = flat(nearestRoot.Position + nearestVel * 0.35 - root.Position)
 			if lead.Magnitude > 0.5 then
 				local direct = nearestDistance < 12 and pathScore(root, lead.Unit) >= 0
-				setMove(direct and lead or bestDirection(root, lead.Unit))
+				smoothMove(root, direct and lead or bestDirection(root, lead.Unit), direct and 15 or 10)
 			end
 			steering = true
 		end
@@ -1383,35 +1652,28 @@ local function botLogic()
 				pcall(mod.TryGrab)
 			end
 		end
-		if STATE.autoJuke == true and nearestDistance < 9 and now >= bot.pounceAt and mod and type(mod.DemoJuke) == "function" then
+		-- Pounce like a person: not always at the same distance.
+		if (bot.pounceRange or 0) <= 0 then
+			bot.pounceRange = 6 + math.random() * 2.5
+		end
+		if STATE.autoJuke == true and nearestDistance < bot.pounceRange and now >= bot.pounceAt and mod and type(mod.DemoJuke) == "function" then
+			bot.pounceRange = 0
 			bot.pounceAt = now + 3.6
 			pcall(mod.DemoJuke, "Pounce")
 		end
 		return steering
 	end
 
-	-- Runner. Juke when a chaser commits at you.
-	if nearestRoot and STATE.autoJuke == true and mod and type(mod.DemoJuke) == "function" and now >= bot.jukeAt then
-		local toMe = flat(root.Position - nearestRoot.Position)
-		local closing = toMe.Magnitude > 0.1 and flat(nearestVel - root.AssemblyLinearVelocity):Dot(toMe.Unit) or 0
-		if nearestDistance < 10 and closing > 4 then
-			bot.jukeAt = now + 1
-			local side = Vector3.new(-toMe.Z, 0, toMe.X).Unit
-			if pathScore(root, -side) > pathScore(root, side) then
-				side = -side
-			end
-			if not userControl then
-				bot.cutDir = (side * 0.85 + toMe.Unit * 0.5).Unit
-				bot.cutUntil = now + 0.4
-				setMove(bot.cutDir)
-			end
-			pcall(mod.DemoJuke, "Juke")
-			stats.jukes += 1
-		end
+	-- Runner. Break ankles when a chaser commits at you.
+	local comboRunning = ankleBreaker(root, mod, now, userControl, nearest and nearest.model, nearestRoot, nearestVel)
+	if comboRunning and combo.name then
+		bot.status = string.format("Breaking ankles: %s on %s", combo.name, nearest and nearest.name or "them")
 	end
 
 	if STATE.autoPlay ~= true or userControl then
-		bot.status = userControl and "You're steering" or "Juking for you"
+		if not comboRunning then
+			bot.status = userControl and "You're steering" or "Juking for you"
+		end
 		return userControl
 	end
 	if bot.cutDir and now < bot.cutUntil then
@@ -1419,13 +1681,57 @@ local function botLogic()
 		return true
 	end
 	bot.cutDir = nil
-	if nearestRoot and nearestDistance < 45 and away.Magnitude > 1e-4 then
-		local direction = bestDirection(root, away.Unit)
-		setMove(direction)
-		bot.status = "Running from " .. nearest.name .. string.format(" (%d studs)", nearestDistance)
+	-- Flee inside 45 studs, keep fleeing until 58 (no flip-flopping at the edge).
+	local fleeRange = bot.fleeing and 58 or 45
+	if STATE.baitChasers == true then
+		fleeRange = bot.fleeing and 80 or 70
+	end
+	bot.fleeing = nearestRoot ~= nil and nearestDistance < fleeRange
+	if nearestRoot and nearestDistance < fleeRange and away.Magnitude > 1e-4 then
+		local want = away.Unit
+		-- Bait Chasers: walk up on them at an angle, then run across them so
+		-- they commit and you can break them.
+		if STATE.baitChasers == true and nearestDistance >= 24 then
+			if (bot.baitSide or 0) == 0 then
+				bot.baitSide = math.random() < 0.5 and 1 or -1
+			end
+			want = rotateFlat(want, math.rad(125) * bot.baitSide).Unit
+		elseif STATE.baitChasers == true and nearestDistance > 9 and nearestDistance < 24 then
+			if (bot.baitSide or 0) == 0 then
+				bot.baitSide = math.random() < 0.5 and 1 or -1
+			end
+			local across = rotateFlat(want, math.rad(62) * bot.baitSide).Unit
+			if pathScore(root, across) < 0 then
+				bot.baitSide = -bot.baitSide
+				across = rotateFlat(want, math.rad(62) * bot.baitSide).Unit
+			end
+			want = across
+		elseif nearestDistance >= 24 then
+			bot.baitSide = 0
+		end
+		smoothMove(root, bestDirection(root, want), 7)
+		if not comboRunning then
+			bot.status = (STATE.baitChasers == true and nearestDistance > 9 and nearestDistance < 24 and "Baiting " or "Running from ") .. nearest.name .. string.format(" (%d studs)", nearestDistance)
+		end
 		return true
 	end
+	-- Safe: wander calmly (keeps you moving for the AFK check), drifting away
+	-- from the chasers, instead of jogging into the middle of them.
 	bot.status = nearestRoot and "Safe, chaser far away" or "Safe"
+	if STATE.autoPlay == true and not userControl then
+		local heading = drive.heading or myForward(root)
+		local drift = heading
+		if nearestRoot then
+			local awayFrom = flat(root.Position - nearestRoot.Position)
+			if awayFrom.Magnitude > 0.1 then
+				drift = (heading * 2 + awayFrom.Unit).Unit
+			end
+		end
+		drive.wanderT = (drive.wanderT or 0) + 0.03
+		drift = rotateFlat(drift, math.sin(drive.wanderT * 0.9) * 0.35)
+		smoothMove(root, bestDirection(root, drift), 4)
+		return true
+	end
 	return false
 end
 
@@ -1495,7 +1801,8 @@ task.spawn(function()
 		local value = tonumber(breaks.Value) or 0
 		if value > last then
 			stats.breaks += value - last
-			noteActivity("Broke someone's ankles!")
+			local recent = combo.lastName and os.clock() - combo.lastAt < 2.5
+			noteActivity(recent and ("Broke ankles with " .. combo.lastName .. "!") or "Broke someone's ankles!")
 		end
 		last = value
 	end)
@@ -2700,8 +3007,9 @@ local function installHub()
 	do
 		local playBox = section(playTab, "Auto Play", "zap")
 		toggle(playBox, "Auto Play Rounds", "autoPlay", "Plays every mode for you: runs from chasers and tags runners (Chase Tag, Infection, Bomb Tag, Duels), drives to the hoop and dunks, shoots and steals (basketball and football), hunts your Shadow Hunt target, steals Glowing Tails from behind. Bots count too. Press any move key to take over")
-		toggle(playBox, "Auto Juke", "autoJuke", "Jukes the moment a chaser commits at you, which is how ankles get broken (40 ankles each). As the chaser it pounces when a runner is close. Works while you play yourself too")
-		botInfo = info(playBox, "Status", "Waiting for a round")
+		toggle(playBox, "Auto Juke", "autoJuke", "Breaks ankles with real combos (Crossover into Cut back, Hesi into Crossover, Spin into Cut, Double Crossover, Stepback, Triple Cut, Slide Under). Picks the move for how they come at you, times it like a person, never the same combo twice in a row. As the chaser it pounces. Works while you play yourself too")
+		toggle(playBox, "Bait Chasers", "baitChasers", "Runs across chasers instead of straight away so they commit at you, then breaks their ankles. More ankle breaks, but riskier")
+	botInfo = info(playBox, "Status", "Waiting for a round")
 
 		local roundBox = section(playTab, "Staying In", "users")
 		toggle(roundBox, "Stay In Rounds", "stayIn", "The game sits you out when you go AFK. This puts you straight back in, so you get the ankles every round gives")
@@ -2885,7 +3193,7 @@ local function installHub()
 		setCardTitle(roundCard, "Round: " .. name)
 		setInfo(roundCard, line)
 		local lines = {
-			string.format("Ankles broken %d  ·  Jukes %d  ·  Rewards %d  ·  Spins %d", stats.breaks, stats.jukes, stats.claims, stats.spins),
+			string.format("Ankles broken %d  ·  Combos %d  ·  Jukes %d  ·  Rewards %d  ·  Spins %d", stats.breaks, stats.combos, stats.jukes, stats.claims, stats.spins),
 			string.format("Shots %d  ·  Steals %d  ·  AFK turned off %d  ·  Votes %d", stats.shots, stats.steals, stats.unAfk, stats.votes),
 		}
 		if STATE.antiAfk == true then
@@ -3014,7 +3322,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.1.0"
+STATE.version = "1.2.0"
 
 if running() then
 	elevate()
@@ -3033,7 +3341,7 @@ task.spawn(function()
 			STATE.lastBotError = tostring(err)
 		end
 		elevate()
-		task.wait(0.1)
+		task.wait(0.03)
 	end
 end)
 
