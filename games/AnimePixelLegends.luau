@@ -2,7 +2,9 @@
 -- Same WindUI window as the other Zinoos games. It keeps your waves on auto at
 -- max speed, summons (free + gems, keeping the gems you choose), puts your
 -- strongest team in, uses your XP scrolls, grades heroes up with dupes,
--- awakens them and claims every free reward.
+-- awakens them, claims every free reward, plays story, raids and the boss
+-- rush, hatches and fuses pets, rolls crests, keeps a ramen buff on and runs
+-- tavern quests.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -54,6 +56,18 @@ local STATE = {
 	autoGrade = true,
 	autoAwaken = true,
 	autoClaim = true,
+	stopOnMythic = false,
+	autoStory = true,
+	autoRaid = true,
+	raidBoss = "Rotate",
+	raidDiff = "Auto",
+	autoRush = true,
+	autoHatch = true,
+	autoFusePets = true,
+	autoCrest = true,
+	autoRamen = true,
+	autoTavern = true,
+	autoGuild = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -121,6 +135,16 @@ local FLAG_KEYS = {
 	AutoGrade = "autoGrade",
 	AutoAwaken = "autoAwaken",
 	AutoClaim = "autoClaim",
+	StopOnMythic = "stopOnMythic",
+	AutoStory = "autoStory",
+	AutoRaid = "autoRaid",
+	AutoRush = "autoRush",
+	AutoHatch = "autoHatch",
+	AutoFusePets = "autoFusePets",
+	AutoCrest = "autoCrest",
+	AutoRamen = "autoRamen",
+	AutoTavern = "autoTavern",
+	AutoGuild = "autoGuild",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
@@ -135,6 +159,8 @@ local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", 
 local CHOICES = {
 	SummonCount = { key = "summonCount", options = { "x1", "x10", "x50" } },
 	KeepGems = { key = "keepGems", options = { "0", "1K", "5K", "10K", "25K", "50K", "100K" } },
+	RaidBoss = { key = "raidBoss", options = { "Gun Devil", "Siege Golem", "Twin Devils", "Rotate" } },
+	RaidDiff = { key = "raidDiff", options = { "Auto", "Normal", "Nightmare", "Abyss" } },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	WindTheme = { key = "windTheme" },
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
@@ -460,6 +486,15 @@ local function noteSummons(results)
 			elseif rarity >= 4 then
 				notify(rarityName(rarity) .. " pulled!", heroName(key))
 			end
+			if rarity >= 4 and STATE.stopOnMythic == true and STATE.autoSummon == true then
+				STATE.autoSummon = false
+				pcall(STATE.writeConfig)
+				local element = STATE.toggleControls and STATE.toggleControls.autoSummon
+				if type(element) == "table" then
+					pcall(element.Set, element, false, false)
+				end
+				notify("Gem summons stopped", "You pulled " .. heroName(key) .. " (" .. rarityName(rarity) .. ")")
+			end
 		end
 	end
 	local parts = {}
@@ -635,6 +670,9 @@ local function stepAwaken()
 	end
 	for _, key in ipairs(d.team or {}) do
 		local ok, needs = pcall(Defs.AwakenNeeds, d, key)
+		if type(d.evo) == "table" and d.evo[key] == true then
+			ok = false
+		end
 		if ok and type(needs) == "table" and #needs > 0 then
 			local ready = true
 			for _, need in ipairs(needs) do
@@ -729,6 +767,11 @@ local function stepTeam(force)
 	if os.clock() < team.nextAt and not force then
 		return
 	end
+	-- A team change restarts the fight, so never swap during a story/raid run.
+	if type(STATE.modeBusy) == "function" and STATE.modeBusy() then
+		team.lastText = "Waiting for the story/raid run to end before changing the team"
+		return
+	end
 	team.nextAt = os.clock() + 45
 	local d = data()
 	if not d then
@@ -819,6 +862,670 @@ local function stepClaims(force)
 end
 STATE.claimNow = function()
 	return stepClaims(true)
+end
+
+-- Extras (v1.1.0): story, raids, boss rush, pets, crests, ramen, tavern, guild
+-- and codes. Everything goes through the same remotes the game's own buttons
+-- use.
+local Pets = gameModule(Shared, "Pets")
+local Crests = gameModule(Shared, "Crests")
+local Ramen = gameModule(Shared, "Ramen")
+local Tavern = gameModule(Shared, "Tavern")
+local Story = gameModule(Shared, "Story")
+local Raid = gameModule(Shared, "Raid")
+local BossRush = gameModule(Shared, "BossRush")
+elevate()
+
+local function replyText(reply)
+	if type(reply) == "table" then
+		return tostring(reply.msg or (reply.ok and "ok") or "refused")
+	end
+	return tostring(reply)
+end
+
+-- Story, raids and boss rush --------------------------------------------------------
+-- The game tells the client when a run ends through its "Battle" event
+-- (storyend / raidend / rushend). Infinite waves come back by themselves
+-- about 30 seconds after a run ends.
+
+local RAID_BOSS_OPTIONS = { "Gun Devil", "Siege Golem", "Twin Devils", "Rotate" }
+local RAID_DIFF_OPTIONS = { "Auto", "Normal", "Nightmare", "Abyss" }
+STATE.raidBossOptions = RAID_BOSS_OPTIONS
+STATE.raidDiffOptions = RAID_DIFF_OPTIONS
+
+local modes = {
+	busy = nil,
+	since = 0,
+	nextAt = 0,
+	storyFails = {},
+	storyPauseUntil = 0,
+	raidPauseUntil = 0,
+	rushPauseUntil = 0,
+	raidTurn = 0,
+	lastText = "",
+	stories = 0,
+	storyLosses = 0,
+	raids = 0,
+	raidLosses = 0,
+	rushes = 0,
+	gems = 0,
+}
+STATE.modes = modes
+
+local function teamPowerNow(d)
+	local ok, power = pcall(Meta.TeamPower, d)
+	return ok and tonumber(power) or 0
+end
+
+local function onBattleEvent(name, payload)
+	if type(payload) ~= "table" then
+		return
+	end
+	if name == "storyend" then
+		modes.busy = nil
+		modes.gems += tonumber(payload.gems) or 0
+		local stage = tonumber(payload.stage) or 0
+		local key = tostring(payload.diff) .. ":" .. tostring(stage)
+		if payload.win == true then
+			modes.stories += 1
+			modes.storyFails[key] = nil
+			modes.lastText = string.format("Story stage %d won (%s stars, +%s gems)", stage, tostring(payload.stars or "?"), tostring(payload.gems or 0))
+			modes.nextAt = os.clock() + 2
+		else
+			modes.storyLosses += 1
+			modes.storyFails[key] = (modes.storyFails[key] or 0) + 1
+			modes.lastText = string.format("Story stage %d lost", stage)
+			if modes.storyFails[key] >= 2 then
+				-- Lost it twice: farm waves for a while and get stronger first.
+				modes.storyPauseUntil = os.clock() + 900
+				modes.storyFails[key] = nil
+				modes.lastText ..= " twice, trying again in 15 min"
+			end
+			modes.nextAt = os.clock() + 4
+		end
+		noteActivity(modes.lastText)
+	elseif name == "raidend" then
+		modes.busy = nil
+		if payload.result == "win" then
+			modes.raids += 1
+			modes.lastText = "Raid won (" .. tostring(payload.time or "?") .. "s)"
+			modes.nextAt = os.clock() + 3
+		else
+			modes.raidLosses += 1
+			modes.raidPauseUntil = os.clock() + 1200
+			modes.lastText = "Raid lost, trying again in 20 min"
+			modes.nextAt = os.clock() + 4
+		end
+		noteActivity(modes.lastText)
+	elseif name == "rushend" then
+		modes.busy = nil
+		modes.rushes += 1
+		modes.gems += tonumber(payload.gems) or 0
+		modes.rushPauseUntil = os.clock() + 3600
+		modes.lastText = string.format("Boss Rush over: beat %s/%s bosses (+%s gems)", tostring(payload.reached or 0), tostring(payload.of or 10), tostring(payload.gems or 0))
+		modes.nextAt = os.clock() + 4
+		noteActivity(modes.lastText)
+	end
+end
+
+do
+	local battleRemote = Remotes:FindFirstChild("Battle")
+	if battleRemote and battleRemote:IsA("RemoteEvent") then
+		trackConnection(battleRemote.OnClientEvent:Connect(function(name, payload)
+			if not running() then
+				return
+			end
+			pcall(onBattleEvent, name, payload)
+		end))
+	end
+end
+
+local function raidBossKey()
+	local list = Raid and Raid.List or {}
+	if STATE.raidBoss == "Rotate" then
+		modes.raidTurn = modes.raidTurn % math.max(1, #list) + 1
+		return list[modes.raidTurn]
+	end
+	for _, key in ipairs(list) do
+		local boss = Raid.Bosses and Raid.Bosses[key]
+		if boss and boss.name == STATE.raidBoss then
+			return key
+		end
+	end
+	return list[1]
+end
+
+-- The hardest raid difficulty your team clearly beats (1.5x its power target:
+-- a team right at the target still loses).
+local function raidDiff(d)
+	local diffs = Raid and Raid.Diffs or {}
+	local power = teamPowerNow(d)
+	if STATE.raidDiff ~= "Auto" then
+		for index, diff in ipairs(diffs) do
+			if string.lower(diff.name or "") == string.lower(STATE.raidDiff or "") then
+				return index, diff
+			end
+		end
+	end
+	local pick, pickDiff
+	for index, diff in ipairs(diffs) do
+		if power >= (tonumber(diff.rec) or math.huge) * 1.5 then
+			pick, pickDiff = index, diff
+		end
+	end
+	return pick, pickDiff
+end
+STATE.raidDiffNow = function()
+	local d = data()
+	if d then
+		return raidDiff(d)
+	end
+end
+
+local function rushRec()
+	local rush = BossRush and BossRush.Rushes and BossRush.Rushes[1]
+	if not rush then
+		return math.huge
+	end
+	local ok, rec = pcall(BossRush.RecPower, rush, 1)
+	return ok and tonumber(rec) or math.huge
+end
+STATE.rushRec = rushRec
+
+local function tryRush(d)
+	if STATE.autoRush ~= true or os.clock() < modes.rushPauseUntil then
+		return false
+	end
+	local rush = BossRush and BossRush.Rushes and BossRush.Rushes[1]
+	if not rush then
+		return false
+	end
+	local okRest, rest = pcall(BossRush.RestLeft, d)
+	if okRest and (tonumber(rest) or 0) > 0 then
+		modes.rushPauseUntil = os.clock() + math.min(600, tonumber(rest))
+		return false
+	end
+	if teamPowerNow(d) < rushRec() then
+		modes.rushPauseUntil = os.clock() + 300
+		return false
+	end
+	local reply = invoke("Rush", "start", rush.id)
+	if type(reply) == "table" and reply.ok then
+		modes.busy, modes.since = "Boss Rush", os.clock()
+		noteActivity("Started the Boss Rush")
+		return true
+	end
+	modes.rushPauseUntil = os.clock() + 600
+	noteActivity("Boss Rush refused: " .. replyText(reply))
+	return false
+end
+
+local function tryRaid(d)
+	if STATE.autoRaid ~= true or os.clock() < modes.raidPauseUntil then
+		return false
+	end
+	local diffIndex, diff = raidDiff(d)
+	if not diffIndex then
+		modes.raidPauseUntil = os.clock() + 300
+		return false
+	end
+	local boss = raidBossKey()
+	local reply = invoke("Raid", "create", diffIndex, boss)
+	if type(reply) ~= "table" or not reply.ok then
+		modes.raidPauseUntil = os.clock() + 300
+		noteActivity("Raid refused: " .. replyText(reply))
+		return false
+	end
+	task.wait(0.4)
+	local started = invoke("Raid", "start")
+	if type(started) == "table" and started.ok then
+		local def = Raid.Bosses and Raid.Bosses[boss]
+		modes.busy, modes.since = "Raid", os.clock()
+		noteActivity("Started a raid: " .. tostring(def and def.name or boss) .. " (" .. tostring(diff.name) .. ")")
+		return true
+	end
+	invoke("Raid", "leave")
+	modes.raidPauseUntil = os.clock() + 300
+	noteActivity("Raid start refused: " .. replyText(started))
+	return false
+end
+
+local function tryStory(d)
+	if STATE.autoStory ~= true or os.clock() < modes.storyPauseUntil then
+		return false
+	end
+	local ok, diff, stage = pcall(Story.Continue, d)
+	if not ok or not tonumber(diff) or not tonumber(stage) then
+		modes.storyPauseUntil = os.clock() + 600
+		return false
+	end
+	local reply = invoke("Story", "start", stage, diff)
+	if type(reply) == "table" and reply.ok then
+		modes.busy, modes.since = "Story", os.clock()
+		local okStage, def = pcall(Story.Stage, stage)
+		local label = okStage and type(def) == "table" and def.chapter and ("chapter " .. tostring(def.chapter) .. ", stage " .. tostring(stage)) or ("stage " .. tostring(stage))
+		modes.lastText = "Playing story " .. label
+		return true
+	end
+	modes.storyPauseUntil = os.clock() + 600
+	noteActivity("Story refused: " .. replyText(reply))
+	return false
+end
+
+local function stepModes()
+	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true then
+		return
+	end
+	if modes.busy then
+		-- A run that never reported back (rejoin, server hiccup) frees up after 8 min.
+		if os.clock() - modes.since > 480 then
+			modes.busy = nil
+		end
+		return
+	end
+	if os.clock() < modes.nextAt then
+		return
+	end
+	modes.nextAt = os.clock() + 5
+	local d = data()
+	if not d then
+		return
+	end
+	-- Boss Rush first (once an hour), then raids, then story.
+	local _ = tryRush(d) or tryRaid(d) or tryStory(d)
+end
+STATE.modeBusy = function()
+	return modes.busy ~= nil
+end
+
+-- Pets ----------------------------------------------------------------------------
+-- The server puts your best pet on by itself after a hatch.
+
+local pets = { nextAt = 0, hatched = 0, fused = 0 }
+STATE.petState = pets
+local function stepPets()
+	if (STATE.autoHatch ~= true and STATE.autoFusePets ~= true) or not Pets or os.clock() < pets.nextAt then
+		return
+	end
+	pets.nextAt = os.clock() + 5
+	local d = data()
+	if not d then
+		return
+	end
+	if STATE.autoHatch == true then
+		for _, kind in ipairs({ "egg", "beast" }) do
+			local okEggs, eggs = pcall(Pets.Eggs, d, kind)
+			local okRoom, room = pcall(Pets.Room, d)
+			eggs = okEggs and tonumber(eggs) or 0
+			room = okRoom and tonumber(room) or 0
+			local count = math.min(eggs, tonumber(Pets.HatchMany) or 10, room)
+			if count > 0 then
+				local reply = invoke("Pet", kind == "beast" and "beast" or "hatch", count)
+				if type(reply) == "table" and reply.ok then
+					pets.hatched += count
+					pcall(Pets.AddEggs, d, kind, -count)
+					noteActivity("Hatched " .. count .. (kind == "beast" and " beast egg" or " pet egg") .. (count == 1 and "" or "s"))
+				else
+					noteActivity("Hatch refused: " .. replyText(reply))
+					pets.nextAt = os.clock() + 30
+				end
+				return
+			end
+		end
+	end
+	if STATE.autoFusePets == true and type(d.petBag) == "table" then
+		local maxStars = tonumber(Pets.MaxStars) or 5
+		local order = {}
+		if d.petId and d.petBag[d.petId] then
+			order[1] = d.petId
+		end
+		for id in pairs(d.petBag) do
+			if id ~= d.petId then
+				order[#order + 1] = id
+			end
+		end
+		for _, id in ipairs(order) do
+			local pet = d.petBag[id]
+			if pet and not pet.lk and (tonumber(pet.st) or 0) < maxStars then
+				local ok, fodder = pcall(Pets.Fodder, d, id)
+				local food = ok and fodder and d.petBag[fodder]
+				if food and fodder ~= d.petId and not food.lk then
+					local reply = invoke("Pet", "fuse", id, fodder)
+					if type(reply) == "table" and reply.ok then
+						pets.fused += 1
+						pet.st = tonumber(reply.stars) or pet.st
+						d.petBag[fodder] = nil
+						local okName, def = pcall(function()
+							return Pets.Defs[pet.k]
+						end)
+						noteActivity("Fused " .. tostring(okName and def and def.name or pet.k) .. " to " .. tostring(reply.stars) .. " stars")
+					else
+						pets.nextAt = os.clock() + 30
+					end
+					return
+				end
+			end
+		end
+	end
+end
+
+-- Crests --------------------------------------------------------------------------
+-- Rolls crests on your team (the hero with the weakest crest first). A new
+-- crest only replaces the old one when it's a higher rarity.
+
+local crest = { nextAt = 0, rolls = 0, upgrades = 0 }
+STATE.crestState = crest
+local function crestRarity(id)
+	local def = id and Crests.Defs and Crests.Defs[id]
+	return def and tonumber(def.r) or 0
+end
+local function crestName(id)
+	local def = id and Crests.Defs and Crests.Defs[id]
+	return def and def.name or tostring(id)
+end
+local function crestRarityName(id)
+	local rarity = Crests.Rarities and Crests.Rarities[crestRarity(id)]
+	return rarity and rarity.name or "?"
+end
+
+local function settleCrest(d, key, old, new)
+	local better = crestRarity(new) > crestRarity(old)
+	local reply = invoke("Crest", better and "replace" or "keep")
+	if type(reply) == "table" and reply.ok then
+		d.crestPending = nil
+		if better then
+			d.crests = d.crests or {}
+			d.crests[key] = new
+			crest.upgrades += 1
+			noteActivity(heroName(key, d) .. " got a " .. crestRarityName(new) .. " crest (" .. crestName(new) .. ")")
+			if crestRarity(new) >= 4 then
+				notify(crestRarityName(new) .. " crest!", heroName(key, d) .. ": " .. crestName(new))
+			end
+		end
+		return true
+	end
+	return false
+end
+
+local function stepCrests()
+	if STATE.autoCrest ~= true or not Crests or os.clock() < crest.nextAt then
+		return
+	end
+	crest.nextAt = os.clock() + 1.2
+	local d = data()
+	if not d then
+		return
+	end
+	d.crests = d.crests or {}
+	local pending = d.crestPending
+	if type(pending) == "table" and pending.k and pending.c then
+		if not settleCrest(d, pending.k, d.crests[pending.k], pending.c) then
+			crest.nextAt = os.clock() + 15
+		end
+		return
+	end
+	if (tonumber(d.crestTokens) or 0) < (tonumber(Crests.RollCost) or 1) then
+		crest.nextAt = os.clock() + 20
+		return
+	end
+	local maxRarity = Crests.Rarities and #Crests.Rarities or 5
+	local pick, pickRarity
+	for _, key in ipairs(d.team or {}) do
+		local rarity = crestRarity(d.crests[key])
+		if rarity < maxRarity and (not pick or rarity < pickRarity) then
+			pick, pickRarity = key, rarity
+		end
+	end
+	if not pick then
+		crest.nextAt = os.clock() + 30
+		return
+	end
+	local reply = invoke("Crest", "roll", pick)
+	if type(reply) ~= "table" or not reply.ok or type(reply.res) ~= "table" then
+		crest.nextAt = os.clock() + 15
+		noteActivity("Crest roll refused: " .. replyText(reply))
+		return
+	end
+	crest.rolls += 1
+	d.crestTokens = math.max(0, (tonumber(d.crestTokens) or 1) - (tonumber(Crests.RollCost) or 1))
+	local res = reply.res
+	if res.pending then
+		settleCrest(d, pick, res.old or d.crests[pick], res.crest)
+	elseif res.crest and res.crest ~= d.crests[pick] then
+		d.crests[pick] = res.crest
+		crest.upgrades += 1
+		noteActivity(heroName(pick, d) .. " got a " .. crestRarityName(res.crest) .. " crest (" .. crestName(res.crest) .. ")")
+	end
+end
+
+-- Ramen ---------------------------------------------------------------------------
+-- Keeps a meal buff going: when the current one is nearly over it cooks the
+-- best meal your ingredients allow and eats it.
+
+local MEAL_ORDER = { "parfait", "dragonbun", "sushi", "firecurry", "shavedice", "meatbone", "taiyaki", "dango", "onigiri", "ramen" }
+local ramen = { nextAt = 0, eaten = 0, lastText = "" }
+STATE.ramenState = ramen
+local function mealName(id)
+	local def = Ramen and Ramen.Meals and Ramen.Meals[id]
+	if type(def) == "table" and def.name then
+		return def.name
+	end
+	return (string.gsub(tostring(id), "^%l", string.upper))
+end
+local function mealLeft(d)
+	local meal = d.meal
+	if type(meal) ~= "table" or not meal.k then
+		return nil, 0
+	end
+	return meal.k, math.max(0, (tonumber(meal.untilT) or 0) - serverNow())
+end
+STATE.mealLeft = function()
+	local d = data()
+	if d then
+		return mealLeft(d)
+	end
+end
+
+local function stepRamen()
+	if STATE.autoRamen ~= true or not Ramen or os.clock() < ramen.nextAt then
+		return
+	end
+	ramen.nextAt = os.clock() + 10
+	local d = data()
+	if not d then
+		return
+	end
+	local current, left = mealLeft(d)
+	if current and left > 300 then
+		return
+	end
+	for _, id in ipairs(MEAL_ORDER) do
+		local okFood, have = pcall(Ramen.Food, d, id)
+		have = okFood and tonumber(have) or 0
+		if have <= 0 then
+			local okMax, max = pcall(Ramen.MaxCook, d, id)
+			if okMax and (tonumber(max) or 0) > 0 then
+				local cooked = invoke("Ramen", "cook", id, 1)
+				if type(cooked) == "table" and cooked.ok then
+					have = 1
+					d.foods = d.foods or {}
+					d.foods[id] = (tonumber(d.foods[id]) or 0) + 1
+				end
+			end
+		end
+		if have > 0 then
+			local reply = invoke("Ramen", "eat", id, current == id)
+			if type(reply) == "table" and reply.ok then
+				ramen.eaten += 1
+				d.meal = { k = id, untilT = serverNow() + (tonumber(reply.left) or 3600) }
+				ramen.lastText = "Ate " .. mealName(id)
+				noteActivity(ramen.lastText)
+			else
+				ramen.nextAt = os.clock() + 60
+				noteActivity("Ramen refused: " .. replyText(reply))
+			end
+			return
+		end
+	end
+	ramen.nextAt = os.clock() + 120
+end
+
+-- Tavern --------------------------------------------------------------------------
+-- Sends heroes that aren't in your team on the tavern board quests and
+-- collects them when they're back. The game only allows this in a guild.
+
+local tavern = { nextAt = 0, sent = 0, collected = 0, lastText = "" }
+STATE.tavernState = tavern
+local function stepTavern()
+	if STATE.autoTavern ~= true or not Tavern or os.clock() < tavern.nextAt then
+		return
+	end
+	tavern.nextAt = os.clock() + 30
+	local d = data()
+	if not d then
+		return
+	end
+	if (d.guild or "") == "" then
+		tavern.lastText = "Join a guild to use the tavern board"
+		return
+	end
+	local now = Tavern.Now()
+	local runs = Tavern.Runs(d, now) or {}
+	for _, run in ipairs(runs) do
+		if (tonumber(run.left) or 1) <= 0 then
+			local reply = invoke("Tavern", "collect", run.slot)
+			if type(reply) == "table" and reply.ok ~= false then
+				tavern.collected += 1
+				noteActivity("Collected a tavern quest")
+			end
+			tavern.nextAt = os.clock() + 4
+			return
+		end
+	end
+	local free = (tonumber(Tavern.SlotCount(d)) or 0) - #runs
+	if free <= 0 then
+		tavern.lastText = "All " .. tostring(Tavern.SlotCount(d)) .. " tavern slots are busy"
+		return
+	end
+	local day, seed, taken = Tavern.Today(d, now)
+	local board = Tavern.Board(LocalPlayer.UserId, day, seed) or {}
+	local busy = {}
+	for _, key in ipairs(d.team or {}) do
+		busy[key] = true
+	end
+	for _, run in ipairs(runs) do
+		for _, key in ipairs(type(run.run) == "table" and run.run.f or {}) do
+			busy[key] = true
+		end
+	end
+	local pool = {}
+	for key in pairs(d.owned) do
+		if not busy[key] then
+			table.insert(pool, key)
+		end
+	end
+	table.sort(pool, function(a, b)
+		return levelOf(d, a) > levelOf(d, b)
+	end)
+	for index = 1, math.min(#board, tonumber(Tavern.Count(d)) or 0) do
+		local mission = board[index]
+		if mission and not (type(taken) == "table" and taken[tostring(index)]) then
+			local party, used = {}, {}
+			for _, req in ipairs(mission.reqs or {}) do
+				local have = 0
+				for _, key in ipairs(party) do
+					if Tavern.Fits(req, key) then
+						have += 1
+					end
+				end
+				for _, key in ipairs(pool) do
+					if have >= (tonumber(req.n) or 1) or #party >= mission.size then
+						break
+					end
+					if not used[key] and Tavern.Fits(req, key) then
+						used[key] = true
+						table.insert(party, key)
+						have += 1
+					end
+				end
+			end
+			for _, key in ipairs(pool) do
+				if #party >= mission.size then
+					break
+				end
+				if not used[key] then
+					used[key] = true
+					table.insert(party, key)
+				end
+			end
+			local met = Tavern.Met(d, mission, party)
+			if type(met) == "table" and met.full and met.all then
+				local reply = invoke("Tavern", "send", mission.idx, party)
+				if type(reply) == "table" and reply.ok then
+					tavern.sent += 1
+					tavern.lastText = "Sent " .. #party .. " heroes on " .. tostring(mission.name)
+					noteActivity(tavern.lastText)
+				else
+					tavern.lastText = "Tavern: " .. replyText(reply)
+					tavern.nextAt = os.clock() + 300
+				end
+				return
+			end
+		end
+	end
+	tavern.lastText = "No tavern quest your free heroes can take right now"
+end
+
+-- Guild ---------------------------------------------------------------------------
+
+local guild = { nextAt = 0, lastText = "" }
+STATE.guildState = guild
+local function stepGuild()
+	if STATE.autoGuild ~= true or os.clock() < guild.nextAt then
+		return
+	end
+	guild.nextAt = os.clock() + 600
+	local d = data()
+	if not d or (d.guild or "") == "" then
+		guild.lastText = "Not in a guild"
+		return
+	end
+	local checkin = invoke("Guild", "checkin")
+	if type(checkin) == "table" and checkin.ok then
+		noteActivity("Guild daily check-in done")
+	end
+	local claim = invoke("Guild", "claim")
+	if type(claim) == "table" and claim.ok then
+		noteActivity("Claimed guild rewards")
+	end
+	local boss = invoke("Guild", "bossclaim")
+	if type(boss) == "table" and boss.ok then
+		noteActivity("Claimed guild boss rewards")
+	end
+	guild.lastText = "Checked the guild " .. os.date("%H:%M")
+end
+
+-- Codes ---------------------------------------------------------------------------
+
+STATE.redeemCode = function(code)
+	code = string.gsub(tostring(code or ""), "^%s+", "")
+	code = string.gsub(code, "%s+$", "")
+	if code == "" then
+		return false, "Type a code first"
+	end
+	for _ = 1, 4 do
+		local reply = invoke("Code", code)
+		if type(reply) == "table" and reply.ok then
+			noteActivity("Redeemed code " .. code)
+			return true, "Redeemed " .. code
+		end
+		local msg = replyText(reply)
+		if not string.find(string.lower(msg), "slow down", 1, true) then
+			return false, msg
+		end
+		task.wait(2.2)
+	end
+	return false, "The game says slow down, try again in a moment"
 end
 
 -- Player helpers.
@@ -1962,6 +2669,8 @@ local function installHub()
 	local heroTab = Window:Tab({ Title = "Heroes", Icon = "swords" })
 	local summonTab = Window:Tab({ Title = "Summon", Icon = "sparkles" })
 	local battleTab = Window:Tab({ Title = "Battle", Icon = "zap" })
+	local modesTab = Window:Tab({ Title = "Modes", Icon = "map" })
+	local extrasTab = Window:Tab({ Title = "Extras", Icon = "package" })
 	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
 	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
 	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
@@ -2003,7 +2712,7 @@ local function installHub()
 			Icon = "sparkles",
 			Callback = function()
 				elevate()
-				confirm("Use the recommended settings?", "Turns on every feature: best team, scrolls, grade ups, awakening, free + gem summons (keeps " .. tostring(STATE.keepGems) .. " gems), max speed and auto claim. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on every feature: best team, scrolls, grade ups, awakening, free + gem summons (keeps " .. tostring(STATE.keepGems) .. " gems), max speed, auto claim, story, raids, boss rush, pets, crests, ramen, tavern and guild. Your look settings stay as they are.", function()
 					for key, value in pairs(STATE.recommended or {}) do
 						STATE[key] = value
 					end
@@ -2044,6 +2753,7 @@ local function installHub()
 		local summonBox = section(summonTab, "Summon", "sparkles")
 		toggle(summonBox, "Auto Free Summon", "autoFreeSummon", "Uses the free x10 summon every day")
 		toggle(summonBox, "Auto Summon With Gems", "autoSummon", "Keeps summoning on the main banner while you have more gems than the amount you keep")
+		toggle(summonBox, "Stop On Mythic+", "stopOnMythic", "Turns Auto Summon With Gems off as soon as you pull a Mythic or Secret hero")
 		choice(summonBox, "Summon Size", "x10 is the usual pull. x50 needs enough gems for 50", SUMMON_OPTIONS, function()
 			return STATE.summonCount
 		end, function(option)
@@ -2071,9 +2781,74 @@ local function installHub()
 		battleInfo = info(battleBox, "Waves", "Loading...")
 	end
 
+	local modesInfo
+	do
+		local storyBox = section(modesTab, "Story", "book-open")
+		toggle(storyBox, "Auto Story", "autoStory", "Plays the next story stage over and over (gems, pet eggs, fragments, gear). If a stage is lost twice it goes back to waves for 15 min so your team can grow")
+
+		local raidBox = section(modesTab, "Raids", "skull")
+		toggle(raidBox, "Auto Raid", "autoRaid", "Starts solo raids (medals for awakening, gear). A lost raid waits 20 min before trying again")
+		choice(raidBox, "Raid Boss", "Which raid boss to fight. Rotate takes turns", RAID_BOSS_OPTIONS, function()
+			return STATE.raidBoss
+		end, function(option)
+			STATE.raidBoss = option
+		end)
+		choice(raidBox, "Raid Difficulty", "Auto picks the hardest one your team clearly beats (1.5x its power target)", RAID_DIFF_OPTIONS, function()
+			return STATE.raidDiff
+		end, function(option)
+			STATE.raidDiff = option
+		end)
+
+		local rushBox = section(modesTab, "Boss Rush", "flame")
+		toggle(rushBox, "Auto Boss Rush", "autoRush", "Runs the Tailed Beast Rush once an hour when your team has its power target. You keep rewards for every boss you beat")
+
+		modesInfo = info(modesTab, "Runs", "Loading...")
+	end
+
+	local extrasInfo
+	do
+		local petBox = section(extrasTab, "Pets", "paw-print")
+		toggle(petBox, "Auto Hatch Eggs", "autoHatch", "Hatches your pet and beast eggs (10 at a time). The game puts your best pet on by itself")
+		toggle(petBox, "Auto Fuse Pet Copies", "autoFusePets", "Feeds copies of the same pet into it for stars (your equipped pet first). Locked pets are never used")
+
+		local crestBox = section(extrasTab, "Crests", "shield")
+		toggle(crestBox, "Auto Roll Crests", "autoCrest", "Spends crest tokens on your team (weakest crest first). A new crest only replaces the old one if it's a higher rarity")
+
+		local ramenBox = section(extrasTab, "Ramen", "soup")
+		toggle(ramenBox, "Auto Cook + Eat", "autoRamen", "Keeps a meal buff on: cooks the best meal your ingredients allow and eats it when the last one runs out")
+
+		local tavernBox = section(extrasTab, "Tavern & Guild", "beer")
+		toggle(tavernBox, "Auto Tavern Quests", "autoTavern", "Sends heroes that aren't in your team on tavern quests and collects them. The game only allows this in a guild")
+		toggle(tavernBox, "Auto Guild Check-in", "autoGuild", "Daily guild check-in plus guild and guild boss rewards (only when you're in a guild)")
+
+		extrasInfo = info(extrasTab, "Extras", "Loading...")
+	end
+
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
 		toggle(claimBox, "Auto Claim", "autoClaim", "Daily gift, missions + bonus, achievements, Index collection rewards, offline rewards and World Boss bags")
+
+		local codeBox = section(rewardTab, "Codes", "ticket")
+		local typedCode = ""
+		if type(codeBox) == "table" and type(codeBox.Input) == "function" then
+			elevate()
+			pcall(function()
+				codeBox:Input({
+					Title = "Code",
+					Desc = "Codes are case sensitive",
+					Placeholder = "Type a code",
+					Callback = function(text)
+						typedCode = tostring(text or "")
+					end,
+				})
+			end)
+		end
+		button(codeBox, "Redeem Code", nil, "ticket", function()
+			task.spawn(function()
+				local ok, why = STATE.redeemCode(typedCode)
+				notify(ok and "Code redeemed" or "Code failed", tostring(why))
+			end)
+		end)
 	end
 
 	do
@@ -2259,6 +3034,48 @@ local function installHub()
 			tostring(d.rolls or 0),
 			summon.lastText ~= "" and ("Last: " .. summon.lastText) or "No summons this session yet"
 		))
+		do
+			local function wait(untilClock)
+				local left = math.max(0, math.floor(untilClock - os.clock()))
+				return left > 0 and string.format(" (next try in %d:%02d)", left // 60, left % 60) or ""
+			end
+			local power = teamPower(d, d.team or {})
+			local okStory, diff, stage = pcall(Story.Continue, d)
+			local diffDef = okStory and Story.Diffs and Story.Diffs[diff]
+			local raidIndex, raidDef = STATE.raidDiffNow()
+			local rows = {
+				modes.busy and ("Now playing: " .. modes.busy) or "Now: infinite waves",
+				string.format("Story: next stage %s%s%s", tostring(okStory and stage or "?"), diffDef and diff > 1 and (" (" .. tostring(diffDef.name) .. ")") or "", wait(modes.storyPauseUntil)),
+				raidIndex and ("Raids: " .. tostring(raidDef.name) .. " is beatable" .. wait(modes.raidPauseUntil))
+					or string.format("Raids: team needs %s power for Normal (has %s)", shortNumber((tonumber(Raid and Raid.Diffs and Raid.Diffs[1] and Raid.Diffs[1].rec) or 0) * 1.5), shortNumber(power)),
+				STATE.rushRec() < math.huge and power < STATE.rushRec()
+					and string.format("Boss Rush: team needs %s power (has %s)", shortNumber(STATE.rushRec()), shortNumber(power))
+					or ("Boss Rush: ready once an hour" .. wait(modes.rushPauseUntil)),
+				string.format("Won %d stories (%d lost) · %d raids (%d lost) · %d boss rushes · +%s gems", modes.stories, modes.storyLosses, modes.raids, modes.raidLosses, modes.rushes, shortNumber(modes.gems)),
+			}
+			if modes.lastText ~= "" then
+				rows[#rows + 1] = "Last: " .. modes.lastText
+			end
+			setInfo(modesInfo, table.concat(rows, "\n"))
+
+			local mealId, mealLeftSec = STATE.mealLeft()
+			local crestsDone = 0
+			for _, key in ipairs(d.team or {}) do
+				if type(d.crests) == "table" and d.crests[key] then
+					crestsDone += 1
+				end
+			end
+			local okEggs, eggs = pcall(Pets.Eggs, d, "egg")
+			local okCount, petCount = pcall(Pets.Count, d)
+			local okCap, petCap = pcall(Pets.Cap, d)
+			setInfo(extrasInfo, table.concat({
+				string.format("Pets: %s eggs · %s/%s pets · hatched %d, fused %d", tostring(okEggs and eggs or "?"), tostring(okCount and petCount or "?"), tostring(okCap and petCap or "?"), pets.hatched, pets.fused),
+				string.format("Crests: %s tokens · %d/%d team heroes have one · rolled %d, upgraded %d", shortNumber(d.crestTokens or 0), crestsDone, #(d.team or {}), crest.rolls, crest.upgrades),
+				mealId and string.format("Ramen: %s for %d:%02d more · ate %d", mealName(mealId), mealLeftSec // 60, mealLeftSec % 60, ramen.eaten) or ("Ramen: no meal buff · ate " .. ramen.eaten),
+				"Tavern: " .. ((d.guild or "") == "" and "join a guild to use the tavern board" or (tavern.lastText ~= "" and tavern.lastText or ("sent " .. tavern.sent .. ", collected " .. tavern.collected))),
+				"Guild: " .. ((d.guild or "") == "" and "not in a guild" or (guild.lastText ~= "" and guild.lastText or "waiting")),
+			}, "\n"))
+		end
 		local okSpeed, maxSpeed = pcall(Defs.MaxSpeed, d)
 		setInfo(battleInfo, string.format(
 			"Best wave %s  ·  Kills %s\nSpeed x%s (max x%s)  ·  Auto %s",
@@ -2367,7 +3184,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.0.0"
+STATE.version = "1.1.0"
 
 if running() then
 	elevate()
@@ -2382,14 +3199,21 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
-		for _, step in ipairs({ stepBattle, stepClaims, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam }) do
+		for _, step in ipairs({ stepBattle, stepClaims, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepCrests, stepRamen, stepTavern, stepGuild, stepModes }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
 			end
 			elevate()
 		end
-		STATE.status = (STATE.autoSummon or STATE.autoLevel or STATE.autoTeam or STATE.autoClaim or STATE.autoFreeSummon) and "Running" or "Idle (turn features on)"
+		local anyOn = false
+		for _, key in pairs(FLAG_KEYS) do
+			if string.sub(key, 1, 4) == "auto" and key ~= "autoReconnect" and STATE[key] == true then
+				anyOn = true
+				break
+			end
+		end
+		STATE.status = anyOn and (modes.busy and ("Playing " .. modes.busy) or "Running") or "Idle (turn features on)"
 		task.wait(0.5)
 	end
 end)
