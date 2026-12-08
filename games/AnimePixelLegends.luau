@@ -1578,6 +1578,24 @@ local function handleBusyRefusal(reply)
 	return true
 end
 
+-- A finished story keeps its results screen counted as "in a story" for a
+-- while, and raids / Boss Rush refuse to start until it's closed (a new
+-- story start replaces it by itself). Close it before starting those.
+local function closeStoryResults()
+	if modes.busy or os.clock() - (modes.lastEndAt or -100) > 90 then
+		return
+	end
+	local module = gameModule(ClientFolder, "StoryUI")
+	local check = module and module.InStory
+	if type(check) == "function" then
+		local okCheck, value = pcall(check)
+		if okCheck and value == true then
+			invoke("Story", "leave")
+			task.wait(0.5)
+		end
+	end
+end
+
 local function tryRush(d)
 	if STATE.autoRush ~= true or os.clock() < modes.rushPauseUntil then
 		return false
@@ -1595,6 +1613,7 @@ local function tryRush(d)
 		modes.rushPauseUntil = os.clock() + 300
 		return false
 	end
+	closeStoryResults()
 	pcall(STATE.prepareRunTeam)
 	local reply = invoke("Rush", "start", rush.id)
 	if type(reply) == "table" and reply.ok then
@@ -1620,6 +1639,7 @@ local function tryRaid(d)
 		return false
 	end
 	local boss = raidBossKey()
+	closeStoryResults()
 	pcall(STATE.prepareRunTeam)
 	local reply = invoke("Raid", "create", diffIndex, boss)
 	if type(reply) ~= "table" or not reply.ok then
@@ -1806,17 +1826,20 @@ local function stepModes()
 	if tryWorldBoss() or tryRush(d) then
 		return
 	end
+	-- A turn only counts once a run really started: a start refused while the
+	-- last results screen closes is retried a few seconds later instead.
+	local first, second = tryRaid, tryStory
+	local firstKind, secondKind = "Raid", "Story"
 	if modes.lastKind == "Raid" then
-		if tryStory(d) then
-			modes.lastKind = "Story"
-		elseif tryRaid(d) then
-			modes.lastKind = "Raid"
+		first, second, firstKind, secondKind = tryStory, tryRaid, "Story", "Raid"
+	end
+	if first(d) then
+		if modes.busy == firstKind then
+			modes.lastKind = firstKind
 		end
-	else
-		if tryRaid(d) then
-			modes.lastKind = "Raid"
-		elseif tryStory(d) then
-			modes.lastKind = "Story"
+	elseif second(d) then
+		if modes.busy == secondKind then
+			modes.lastKind = secondKind
 		end
 	end
 end
