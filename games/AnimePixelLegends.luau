@@ -52,6 +52,7 @@ local STATE = {
 	summonCount = "x10",
 	keepGems = "10K",
 	autoTeam = true,
+	teamStyle = "Healer + Tank",
 	autoLevel = true,
 	autoGrade = true,
 	autoAwaken = true,
@@ -175,6 +176,7 @@ local FLAG_KEYS = {
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
 local CHOICES = {
 	SummonCount = { key = "summonCount", options = { "x1", "x10", "x50" } },
+	TeamStyle = { key = "teamStyle", options = { "Healer + Tank", "Max Power" } },
 	SummonBanner = { key = "summonBanner", options = { "Auto", "Standard", "Limited Banner" } },
 	KeepGems = { key = "keepGems", options = { "0", "1K", "5K", "10K", "25K", "50K", "100K" } },
 	RaidBoss = { key = "raidBoss", options = { "Gun Devil", "Siege Golem", "Twin Devils", "Rotate" } },
@@ -412,6 +414,15 @@ local function teamSize()
 	return tonumber(Defs.TeamSize) or 4
 end
 
+local function classOf(key)
+	local def = Defs.Chars and Defs.Chars[key]
+	return def and def.class or "fighter"
+end
+local function isRoleHero(key)
+	local class = classOf(key)
+	return class == "tank" or class == "healer"
+end
+
 -- Potential: what a hero would have fully trained (awakened, max level) at its
 -- current grade, using the game's own power math. Heroes you don't own count
 -- at +0. This is how the hub ranks heroes it should train or summon for.
@@ -448,10 +459,15 @@ local function pickTrainee(d)
 	end
 	train.checkedAt = os.clock()
 	local weakest, weakPower = nil, math.huge
+	-- In a Healer + Tank team only the damage heroes are compared: the
+	-- healer and tank train inside the team.
+	local roleMode = STATE.teamStyle ~= "Max Power"
 	for _, key in ipairs(d.team or {}) do
-		local power = soloPower(d, key)
-		if power < weakPower then
-			weakest, weakPower = key, power
+		if not (roleMode and isRoleHero(key)) then
+			local power = soloPower(d, key)
+			if power < weakPower then
+				weakest, weakPower = key, power
+			end
 		end
 	end
 	local previous = train.key
@@ -463,7 +479,7 @@ local function pickTrainee(d)
 	local best, bestPotential = nil, weakPower * 1.1
 	local previousPotential = 0
 	for key in pairs(d.owned) do
-		if not table.find(d.team, key) then
+		if not table.find(d.team, key) and not (roleMode and isRoleHero(key)) then
 			local lv = levelOf(d, key)
 			local fullyTrained = lv >= maxLevelOf(d, key) and type(d.evo) == "table" and d.evo[key] == true
 			if not fullyTrained then
@@ -931,10 +947,144 @@ local function bestTeam(d)
 	end
 	return pick, best
 end
+-- Role team ("Healer + Tank"). The game's own power targets assume a team of
+-- tank + damage + damage + healer, and its power number only counts healing at
+-- 0.3x even though a healer heals all 4 heroes on every hit. Slot 1 stands at
+-- the front (enemies hit it first), slot 4 at the back.
+-- Heroes in the team get kill XP (about 1.3K a minute each), so an untrained
+-- healer or tank is trained by putting it in the team: the healer first (it's
+-- targeted last so it survives), then the tank, which goes to the front once
+-- it's level 60.
+local TEAM_STYLE_OPTIONS = { "Healer + Tank", "Max Power" }
+local ROLE_READY_LEVEL = 60
+local function roleReady(d, key)
+	return levelOf(d, key) >= ROLE_READY_LEVEL or (type(d.evo) == "table" and d.evo[key] == true)
+end
+local roleCache = { at = -math.huge }
+local function bestOfClass(d, class)
+	local best, bestPotential
+	for key in pairs(d.owned) do
+		if classOf(key) == class then
+			local potential = heroPotential(d, key)
+			if not best or potential > bestPotential then
+				best, bestPotential = key, potential
+			end
+		end
+	end
+	return best
+end
+local function roleTeam(d)
+	if os.clock() - roleCache.at > 120 or roleCache.owned ~= d.owned then
+		roleCache.at, roleCache.owned = os.clock(), d.owned
+		roleCache.tank = bestOfClass(d, "tank")
+		roleCache.healer = bestOfClass(d, "healer")
+	end
+	local tank, healer = roleCache.tank, roleCache.healer
+	if tank and d.owned[tank] == nil then
+		tank = nil
+	end
+	if healer and d.owned[healer] == nil then
+		healer = nil
+	end
+	-- One untrained role hero at a time, healer first.
+	local healerReady = healer and roleReady(d, healer)
+	local useTank = tank and (healerReady or not healer)
+	local tankReady = useTank and roleReady(d, tank)
+	local fixed = {}
+	if healer then
+		table.insert(fixed, healer)
+	end
+	if useTank then
+		table.insert(fixed, tank)
+	end
+	local need = teamSize() - #fixed
+	local pool = {}
+	for key in pairs(d.owned) do
+		local class = classOf(key)
+		if class ~= "tank" and class ~= "healer" then
+			table.insert(pool, { key = key, power = soloPower(d, key) })
+		end
+	end
+	table.sort(pool, function(a, b)
+		return a.power > b.power
+	end)
+	-- Pick the damage heroes with the game's team power (team bonuses count).
+	local damage = {}
+	for index = 1, math.min(need, #pool) do
+		damage[index] = pool[index].key
+	end
+	local function compose(list)
+		local team = {}
+		if tankReady then
+			table.insert(team, tank)
+		end
+		for _, key in ipairs(list) do
+			table.insert(team, key)
+		end
+		if healer then
+			table.insert(team, healer)
+		end
+		if useTank and not tankReady then
+			-- Still training: safest at the very back.
+			table.insert(team, tank)
+		end
+		return team
+	end
+	local best = teamPower(d, compose(damage))
+	local poolSize = math.min(#pool, need + 8)
+	for _ = 1, 2 do
+		local improved = false
+		for slot = 1, #damage do
+			for index = 1, poolSize do
+				local key = pool[index].key
+				if not table.find(damage, key) then
+					local try = table.clone(damage)
+					try[slot] = key
+					local power = teamPower(d, compose(try))
+					if power > best then
+						best, damage, improved = power, try, true
+					end
+				end
+			end
+		end
+		if not improved then
+			break
+		end
+	end
+	table.sort(damage, function(a, b)
+		-- Fighters (melee) in front of ranged heroes.
+		local fa, fb = classOf(a) == "fighter", classOf(b) == "fighter"
+		if fa ~= fb then
+			return fa
+		end
+		return soloPower(d, a) > soloPower(d, b)
+	end)
+	local team = compose(damage)
+	local notes = {}
+	if healer then
+		table.insert(notes, heroName(healer, d) .. " heals" .. (healerReady and "" or " (training in the team)"))
+	end
+	if useTank then
+		table.insert(notes, heroName(tank, d) .. " tanks" .. (tankReady and " up front" or " (training at the back)"))
+	elseif tank then
+		table.insert(notes, heroName(tank, d) .. " joins as tank once the healer is level " .. ROLE_READY_LEVEL)
+	end
+	roleCache.text = table.concat(notes, " · ")
+	return team, teamPower(d, team)
+end
+STATE.roleState = roleCache
+
+local function pickTeam(d)
+	if STATE.teamStyle == "Max Power" then
+		return bestTeam(d)
+	end
+	return roleTeam(d)
+end
+
 STATE.bestTeam = function()
 	local d = data()
 	if d then
-		return bestTeam(d)
+		return pickTeam(d)
 	end
 end
 
@@ -973,12 +1123,39 @@ local function stepTeam(force)
 	end
 	local current = d.team or {}
 	local now = teamPower(d, current)
-	local pick, power = bestTeam(d)
-	if #pick == 0 or sameTeam(pick, current) then
-		team.lastText = "Your team is already the strongest (" .. shortNumber(now) .. " power)"
+	local roleMode = STATE.teamStyle ~= "Max Power"
+	local pick, power = pickTeam(d)
+	local same = sameTeam(pick, current)
+	if same and roleMode then
+		-- Order matters here: slot 1 is the front line.
+		for index, key in ipairs(pick) do
+			if current[index] ~= key then
+				same = false
+				break
+			end
+		end
+	end
+	if #pick == 0 or same then
+		team.lastText = roleMode and ("Team is set: tank front, damage, healer back (" .. shortNumber(now) .. " power)")
+			or ("Your team is already the strongest (" .. shortNumber(now) .. " power)")
 		return
 	end
-	if not force and power < now * 1.03 then
+	if not force and roleMode and power < now * 1.03 then
+		-- Healer/tank already where they belong: don't restart the wave for a
+		-- tiny damage gain.
+		local rolesMatch = #pick == #current
+		for index, key in ipairs(pick) do
+			local class = classOf(key)
+			if (class == "tank" or class == "healer") and current[index] ~= key then
+				rolesMatch = false
+			end
+		end
+		if rolesMatch then
+			team.lastText = "Team is set: tank front, damage, healer back (" .. shortNumber(now) .. " power)"
+			return
+		end
+	end
+	if not force and not roleMode and power < now * 1.03 then
 		team.lastText = "Best team found is only a little stronger; keeping yours"
 		return
 	end
@@ -990,7 +1167,12 @@ local function stepTeam(force)
 			table.insert(names, heroName(key, d))
 		end
 		team.lastText = "Team set: " .. table.concat(names, ", ") .. " (" .. shortNumber(now) .. " → " .. shortNumber(power) .. ")"
-		notify("Stronger team set", shortNumber(now) .. " → " .. shortNumber(power) .. " power")
+		if roleMode then
+			notify("Team set", table.concat(names, ", "))
+		else
+			notify("Stronger team set", shortNumber(now) .. " → " .. shortNumber(power) .. " power")
+		end
+		noteActivity(team.lastText)
 	end
 end
 STATE.setBestTeam = function()
@@ -1275,6 +1457,35 @@ local function rushRec()
 end
 STATE.rushRec = rushRec
 
+-- A start can be refused because another run is going ("Finish the raid
+-- first", "already in a party") - e.g. after re-running the hub mid-run - or
+-- because a finished story's results screen is still up. Wait for a real run;
+-- close a stale results screen.
+local function handleBusyRefusal(reply)
+	local text = string.lower(replyText(reply))
+	if not (string.find(text, "finish", 1, true) or string.find(text, "already in", 1, true)) then
+		return false
+	end
+	local checks = { StoryUI = "InStory", BossRushUI = "InRush", RaidUI = "InRaid" }
+	local labels = { StoryUI = "Story", BossRushUI = "Boss Rush", RaidUI = "Raid" }
+	for moduleName, fnName in pairs(checks) do
+		local module = gameModule(ClientFolder, moduleName)
+		local check = module and module[fnName]
+		if type(check) == "function" then
+			local okCheck, value = pcall(check)
+			if okCheck and value == true then
+				modes.busy, modes.since = labels[moduleName], os.clock()
+				return true
+			end
+		end
+	end
+	invoke("Story", "leave")
+	invoke("Rush", "leave")
+	invoke("Raid", "leave")
+	modes.nextAt = os.clock() + 3
+	return true
+end
+
 local function tryRush(d)
 	if STATE.autoRush ~= true or os.clock() < modes.rushPauseUntil then
 		return false
@@ -1298,6 +1509,9 @@ local function tryRush(d)
 		noteActivity("Started the Boss Rush")
 		return true
 	end
+	if handleBusyRefusal(reply) then
+		return true
+	end
 	modes.rushPauseUntil = os.clock() + 600
 	noteActivity("Boss Rush refused: " .. replyText(reply))
 	return false
@@ -1315,25 +1529,7 @@ local function tryRaid(d)
 	local boss = raidBossKey()
 	local reply = invoke("Raid", "create", diffIndex, boss)
 	if type(reply) ~= "table" or not reply.ok then
-		if string.find(string.lower(replyText(reply)), "finish your", 1, true) then
-			local inRun = false
-			for _, name in ipairs({ "StoryUI", "BossRushUI" }) do
-				local module = gameModule(ClientFolder, name)
-				local check = module and (module.InStory or module.InRush)
-				if type(check) == "function" then
-					local okCheck, value = pcall(check)
-					inRun = inRun or (okCheck and value == true)
-				end
-			end
-			if inRun then
-				-- A run is really going (e.g. the hub was re-run mid-story): wait for it.
-				modes.busy, modes.since = "Story", os.clock()
-				return true
-			end
-			-- Only a finished story's results screen is left: close it and retry.
-			invoke("Story", "leave")
-			invoke("Rush", "leave")
-			modes.nextAt = os.clock() + 3
+		if handleBusyRefusal(reply) then
 			return true
 		end
 		modes.raidPauseUntil = os.clock() + 300
@@ -1369,6 +1565,9 @@ local function tryStory(d)
 		local okStage, def = pcall(Story.Stage, stage)
 		local label = okStage and type(def) == "table" and def.chapter and ("chapter " .. tostring(def.chapter) .. ", stage " .. tostring(stage)) or ("stage " .. tostring(stage))
 		modes.lastText = "Playing story " .. label
+		return true
+	end
+	if handleBusyRefusal(reply) then
 		return true
 	end
 	modes.storyPauseUntil = os.clock() + 600
@@ -1430,8 +1629,24 @@ local function stepModes()
 	if not d then
 		return
 	end
-	-- World Boss while it's up, then Boss Rush (once an hour), raids, story.
-	local _ = tryWorldBoss() or tryRush(d) or tryRaid(d) or tryStory(d)
+	-- World Boss while it's up, then Boss Rush (once an hour), then raids and
+	-- story take turns (raids that always win would otherwise starve story).
+	if tryWorldBoss() or tryRush(d) then
+		return
+	end
+	if modes.lastKind == "Raid" then
+		if tryStory(d) then
+			modes.lastKind = "Story"
+		elseif tryRaid(d) then
+			modes.lastKind = "Raid"
+		end
+	else
+		if tryRaid(d) then
+			modes.lastKind = "Raid"
+		elseif tryStory(d) then
+			modes.lastKind = "Story"
+		end
+	end
 end
 STATE.modeBusy = function()
 	return modes.busy ~= nil
@@ -3283,7 +3498,7 @@ local function installHub()
 			Icon = "sparkles",
 			Callback = function()
 				elevate()
-				confirm("Use the recommended settings?", "Turns on every feature: best team, scrolls, grade ups, awakening, training your next best hero, free + gem summons (keeps " .. tostring(STATE.keepGems) .. " gems), max speed, auto claim, story, raids, boss rush, pets, crests, ramen, tavern and guild. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on every feature: best team (tank + healer), scrolls, grade ups, awakening, training your next best hero, free + gem summons (keeps " .. tostring(STATE.keepGems) .. " gems), max speed, auto claim, story, raids, boss rush, pets, crests, ramen, tavern and guild. Your look settings stay as they are.", function()
 					for key, value in pairs(STATE.recommended or {}) do
 						STATE[key] = value
 					end
@@ -3311,6 +3526,12 @@ local function installHub()
 	do
 		local teamBox = section(heroTab, "Team", "users")
 		toggle(teamBox, "Auto Best Team", "autoTeam", "Every so often puts your strongest 4 heroes in the team, using the game's own team power (team bonuses count). Only swaps when it's clearly stronger, because a swap restarts the wave")
+		choice(teamBox, "Team Style", "Healer + Tank: tank in front, 2 damage heroes, healer at the back (what the game's own power targets assume, and the power number undersells healers). Untrained healers/tanks level up fast inside the team. Max Power: just the 4 highest power numbers", TEAM_STYLE_OPTIONS, function()
+			return STATE.teamStyle
+		end, function(option)
+			STATE.teamStyle = option
+			team.nextAt = 0
+		end)
 		heroInfo = info(teamBox, "Your Team", "Loading...")
 
 		local growBox = section(heroTab, "Level Up", "trending-up")
@@ -3606,9 +3827,14 @@ local function installHub()
 		for slot, key in ipairs(d.team or {}) do
 			local lv, cap = levelOf(d, key)
 			local gradeText = (tonumber(d.owned[key]) or 0) > 0 and (" +" .. tostring(d.owned[key])) or ""
-			teamLines[#teamLines + 1] = string.format("%d. %s%s (%s) · Lv %d/%d", slot, heroName(key, d), gradeText, rarityName(rarityOf(key)), lv, cap)
+			local classDef = Defs.ClassById and Defs.ClassById[classOf(key)]
+			local className = classDef and classDef.name and (string.sub(classDef.name, 1, 1) .. string.lower(string.sub(classDef.name, 2))) or classOf(key)
+			teamLines[#teamLines + 1] = string.format("%d. %s%s (%s %s) · Lv %d/%d", slot, heroName(key, d), gradeText, rarityName(rarityOf(key)), className, lv, cap)
 		end
-		teamLines[#teamLines + 1] = "Team power " .. shortNumber(power)
+		teamLines[#teamLines + 1] = "Team power " .. shortNumber(power) .. " · Style: " .. tostring(STATE.teamStyle or "Healer + Tank")
+		if STATE.teamStyle ~= "Max Power" and STATE.roleState and STATE.roleState.text and STATE.roleState.text ~= "" then
+			teamLines[#teamLines + 1] = STATE.roleState.text
+		end
 		if team.lastText ~= "" then
 			teamLines[#teamLines + 1] = team.lastText
 		end
@@ -3795,7 +4021,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.2"
+STATE.version = "1.4.0"
 
 if running() then
 	elevate()
