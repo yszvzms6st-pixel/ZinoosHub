@@ -486,7 +486,7 @@ end
 
 -- Rewards. Every claim goes through the same remotes the game's own buttons
 -- use and the server decides what you get.
-local claims = { daily = 0, quests = 0, group = 0, gifts = 0 }
+local claims = { daily = 0, quests = 0, group = 0, gifts = 0, star = 0 }
 local function invoke(name, ...)
 	local target = remote(name)
 	if not target then
@@ -549,7 +549,19 @@ local function stepClaims(force)
 	end
 	local now = os.clock()
 	if force then
-		claims.daily, claims.quests, claims.group, claims.gifts = 0, 0, 0, 0
+		claims.daily, claims.quests, claims.group, claims.gifts, claims.star = 0, 0, 0, 0, 0
+	end
+
+	-- Star Pack: the free one-time gift at the lobby stand (+2,500 Ankles).
+	if now >= claims.star and attr("StarPackClaimed") ~= true and remote("StarPack") then
+		claims.star = now + 600
+		local result = invoke("StarPack", "Claim")
+		if okResult(result) then
+			if tonumber(result.aura) == nil then
+				result.aura = 2500
+			end
+			claimed("Star Pack gift", result)
+		end
 	end
 
 	-- Daily reward, ready about 20 hours after the last one.
@@ -1163,18 +1175,83 @@ local function useItem(aim, now)
 	return true
 end
 
-local function closestPickup(root)
+-- Pick the right moment for whatever item you hold. Snowball (range 70,
+-- slows them 2.5 s) gets thrown with a lead; Banana drops behind you when
+-- they're on your back; Smoke (can't be tagged 1.5 s) right before they reach
+-- you; Soda/Spring to get away (runner) or close the gap (infected).
+local function smartItem(root, now, chasing, targetRoot, targetVel, distance)
+	local item = LocalPlayer:GetAttribute("AAAItem")
+	if item == nil or not targetRoot or now < (bot.itemAt or 0) then
+		return false
+	end
+	item = tostring(item)
+	local line = flat(targetRoot.Position - root.Position)
+	if line.Magnitude < 0.1 then
+		return false
+	end
+	-- How hard they're coming at you (runner) or getting away (infected).
+	local closing = -flat(targetVel):Dot(line.Unit)
+	local fire = false
+	local aim = line.Unit
+	if item == "Snowball" then
+		if distance < 60 and distance > 4 and (chasing or distance < 30 or closing > 4) then
+			local lead = flat(targetRoot.Position + targetVel * math.clamp(distance / 80, 0.1, 0.7) - root.Position)
+			aim = lead.Magnitude > 0.1 and lead.Unit or aim
+			fire = true
+		end
+	elseif item == "Banana" then
+		local behind = flat(root.AssemblyLinearVelocity):Dot(line) < 0
+		fire = (chasing and distance < 25) or (not chasing and distance < 16 and behind)
+	elseif item == "Smoke" then
+		fire = chasing or (distance < 7 and closing > 2)
+	elseif item == "Soda" then
+		fire = (chasing and distance > 8 and distance < 45) or (not chasing and distance < 16 and closing > 2)
+	elseif item == "Spring" then
+		fire = (chasing and distance > 10 and distance < 30) or (not chasing and distance < 12)
+	else
+		fire = distance < 20
+	end
+	if fire and useItem(aim, now) then
+		noteActivity("Used " .. item)
+		return true
+	end
+	return false
+end
+
+local function closestPickup(root, maxDistance)
 	local folder = Workspace:FindFirstChild("AAAPickups")
 	if not folder then
 		return nil
 	end
-	local best, bestDistance = nil, 36
+	-- Some pickups sit up on ledges. Skip ones you can't reach, and give up on
+	-- one you've chased for 2.5 s without getting closer (no circling it).
+	local now = os.clock()
+	bot.pickupBan = bot.pickupBan or {}
+	local limit = maxDistance or 36
+	local best, bestDistance, bestChild = nil, math.huge, nil
 	for _, child in ipairs(folder:GetChildren()) do
 		local pos = child:IsA("BasePart") and child.Position or child:GetPivot().Position
 		local distance = flat(pos - root.Position).Magnitude
-		if distance < bestDistance then
-			best, bestDistance = pos, distance
+		local reachable = math.abs(pos.Y - root.Position.Y) < 7
+		-- The one you're already going for counts as closer, so you don't flip
+		-- between it and something else every few frames.
+		local score = child == bot.pickupChild and distance - 25 or distance
+		if reachable and now >= (bot.pickupBan[child] or 0) and score < limit and score < bestDistance then
+			best, bestDistance, bestChild = pos, distance, child
 		end
+	end
+	if not bestChild then
+		bot.pickupChild = nil
+		return nil
+	end
+	if bot.pickupChild ~= bestChild then
+		bot.pickupChild, bot.pickupSince, bot.pickupBest = bestChild, now, bestDistance
+	elseif bestDistance < bot.pickupBest - 3 then
+		bot.pickupSince, bot.pickupBest = now, bestDistance
+	elseif now - bot.pickupSince > 2.5 then
+		bot.pickupBan[bestChild] = now + 15
+		bot.pickupChild = nil
+		return nil
 	end
 	return best
 end
@@ -2303,7 +2380,13 @@ local function botLogic()
 		end
 		bot.status = (mode == "BombTag" and "Passing the bomb to " or "Chasing ") .. nearest.name .. string.format(" (%d studs)", nearestDistance)
 		local steering = userControl
-		if STATE.autoPlay == true and not userControl then
+		-- Infected with empty hands and nobody close: grab the powerup on the way.
+		local itemPickup = STATE.autoPlay == true and not userControl and mode == "Infection" and LocalPlayer:GetAttribute("AAAItem") == nil and nearestDistance > 28 and closestPickup(root, 30)
+		if itemPickup then
+			bot.status = "Infected: grabbing a powerup"
+			steerTo(root, itemPickup, 40, true)
+			steering = true
+		elseif STATE.autoPlay == true and not userControl then
 			local lead = flat(nearestRoot.Position + nearestVel * 0.35 - root.Position)
 			if lead.Magnitude > 0.5 then
 				local direct = nearestDistance < 12 and pathScore(root, lead.Unit) >= 0
@@ -2334,12 +2417,9 @@ local function botLogic()
 			bot.pounceAt = now + 3.6
 			pcall(mod.DemoJuke, "Pounce")
 		end
-		-- Infected: soda and a snowball are how you actually catch a runner.
-		if mode == "Infection" and nearestDistance < 50 and nearestDistance > 7 then
-			local aim = flat(nearestRoot.Position + nearestVel * 0.25 - root.Position)
-			if aim.Magnitude > 0.1 then
-				useItem(aim.Unit, now)
-			end
+		-- Infected: snowball them, soda after them.
+		if STATE.autoPlay == true and (mode == "Infection" or mode == "ShadowHunt") then
+			smartItem(root, now, true, nearestRoot, nearestVel, nearestDistance)
 		end
 		return steering
 	end
@@ -2371,12 +2451,21 @@ local function botLogic()
 	end
 	-- Flee inside 45 studs, keep fleeing until 58 (no flip-flopping at the edge).
 	-- Pass the Bomb: stay well clear. Baiting the holder is how you catch the bomb.
-	-- Infection: one tag and you join them, so never walk up on them to style.
+	-- Infection: go at them and break them, unless 3+ infected are on you
+	-- (then you'd just get swarmed), so run from a crowd.
 	local fleeRange = bot.fleeing and 58 or 45
-	local bait = STATE.baitChasers == true and mode ~= "BombTag" and mode ~= "Infection"
+	local crowd = 0
+	if mode == "Infection" then
+		for _, other in ipairs(others()) do
+			if CHASER_ROLES[other.role] and not other.frozen and flat(other.root.Position - root.Position).Magnitude < 40 then
+				crowd += 1
+			end
+		end
+	end
+	local bait = STATE.baitChasers == true and mode ~= "BombTag" and (mode ~= "Infection" or crowd < 3)
 	if mode == "BombTag" then
 		fleeRange = bot.fleeing and 110 or 85
-	elseif mode == "Infection" then
+	elseif mode == "Infection" and not bait then
 		fleeRange = bot.fleeing and 105 or 80
 	elseif bait then
 		fleeRange = bot.fleeing and 80 or 70
@@ -2413,16 +2502,13 @@ local function botLogic()
 		elseif nearestDistance >= 24 then
 			bot.baitSide = 0
 		end
-		if mode == "Infection" and nearestDistance < 24 then
-			local aim = flat(nearestRoot.Position + nearestVel * 0.2 - root.Position)
-			if aim.Magnitude > 0.1 then
-				useItem(aim.Unit, now)
-			end
+		if mode == "Infection" or mode == "ShadowHunt" then
+			smartItem(root, now, false, nearestRoot, nearestVel, nearestDistance)
 		end
 		local turn = 7
 		if mode == "BombTag" then
 			turn = 11
-		elseif mode == "Infection" then
+		elseif mode == "Infection" and not bait then
 			turn = 13
 		end
 		smoothMove(root, bestDirection(root, want), turn)
@@ -2430,10 +2516,12 @@ local function botLogic()
 			local verb = "Running from "
 			if mode == "BombTag" then
 				verb = "Staying away from the bomb, "
-			elseif mode == "Infection" then
-				verb = "Staying clear of "
+			elseif bait and nearestDistance >= 24 then
+				verb = "Going at "
 			elseif bait and nearestDistance > 9 and nearestDistance < 24 then
 				verb = "Baiting "
+			elseif mode == "Infection" then
+				verb = crowd >= 3 and "Too many on you, running from " or "Staying clear of "
 			end
 			bot.status = verb .. nearest.name .. string.format(" (%d studs)", nearestDistance)
 		end
@@ -2449,12 +2537,21 @@ local function botLogic()
 		bot.status = nearestRoot and "Safe, chaser far away" or "Safe"
 	end
 	if STATE.autoPlay == true and not userControl then
-		local pickup = mode == "Infection" and LocalPlayer:GetAttribute("AAAItem") == nil and (not nearestRoot or nearestDistance > 70) and closestPickup(root)
+		local pickup = mode == "Infection" and LocalPlayer:GetAttribute("AAAItem") == nil and (not nearestRoot or nearestDistance > 35) and closestPickup(root, 45)
 		if pickup then
 			-- Run straight over it (a lazy turn just orbits it).
 			bot.status = "Infection: grabbing a powerup"
 			steerTo(root, pickup, 40, true)
 			return true
+		end
+		-- Infection with Bait Chasers: go find someone to cook instead of hiding.
+		if mode == "Infection" and bait and nearestRoot then
+			local toward = flat(nearestRoot.Position - root.Position)
+			if toward.Magnitude > 0.1 then
+				bot.status = "Hunting " .. nearest.name .. string.format(" (%d studs)", nearestDistance)
+				smoothMove(root, bestDirection(root, rotateFlat(toward.Unit, math.rad(20) * ((bot.baitSide or 0) ~= 0 and bot.baitSide or 1))), 5)
+				return true
+			end
 		end
 		local bias = Vector3.zero
 		if nearestRoot then
@@ -4075,7 +4172,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.7"
+STATE.version = "1.3.8"
 
 if running() then
 	elevate()
