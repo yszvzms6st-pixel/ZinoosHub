@@ -197,7 +197,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { votes = 0, unAfk = 0, claims = 0, spins = 0, jukes = 0, breaks = 0, shots = 0, steals = 0, combos = 0 }
+local stats = { votes = 0, unAfk = 0, claims = 0, spins = 0, jukes = 0, breaks = 0, shots = 0, steals = 0, combos = 0, crossings = 0 }
 STATE.stats = stats
 STATE.activity = {}
 
@@ -1539,7 +1539,8 @@ local function specialLogic(mode, root, mod, now, userControl)
 		return true, userControl
 	end
 
-	-- Anything else (Duels, new modes): if the game lets you tag, chase the other
+
+-- Anything else (Duels, new modes): if the game lets you tag, chase the other
 	-- side and tag; if not, run from them.
 	local list = enemies()
 	local target, distance, targetVel = closest(root, list)
@@ -1567,6 +1568,267 @@ local function specialLogic(mode, root, mod, now, userControl)
 	end
 	bot.status = modeName(mode) .. ": safe"
 	return true, userControl
+end
+
+	-- Chase Tag crossings. A cross is running from one end zone to the other
+-- (ZoneA / ZoneB). That is the 300-point score, plus a time bonus. The round
+-- is a series of runs: someone is picked, they choose SOLO (they cross alone
+-- first) or TOGETHER (everyone goes). The start zone turns deadly, so the
+-- runner has to reach the other side. Once you are Safe, stay in that zone.
+local chase = { phase = nil, startZone = nil, target = nil, chosen = false, run = 0, choseAt = 0, pickedAt = 0, safeAt = 0 }
+local chaseZoneCache = { at = 0, zones = nil }
+
+local function chaseArena()
+	local privateRound = LocalPlayer:GetAttribute("PrivateRound") == true and LocalPlayer:GetAttribute("Match") ~= nil
+	if privateRound then
+		local name = LocalPlayer:GetAttribute("PrivateArena")
+		local folder = Workspace:FindFirstChild("PrivateArenas")
+		return type(name) == "string" and folder and folder:FindFirstChild(name) or nil
+	end
+	return Workspace:FindFirstChild("Arena")
+end
+
+local function chaseZones()
+	local now = os.clock()
+	local cached = chaseZoneCache.zones
+	if cached and cached.A and cached.A.Parent and cached.B and cached.B.Parent and now - chaseZoneCache.at < 1 then
+		return cached
+	end
+	local arena = chaseArena()
+	local _, root = character()
+	if not arena or not root then
+		return nil
+	end
+	local best, bestDistance = nil, math.huge
+	for _, part in ipairs(arena:GetDescendants()) do
+		if part.Name == "ZoneA" and part:IsA("BasePart") and part.Parent then
+			local other = part.Parent:FindFirstChild("ZoneB")
+			if other and other:IsA("BasePart") then
+				local distance = math.min(flat(part.Position - root.Position).Magnitude, flat(other.Position - root.Position).Magnitude)
+				if distance < bestDistance then
+					best, bestDistance = { A = part, B = other }, distance
+				end
+			end
+		end
+	end
+	chaseZoneCache.at = now
+	chaseZoneCache.zones = best
+	return best
+end
+
+local function insideZone(zone, position)
+	if not zone then
+		return false
+	end
+	local localPos = zone.CFrame:PointToObjectSpace(position)
+	return math.abs(localPos.X) <= zone.Size.X * 0.5 and math.abs(localPos.Z) <= zone.Size.Z * 0.5 and localPos.Y > -8 and localPos.Y < 30
+end
+
+local function zoneKeyAt(zones, position)
+	if insideZone(zones.A, position) then
+		return "A"
+	end
+	if insideZone(zones.B, position) then
+		return "B"
+	end
+	return nil
+end
+
+local function otherZoneKey(key)
+	if key == "A" then
+		return "B"
+	end
+	if key == "B" then
+		return "A"
+	end
+	return nil
+end
+
+-- True when this run is yours to cross: together, or you were the one picked.
+local function myCross()
+	local phase = chase.phase
+	if phase == "Run" then
+		return true
+	end
+	if (phase == "Solo" or phase == "Final") and chase.chosen then
+		return true
+	end
+	return false
+end
+
+local function crossDestination(zones, root)
+	local key = chase.target
+	if key == chase.startZone then
+		key = nil
+	end
+	if key ~= "A" and key ~= "B" then
+		key = otherZoneKey(chase.startZone)
+	end
+	if key ~= "A" and key ~= "B" then
+		key = otherZoneKey(zoneKeyAt(zones, root.Position)) or "B"
+	end
+	return zones[key], key
+end
+
+-- Stay inside a zone. Walk back to the middle if you drift, otherwise a small
+-- wander so the game does not mark you AFK.
+local function holdZone(root, zone)
+	local toward = flat(zone.Position - root.Position)
+	local room = math.min(zone.Size.X, zone.Size.Z) * 0.35
+	if toward.Magnitude > math.max(room, 6) then
+		steerTo(root, zone.Position, 10)
+		return
+	end
+	drive.wanderT = (drive.wanderT or 0) + 0.03
+	local drift = rotateFlat(drive.heading or myForward(root), math.sin(drive.wanderT * 0.9) * 0.4)
+	if pathScore(root, drift) < 0 then
+		drift = bestDirection(root, toward.Magnitude > 0.1 and toward.Unit or drift)
+	end
+	smoothMove(root, drift, 3)
+end
+
+-- Returns true when Chase Tag movement is handled (cross, hold, or downed).
+local function chaseCross(root, threatRoot, threatDistance)
+	local char = LocalPlayer.Character
+	local downed = char and (char:GetAttribute("Downed") == true or char:HasTag("AAADowned"))
+	if downed then
+		bot.status = "Downed, waiting for a pickup"
+		setMove(nil)
+		return true
+	end
+	local zones = chaseZones()
+	if not zones then
+		return false
+	end
+	if LocalPlayer:GetAttribute("Safe") == true then
+		local here = zoneKeyAt(zones, root.Position)
+		local home = (here and zones[here]) or zones[chase.target] or zones[otherZoneKey(chase.startZone)]
+		bot.status = "Crossed in, holding the safe zone"
+		if home then
+			holdZone(root, home)
+		end
+		return true
+	end
+	if not myCross() then
+		local homeKey = chase.startZone or zoneKeyAt(zones, root.Position)
+		local home = homeKey and zones[homeKey]
+		if chase.phase == "Solo" or chase.phase == "Final" then
+			bot.status = "Waiting, it is not your run"
+		elseif chase.phase == nil then
+			return false
+		else
+			bot.status = "Waiting for the run"
+		end
+		if home then
+			holdZone(root, home)
+			return true
+		end
+		return false
+	end
+	local dest = crossDestination(zones, root)
+	if not dest then
+		return false
+	end
+	local want = flat(dest.Position - root.Position)
+	local distance = want.Magnitude
+	bot.status = string.format("Crossing to the other side (%d studs)", distance)
+	if distance < 4 then
+		holdZone(root, dest)
+		return true
+	end
+	-- A chaser in the way: keep going at the zone, but step off their line so
+	-- the cross still happens and the ankle breaker gets a clean angle.
+	if threatRoot and threatDistance and threatDistance < 16 and threatDistance > 0.1 then
+		local away = flat(root.Position - threatRoot.Position)
+		local side = Vector3.new(-want.Z, 0, want.X)
+		local sign = away.Magnitude > 0.1 and side:Dot(away) >= 0 and 1 or -1
+		want = (want.Unit * 1.15 + side.Unit * sign * 0.5).Unit
+	end
+	smoothMove(root, bestDirection(root, want.Unit), distance < 30 and 12 or 8)
+	return true
+end
+
+local function chaseChoice(action, value)
+	local event = remote("ChaseChoice")
+	if not event then
+		return false
+	end
+	return pcall(event.FireServer, event, action, value)
+end
+
+local function hookChase()
+	local roundEvent = remote("RoundEvent")
+	if roundEvent then
+		trackConnection(roundEvent.OnClientEvent:Connect(function(mode, packet, privateFlag)
+			if mode ~= "ChaseTag" or type(packet) ~= "table" or packet.kind ~= "Phase" then
+				return
+			end
+			local privateRound = LocalPlayer:GetAttribute("PrivateRound") == true and LocalPlayer:GetAttribute("Match") ~= nil
+			if (privateFlag == true) ~= privateRound then
+				return
+			end
+			chase.phase = packet.phase
+			chase.run = tonumber(packet.run) or chase.run
+			if packet.target == "A" or packet.target == "B" then
+				chase.target = packet.target
+			end
+			if packet.startZone == "A" or packet.startZone == "B" then
+				chase.startZone = packet.startZone
+			end
+			if typeof(packet.chosenModel) == "Instance" then
+				chase.chosen = packet.chosenModel == LocalPlayer.Character
+			end
+			if packet.phase == "Intro" then
+				chase.chosen = false
+				chase.startZone = nil
+				chase.target = nil
+			end
+		end))
+	end
+	local notify = remote("Notify")
+	if notify then
+		trackConnection(notify.OnClientEvent:Connect(function(mode, packet)
+			if mode ~= "ChaseTag" or type(packet) ~= "table" or STATE.autoPlay ~= true then
+				return
+			end
+			local now = os.clock()
+			if packet.kind == "Choose" and now - chase.choseAt > 1.5 then
+				chase.choseAt = now
+				if chaseChoice("choose", "solo") then
+					noteActivity("Chose SOLO, so you cross first")
+				end
+			elseif packet.kind == "Pick" and type(packet.runners) == "table" and now - chase.pickedAt > 1.5 then
+				local mine = LocalPlayer.Name
+				local display = LocalPlayer.DisplayName
+				local pick = nil
+				for _, runner in ipairs(packet.runners) do
+					local text = tostring(runner)
+					if runner == LocalPlayer or runner == LocalPlayer.Character or text == mine or text == display then
+						pick = runner
+						break
+					end
+				end
+				if pick ~= nil then
+					chase.pickedAt = now
+					if chaseChoice("pick", pick) then
+						noteActivity("Picked you for the cross")
+					end
+				end
+			end
+		end))
+	end
+	trackConnection(LocalPlayer:GetAttributeChangedSignal("Safe"):Connect(function()
+		if LocalPlayer:GetAttribute("Safe") ~= true or roundAttr("Mode") ~= "ChaseTag" then
+			return
+		end
+		local now = os.clock()
+		if now - chase.safeAt < 2 then
+			return
+		end
+		chase.safeAt = now
+		stats.crossings = (stats.crossings or 0) + 1
+		noteActivity("Crossed in")
+	end))
 end
 
 local function botLogic()
@@ -1681,6 +1943,11 @@ local function botLogic()
 		return true
 	end
 	bot.cutDir = nil
+	-- Chase Tag: cross end to end when it is your run (300 points). Combos above
+	-- still break a chaser who commits on the way.
+	if mode == "ChaseTag" and chaseCross(root, nearestRoot, nearestDistance) then
+		return true
+	end
 	-- Flee inside 45 studs, keep fleeing until 58 (no flip-flopping at the edge).
 	local fleeRange = bot.fleeing and 58 or 45
 	if STATE.baitChasers == true then
@@ -1810,6 +2077,8 @@ task.spawn(function()
 		conn:Disconnect()
 	end)
 end)
+
+hookChase()
 
 -- Anti AFK. Roblox kicks after 20 idle minutes. A VirtualUser click covers
 -- Roblox; a tiny mouse move through VirtualInputManager covers idle checks
@@ -3006,7 +3275,7 @@ local function installHub()
 	local botInfo, rewardsInfo
 	do
 		local playBox = section(playTab, "Auto Play", "zap")
-		toggle(playBox, "Auto Play Rounds", "autoPlay", "Plays every mode for you: runs from chasers and tags runners (Chase Tag, Infection, Bomb Tag, Duels), drives to the hoop and dunks, shoots and steals (basketball and football), hunts your Shadow Hunt target, steals Glowing Tails from behind. Bots count too. Press any move key to take over")
+		toggle(playBox, "Auto Play Rounds", "autoPlay", "Plays every mode for you: in Chase Tag it crosses end to end for the 300 point run (picks you, chooses SOLO), runs from chasers and tags runners (Infection, Bomb Tag, Duels), drives to the hoop and dunks, shoots and steals (basketball and football), hunts your Shadow Hunt target, steals Glowing Tails from behind. Bots count too. Press any move key to take over")
 		toggle(playBox, "Auto Juke", "autoJuke", "Breaks ankles with real combos (Crossover into Cut back, Hesi into Crossover, Spin into Cut, Double Crossover, Stepback, Triple Cut, Slide Under). Picks the move for how they come at you, times it like a person, never the same combo twice in a row. As the chaser it pounces. Works while you play yourself too")
 		toggle(playBox, "Bait Chasers", "baitChasers", "Runs across chasers instead of straight away so they commit at you, then breaks their ankles. More ankle breaks, but riskier")
 	botInfo = info(playBox, "Status", "Waiting for a round")
@@ -3193,7 +3462,7 @@ local function installHub()
 		setCardTitle(roundCard, "Round: " .. name)
 		setInfo(roundCard, line)
 		local lines = {
-			string.format("Ankles broken %d  ·  Combos %d  ·  Jukes %d  ·  Rewards %d  ·  Spins %d", stats.breaks, stats.combos, stats.jukes, stats.claims, stats.spins),
+			string.format("Ankles broken %d  ·  Combos %d  ·  Jukes %d  ·  Crossings %d  ·  Rewards %d  ·  Spins %d", stats.breaks, stats.combos, stats.jukes, stats.crossings or 0, stats.claims, stats.spins),
 			string.format("Shots %d  ·  Steals %d  ·  AFK turned off %d  ·  Votes %d", stats.shots, stats.steals, stats.unAfk, stats.votes),
 		}
 		if STATE.antiAfk == true then
@@ -3322,7 +3591,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.0"
+STATE.version = "1.3.0"
 
 if running() then
 	elevate()
