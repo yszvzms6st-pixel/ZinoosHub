@@ -61,6 +61,7 @@ local STATE = {
 	stopOnMythic = false,
 	summonBanner = "Auto",
 	autoStory = true,
+	autoStars = true,
 	autoRaid = true,
 	raidBoss = "Rotate",
 	raidDiff = "Auto",
@@ -148,6 +149,7 @@ local FLAG_KEYS = {
 	AutoClaim = "autoClaim",
 	StopOnMythic = "stopOnMythic",
 	AutoStory = "autoStory",
+	AutoStars = "autoStars",
 	AutoRaid = "autoRaid",
 	AutoRush = "autoRush",
 	AutoHatch = "autoHatch",
@@ -1328,6 +1330,7 @@ local modes = {
 	since = 0,
 	nextAt = 0,
 	storyFails = {},
+	replayBlock = {},
 	storyPauseUntil = 0,
 	raidPauseUntil = 0,
 	rushPauseUntil = 0,
@@ -1353,8 +1356,29 @@ local function onBattleEvent(name, payload)
 	end
 	if name == "storyend" then
 		modes.busy = nil
+		modes.lastEndAt = os.clock()
 		modes.gems += tonumber(payload.gems) or 0
 		local stage = tonumber(payload.stage) or 0
+		local replay = modes.replay
+		if replay and replay.stage == stage and tostring(replay.diff) == tostring(payload.diff) then
+			-- A star replay: never counts toward the "lost twice" pause.
+			modes.replay = nil
+			local key = tostring(replay.diff) .. ":" .. tostring(stage)
+			if payload.win == true then
+				local stars = tonumber(payload.stars) or 0
+				modes.starReplays = (modes.starReplays or 0) + 1
+				modes.lastText = string.format("Replayed stage %d: %d stars (+%s gems)", stage, stars, tostring(payload.gems or 0))
+				if stars < 3 then
+					modes.replayBlock[key] = os.clock() + 600
+				end
+			else
+				modes.replayBlock[key] = os.clock() + 1800
+				modes.lastText = string.format("Star replay of stage %d lost, skipping it for 30 min", stage)
+			end
+			modes.nextAt = os.clock() + 2
+			noteActivity(modes.lastText)
+			return
+		end
 		local key = tostring(payload.diff) .. ":" .. tostring(stage)
 		if payload.win == true then
 			modes.stories += 1
@@ -1376,6 +1400,7 @@ local function onBattleEvent(name, payload)
 		noteActivity(modes.lastText)
 	elseif name == "raidend" then
 		modes.busy = nil
+		modes.lastEndAt = os.clock()
 		task.spawn(invoke, "Raid", "leave")
 		if payload.result == "win" then
 			modes.raids += 1
@@ -1390,6 +1415,7 @@ local function onBattleEvent(name, payload)
 		noteActivity(modes.lastText)
 	elseif name == "rushend" then
 		modes.busy = nil
+		modes.lastEndAt = os.clock()
 		modes.rushes += 1
 		modes.gems += tonumber(payload.gems) or 0
 		modes.rushPauseUntil = os.clock() + 3600
@@ -1515,10 +1541,22 @@ STATE.rushRec = rushRec
 -- first", "already in a party") - e.g. after re-running the hub mid-run - or
 -- because a finished story's results screen is still up. Wait for a real run;
 -- close a stale results screen.
+local RUN_CHECKS = {
+	Story = { "StoryUI", "InStory" },
+	["Boss Rush"] = { "BossRushUI", "InRush" },
+	Raid = { "RaidUI", "InRaid" },
+}
+
 local function handleBusyRefusal(reply)
 	local text = string.lower(replyText(reply))
 	if not (string.find(text, "finish", 1, true) or string.find(text, "already in", 1, true)) then
 		return false
+	end
+	-- A story that just ended still has its results screen up: try again in
+	-- a few seconds instead of waiting on it.
+	if os.clock() - (modes.lastEndAt or -100) < 10 then
+		modes.nextAt = os.clock() + 4
+		return true
 	end
 	local checks = { StoryUI = "InStory", BossRushUI = "InRush", RaidUI = "InRaid" }
 	local labels = { StoryUI = "Story", BossRushUI = "Boss Rush", RaidUI = "Raid" }
@@ -1606,14 +1644,65 @@ local function tryRaid(d)
 	return false
 end
 
-local function tryStory(d)
-	if STATE.autoStory ~= true or os.clock() < modes.storyPauseUntil then
+-- Star replays: beaten stages with fewer than 3 stars pay gems for the
+-- missing stars. Played when there's no new stage the team can beat right now
+-- (the next one was lost twice, or its power target is above the team's).
+local function tryStarReplay(d)
+	if STATE.autoStars ~= true then
 		return false
+	end
+	local power = STATE.runTeamPower and STATE.runTeamPower(d) or teamPowerNow(d)
+	local pickStage, pickDiff, pickRec
+	for diffIndex, diffDef in ipairs(Story.Diffs or {}) do
+		local stars = type(diffDef) == "table" and d[diffDef.key]
+		if type(stars) == "table" then
+			for stage, count in pairs(stars) do
+				stage, count = tonumber(stage), tonumber(count) or 0
+				if stage and count > 0 and count < 3 and os.clock() >= (modes.replayBlock[diffIndex .. ":" .. stage] or 0) then
+					local okRec, rec = pcall(Story.RecPower, stage, diffIndex)
+					rec = okRec and tonumber(rec) or math.huge
+					if rec * 1.2 <= power and (not pickRec or rec < pickRec) then
+						pickStage, pickDiff, pickRec = stage, diffIndex, rec
+					end
+				end
+			end
+		end
+	end
+	if not pickStage then
+		return false
+	end
+	pcall(STATE.prepareRunTeam)
+	local reply = invoke("Story", "start", pickStage, pickDiff)
+	if type(reply) == "table" and reply.ok then
+		modes.busy, modes.since = "Story", os.clock()
+		modes.replay = { stage = pickStage, diff = pickDiff }
+		modes.lastText = "Replaying stage " .. pickStage .. " for 3 stars"
+		return true
+	end
+	if handleBusyRefusal(reply) then
+		return true
+	end
+	modes.replayBlock[pickDiff .. ":" .. pickStage] = os.clock() + 1800
+	return false
+end
+
+local function tryStory(d)
+	if STATE.autoStory ~= true then
+		return false
+	end
+	if os.clock() < modes.storyPauseUntil then
+		return tryStarReplay(d)
 	end
 	local ok, diff, stage = pcall(Story.Continue, d)
 	if not ok or not tonumber(diff) or not tonumber(stage) then
-		modes.storyPauseUntil = os.clock() + 600
-		return false
+		return tryStarReplay(d)
+	end
+	do
+		local okRec, rec = pcall(Story.RecPower, stage, diff)
+		local power = STATE.runTeamPower and STATE.runTeamPower(d) or teamPowerNow(d)
+		if okRec and tonumber(rec) and power < tonumber(rec) and tryStarReplay(d) then
+			return true
+		end
 	end
 	pcall(STATE.prepareRunTeam)
 	local reply = invoke("Story", "start", stage, diff)
@@ -1672,8 +1761,34 @@ local function stepModes()
 	if modes.busy then
 		-- World boss fights last up to 5 min; a run that never reported back
 		-- (rejoin, server hiccup) frees up after 8 min.
-		local limit = modes.busy == "World Boss" and 320 or 480
-		if os.clock() - modes.since > limit then
+		-- Ask the game whether the run is still going. A finished story's
+		-- results screen can refuse the next start for a moment; once the game
+		-- says no run is going, free up right away. Long Boss Rushes (9+ min)
+		-- keep going as long as the game says they're on.
+		local age = os.clock() - modes.since
+		local runCheck = RUN_CHECKS[modes.busy]
+		local running
+		if runCheck then
+			local module = gameModule(ClientFolder, runCheck[1])
+			local check = module and module[runCheck[2]]
+			if type(check) == "function" then
+				local okCheck, value = pcall(check)
+				if okCheck and type(value) == "boolean" then
+					running = value
+				end
+			end
+		end
+		if running == false and age > 15 then
+			modes.idleChecks = (modes.idleChecks or 0) + 1
+			if modes.idleChecks >= 3 then
+				modes.busy, modes.idleChecks = nil, 0
+				modes.nextAt = os.clock() + 2
+			end
+			return
+		end
+		modes.idleChecks = 0
+		local limit = modes.busy == "World Boss" and 320 or (running and 1500 or 480)
+		if age > limit then
 			modes.busy = nil
 		end
 		return
@@ -3641,6 +3756,7 @@ local function installHub()
 	do
 		local storyBox = section(modesTab, "Story", "book-open")
 		toggle(storyBox, "Auto Story", "autoStory", "Plays the next story stage over and over (gems, pet eggs, fragments, gear). If a stage is lost twice it goes back to waves for 15 min so your team can grow")
+		toggle(storyBox, "Replay For 3 Stars", "autoStars", "When there's no new stage your team can beat, replays beaten stages that have under 3 stars (easiest first) for the star gems. Needs Auto Story on")
 
 		local raidBox = section(modesTab, "Raids", "skull")
 		toggle(raidBox, "Auto Raid", "autoRaid", "Starts solo raids (medals for awakening, gear). A lost raid waits 20 min before trying again")
@@ -3944,7 +4060,7 @@ local function installHub()
 					and string.format("Boss Rush: team needs %s power (has %s)", shortNumber(STATE.rushRec()), shortNumber(power))
 					or ("Boss Rush: ready once an hour" .. wait(modes.rushPauseUntil)),
 				"World Boss: " .. tostring(modes.wbText or "checking...") .. " · joined " .. tostring(modes.wbFights or 0) .. "x",
-				string.format("Won %d stories (%d lost) · %d raids (%d lost) · %d boss rushes · %d secret bosses · +%s gems", modes.stories, modes.storyLosses, modes.raids, modes.raidLosses, modes.rushes, modes.secrets or 0, shortNumber(modes.gems)),
+				string.format("Won %d stories (%d lost) · %d star replays · %d raids (%d lost) · %d boss rushes · %d secret bosses · +%s gems", modes.stories, modes.storyLosses, modes.starReplays or 0, modes.raids, modes.raidLosses, modes.rushes, modes.secrets or 0, shortNumber(modes.gems)),
 			}
 			if modes.lastText ~= "" then
 				rows[#rows + 1] = "Last: " .. modes.lastText
@@ -4078,7 +4194,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.1"
+STATE.version = "1.5.0"
 
 if running() then
 	elevate()
