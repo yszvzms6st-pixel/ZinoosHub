@@ -1316,8 +1316,24 @@ local function tryRaid(d)
 	local reply = invoke("Raid", "create", diffIndex, boss)
 	if type(reply) ~= "table" or not reply.ok then
 		if string.find(string.lower(replyText(reply)), "finish your", 1, true) then
-			-- A run is still going (e.g. the hub was re-run mid-story): wait for it.
-			modes.busy, modes.since = "Story", os.clock()
+			local inRun = false
+			for _, name in ipairs({ "StoryUI", "BossRushUI" }) do
+				local module = gameModule(ClientFolder, name)
+				local check = module and (module.InStory or module.InRush)
+				if type(check) == "function" then
+					local okCheck, value = pcall(check)
+					inRun = inRun or (okCheck and value == true)
+				end
+			end
+			if inRun then
+				-- A run is really going (e.g. the hub was re-run mid-story): wait for it.
+				modes.busy, modes.since = "Story", os.clock()
+				return true
+			end
+			-- Only a finished story's results screen is left: close it and retry.
+			invoke("Story", "leave")
+			invoke("Rush", "leave")
+			modes.nextAt = os.clock() + 3
 			return true
 		end
 		modes.raidPauseUntil = os.clock() + 300
@@ -3779,7 +3795,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.1"
+STATE.version = "1.3.2"
 
 if running() then
 	elevate()
