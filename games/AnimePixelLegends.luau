@@ -69,6 +69,8 @@ local STATE = {
 	autoTavern = true,
 	autoGuild = true,
 	autoGear = true,
+	autoCraft = true,
+	autoWorldBoss = true,
 	autoSalvage = true,
 	autoUpgradeGear = false,
 	antiAfk = true,
@@ -149,6 +151,8 @@ local FLAG_KEYS = {
 	AutoTavern = "autoTavern",
 	AutoGuild = "autoGuild",
 	AutoGear = "autoGear",
+	AutoCraft = "autoCraft",
+	AutoWorldBoss = "autoWorldBoss",
 	AutoSalvage = "autoSalvage",
 	AutoUpgradeGear = "autoUpgradeGear",
 	AntiAfk = "antiAfk",
@@ -952,6 +956,7 @@ local function onBattleEvent(name, payload)
 		noteActivity(modes.lastText)
 	elseif name == "raidend" then
 		modes.busy = nil
+		task.spawn(invoke, "Raid", "leave")
 		if payload.result == "win" then
 			modes.raids += 1
 			modes.lastText = "Raid won (" .. tostring(payload.time or "?") .. "s)"
@@ -969,7 +974,9 @@ local function onBattleEvent(name, payload)
 		modes.gems += tonumber(payload.gems) or 0
 		modes.rushPauseUntil = os.clock() + 3600
 		modes.lastText = string.format("Boss Rush over: beat %s/%s bosses (+%s gems)", tostring(payload.reached or 0), tostring(payload.of or 10), tostring(payload.gems or 0))
-		modes.nextAt = os.clock() + 4
+		modes.nextAt = os.clock() + 6
+		-- Leave the results screen so the next raid/story is allowed.
+		task.spawn(invoke, "Rush", "leave")
 		noteActivity(modes.lastText)
 	end
 end
@@ -1033,8 +1040,9 @@ local function rushRec()
 	if not rush then
 		return math.huge
 	end
+	-- The game's own target is too low: at 1.03x it lost to the first boss.
 	local ok, rec = pcall(BossRush.RecPower, rush, 1)
-	return ok and tonumber(rec) or math.huge
+	return ok and tonumber(rec) and tonumber(rec) * 1.3 or math.huge
 end
 STATE.rushRec = rushRec
 
@@ -1118,13 +1126,48 @@ local function tryStory(d)
 	return false
 end
 
+-- World boss: shows up every 6 hours for an hour. Loot bags depend on your
+-- damage (Auto Claim opens them). One fight lasts up to 5 minutes, then the
+-- hub joins again while the boss is still up.
+modes.wbFights = 0
+modes.wbNextAt = 0
+local function tryWorldBoss()
+	if STATE.autoWorldBoss ~= true or os.clock() < modes.wbNextAt then
+		return false
+	end
+	modes.wbNextAt = os.clock() + 30
+	local view = invoke("WorldBoss", "view")
+	if type(view) ~= "table" or not view.ok then
+		return false
+	end
+	if view.up ~= true or view.dead == true then
+		local wait = tonumber(view.nextIn) or 300
+		modes.wbNextAt = os.clock() + math.clamp(wait, 30, 1800)
+		modes.wbText = string.format("World Boss in %d:%02d", wait // 60, wait % 60)
+		return false
+	end
+	local reply = invoke("WorldBoss", "fight")
+	if type(reply) == "table" and reply.ok then
+		modes.busy, modes.since = "World Boss", os.clock()
+		modes.wbFights += 1
+		modes.wbText = "Fighting the World Boss"
+		noteActivity("Joined the World Boss fight")
+		return true
+	end
+	modes.wbNextAt = os.clock() + 120
+	modes.wbText = "World Boss: " .. replyText(reply)
+	return false
+end
+
 local function stepModes()
-	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true then
+	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true then
 		return
 	end
 	if modes.busy then
-		-- A run that never reported back (rejoin, server hiccup) frees up after 8 min.
-		if os.clock() - modes.since > 480 then
+		-- World boss fights last up to 5 min; a run that never reported back
+		-- (rejoin, server hiccup) frees up after 8 min.
+		local limit = modes.busy == "World Boss" and 320 or 480
+		if os.clock() - modes.since > limit then
 			modes.busy = nil
 		end
 		return
@@ -1137,8 +1180,8 @@ local function stepModes()
 	if not d then
 		return
 	end
-	-- Boss Rush first (once an hour), then raids, then story.
-	local _ = tryRush(d) or tryRaid(d) or tryStory(d)
+	-- World Boss while it's up, then Boss Rush (once an hour), raids, story.
+	local _ = tryWorldBoss() or tryRush(d) or tryRaid(d) or tryStory(d)
 end
 STATE.modeBusy = function()
 	return modes.busy ~= nil
@@ -1617,7 +1660,7 @@ local function bestGear(d)
 end
 
 local function stepGear()
-	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true then
+	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoCraft ~= true then
 		return
 	end
 	local d = data()
@@ -1667,6 +1710,45 @@ local function stepGear()
 					end
 					gear.salvaged += #list
 					noteActivity("Salvaged " .. #list .. " common gear for ore")
+				end
+			end
+		end
+	end
+	-- Crafting only costs story map fragments: 150 makes a Legendary. It picks
+	-- the Legendary from that map you own the fewest copies of.
+	if STATE.autoCraft == true and os.clock() >= (gear.craftAt or 0) then
+		gear.craftAt = os.clock() + 60
+		local Equip = gameModule(Shared, "Equip")
+		local owned = {}
+		for _, piece in pairs(d.gear) do
+			owned[piece.t] = (owned[piece.t] or 0) + 1
+		end
+		for _, map in ipairs(Equip and Equip.MapOrder or {}) do
+			local okReached, reached = pcall(Meta.MapReached, d, map)
+			local okFrags, frags = pcall(Meta.Frags, d, map)
+			frags = okFrags and tonumber(frags) or 0
+			if okReached and reached and frags >= 150 and gearCount(d) < (tonumber(Meta.GearCap) or 100) then
+				local pick, pickOwned, pickCost
+				for key, def in pairs(Equip.Defs or {}) do
+					local okCost, cost = pcall(Meta.CraftCostOf, key)
+					if okCost and type(cost) == "table" and cost.map == map and (tonumber(def.r) or 0) >= 4 and (tonumber(cost.frags) or math.huge) <= frags then
+						if not pick or (owned[key] or 0) < pickOwned then
+							pick, pickOwned, pickCost = key, owned[key] or 0, cost
+						end
+					end
+				end
+				if pick then
+					local reply = invoke("Gear", "craft", pick)
+					if type(reply) == "table" and reply.ok then
+						gear.crafted = (gear.crafted or 0) + 1
+						gear.nextAt = 0
+						local name = Equip.Defs[pick] and Equip.Defs[pick].name or pick
+						noteActivity("Crafted a Legendary: " .. tostring(name) .. " (" .. tostring(pickCost.frags) .. " " .. map .. " fragments)")
+						notify("Crafted Legendary gear", tostring(name))
+					else
+						noteActivity("Craft refused: " .. replyText(reply))
+					end
+					break
 				end
 			end
 		end
@@ -3001,7 +3083,10 @@ local function installHub()
 		end)
 
 		local rushBox = section(modesTab, "Boss Rush", "flame")
-		toggle(rushBox, "Auto Boss Rush", "autoRush", "Runs the Tailed Beast Rush once an hour when your team has its power target. You keep rewards for every boss you beat")
+		toggle(rushBox, "Auto Boss Rush", "autoRush", "Runs the Tailed Beast Rush once an hour when your team has 1.3x its power target (right at the target it loses to boss 1). You keep rewards for every boss you beat")
+
+		local wbBox = section(modesTab, "World Boss", "crown")
+		toggle(wbBox, "Auto World Boss", "autoWorldBoss", "Joins the World Boss fight every time it shows up (every 6 hours, for an hour). Your loot bags depend on your damage and Auto Claim opens them")
 
 		modesInfo = info(modesTab, "Runs", "Loading...")
 	end
@@ -3015,6 +3100,7 @@ local function installHub()
 		local gearBox = section(extrasTab, "Gear", "sword")
 		toggle(gearBox, "Auto Equip Best Gear", "autoGear", "Puts the gear that adds the most team power on your team (2 slots per hero, the same item doesn't stack)")
 		toggle(gearBox, "Auto Salvage Commons", "autoSalvage", "When your gear bag passes 60/100, turns Common gear you don't wear into ore so new drops aren't lost. Epic and up, upgraded and locked gear are never touched")
+		toggle(gearBox, "Auto Craft Legendary Gear", "autoCraft", "Crafts a Legendary as soon as a story map has 150 fragments (fragments are all it costs). Picks the one you own the fewest of")
 		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades the gear your team wears (lowest first). This costs GEMS and keeps the Keep Gems amount from the Summon tab")
 
 		local crestBox = section(extrasTab, "Crests", "shield")
@@ -3257,6 +3343,7 @@ local function installHub()
 				STATE.rushRec() < math.huge and power < STATE.rushRec()
 					and string.format("Boss Rush: team needs %s power (has %s)", shortNumber(STATE.rushRec()), shortNumber(power))
 					or ("Boss Rush: ready once an hour" .. wait(modes.rushPauseUntil)),
+				"World Boss: " .. tostring(modes.wbText or "checking...") .. " · joined " .. tostring(modes.wbFights or 0) .. "x",
 				string.format("Won %d stories (%d lost) · %d raids (%d lost) · %d boss rushes · +%s gems", modes.stories, modes.storyLosses, modes.raids, modes.raidLosses, modes.rushes, shortNumber(modes.gems)),
 			}
 			if modes.lastText ~= "" then
@@ -3276,7 +3363,7 @@ local function installHub()
 			local okCap, petCap = pcall(Pets.Cap, d)
 			setInfo(extrasInfo, table.concat({
 				string.format("Pets: %s eggs · %s/%s pets · hatched %d, fused %d", tostring(okEggs and eggs or "?"), tostring(okCount and petCount or "?"), tostring(okCap and petCap or "?"), pets.hatched, pets.fused),
-				string.format("Gear: %d/%s in bag · put on %d, salvaged %d, upgraded %d", STATE.gearCount(), tostring(Meta.GearCap or 100), gear.equipped, gear.salvaged, gear.upgrades),
+				string.format("Gear: %d/%s in bag · put on %d, crafted %d, salvaged %d, upgraded %d", STATE.gearCount(), tostring(Meta.GearCap or 100), gear.equipped, gear.crafted or 0, gear.salvaged, gear.upgrades),
 				string.format("Crests: %s tokens · %d/%d team heroes have one · rolled %d, upgraded %d", shortNumber(d.crestTokens or 0), crestsDone, #(d.team or {}), crest.rolls, crest.upgrades),
 				mealId and string.format("Ramen: %s for %d:%02d more · ate %d", mealName(mealId), mealLeftSec // 60, mealLeftSec % 60, ramen.eaten) or ("Ramen: no meal buff · ate " .. ramen.eaten),
 				"Tavern: " .. ((d.guild or "") == "" and "join a guild to use the tavern board" or (tavern.lastText ~= "" and tavern.lastText or ("sent " .. tavern.sent .. ", collected " .. tavern.collected))),
@@ -3391,7 +3478,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.1.1"
+STATE.version = "1.2.0"
 
 if running() then
 	elevate()
