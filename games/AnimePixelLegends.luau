@@ -973,7 +973,7 @@ local function bestOfClass(d, class)
 	end
 	return best
 end
-local function roleTeam(d)
+local function roleTeam(d, forRun)
 	if os.clock() - roleCache.at > 120 or roleCache.owned ~= d.owned then
 		roleCache.at, roleCache.owned = os.clock(), d.owned
 		roleCache.tank = bestOfClass(d, "tank")
@@ -990,6 +990,16 @@ local function roleTeam(d)
 	local healerReady = healer and roleReady(d, healer)
 	local useTank = tank and (healerReady or not healer)
 	local tankReady = useTank and roleReady(d, tank)
+	-- Story, raids and boss rush get the strongest READY team: a hero still
+	-- training only plays normal waves (where it gets its kill XP).
+	if forRun then
+		if healer and not healerReady then
+			healer = nil
+		end
+		if useTank and not tankReady then
+			useTank = false
+		end
+	end
 	local fixed = {}
 	if healer then
 		table.insert(fixed, healer)
@@ -1060,6 +1070,9 @@ local function roleTeam(d)
 		return soloPower(d, a) > soloPower(d, b)
 	end)
 	local team = compose(damage)
+	if forRun then
+		return team, teamPower(d, team)
+	end
 	local notes = {}
 	if healer then
 		table.insert(notes, heroName(healer, d) .. " heals" .. (healerReady and "" or " (training in the team)"))
@@ -1068,6 +1081,9 @@ local function roleTeam(d)
 		table.insert(notes, heroName(tank, d) .. " tanks" .. (tankReady and " up front" or " (training at the back)"))
 	elseif tank then
 		table.insert(notes, heroName(tank, d) .. " joins as tank once the healer is level " .. ROLE_READY_LEVEL)
+	end
+	if (healer and not healerReady) or (useTank and not tankReady) then
+		table.insert(notes, "story, raids and boss rush use your ready heroes instead")
 	end
 	roleCache.text = table.concat(notes, " · ")
 	return team, teamPower(d, team)
@@ -1079,6 +1095,44 @@ local function pickTeam(d)
 		return bestTeam(d)
 	end
 	return roleTeam(d)
+end
+
+-- Called right before a story/raid/boss rush starts: swaps a hero that's
+-- still training out for the run. Auto Best Team puts it back afterwards.
+local function runTeam(d)
+	if STATE.autoTeam ~= true or STATE.teamStyle == "Max Power" then
+		return d.team or {}
+	end
+	return (roleTeam(d, true))
+end
+local runPowerCache = { at = -math.huge, value = 0 }
+STATE.runTeamPower = function(d)
+	-- The modes panel asks for this every refresh; the pick is heavy, so cache it.
+	if os.clock() - runPowerCache.at > 10 then
+		runPowerCache.at, runPowerCache.value = os.clock(), teamPower(d, runTeam(d))
+	end
+	return runPowerCache.value
+end
+STATE.prepareRunTeam = function()
+	local d = data()
+	if not d or STATE.autoTeam ~= true or STATE.teamStyle == "Max Power" then
+		return
+	end
+	local pick = runTeam(d)
+	local current = d.team or {}
+	local same = #pick == #current
+	for index, key in ipairs(pick) do
+		if current[index] ~= key then
+			same = false
+		end
+	end
+	if same or #pick == 0 then
+		return
+	end
+	if fire("SetTeam", pick) then
+		d.team = table.clone(pick)
+		task.wait(0.6)
+	end
 end
 
 STATE.bestTeam = function()
@@ -1423,7 +1477,7 @@ end
 -- a team right at the target still loses).
 local function raidDiff(d)
 	local diffs = Raid and Raid.Diffs or {}
-	local power = teamPowerNow(d)
+	local power = STATE.runTeamPower and STATE.runTeamPower(d) or teamPowerNow(d)
 	if STATE.raidDiff ~= "Auto" then
 		for index, diff in ipairs(diffs) do
 			if string.lower(diff.name or "") == string.lower(STATE.raidDiff or "") then
@@ -1499,10 +1553,11 @@ local function tryRush(d)
 		modes.rushPauseUntil = os.clock() + math.min(600, tonumber(rest))
 		return false
 	end
-	if teamPowerNow(d) < rushRec() then
+	if (STATE.runTeamPower and STATE.runTeamPower(d) or teamPowerNow(d)) < rushRec() then
 		modes.rushPauseUntil = os.clock() + 300
 		return false
 	end
+	pcall(STATE.prepareRunTeam)
 	local reply = invoke("Rush", "start", rush.id)
 	if type(reply) == "table" and reply.ok then
 		modes.busy, modes.since = "Boss Rush", os.clock()
@@ -1527,6 +1582,7 @@ local function tryRaid(d)
 		return false
 	end
 	local boss = raidBossKey()
+	pcall(STATE.prepareRunTeam)
 	local reply = invoke("Raid", "create", diffIndex, boss)
 	if type(reply) ~= "table" or not reply.ok then
 		if handleBusyRefusal(reply) then
@@ -1559,6 +1615,7 @@ local function tryStory(d)
 		modes.storyPauseUntil = os.clock() + 600
 		return false
 	end
+	pcall(STATE.prepareRunTeam)
 	local reply = invoke("Story", "start", stage, diff)
 	if type(reply) == "table" and reply.ok then
 		modes.busy, modes.since = "Story", os.clock()
@@ -4021,7 +4078,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.0"
+STATE.version = "1.4.1"
 
 if running() then
 	elevate()
