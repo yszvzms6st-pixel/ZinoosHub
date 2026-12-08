@@ -744,9 +744,9 @@ end
 -- jukes when one closes in (that's how ankles get broken). As a chaser it
 -- runs at the nearest runner and pounces. Press any move key to take over.
 local bot = { steering = false, jukeAt = 0, pounceAt = 0, userAt = 0, cutDir = nil, cutUntil = 0, status = "Waiting for a round" }
--- Smooth steering state: the direction you're "holding" right now, plus a tiny
--- wobble so the line is never perfectly straight.
-local drive = { heading = nil, lastAt = os.clock(), wobbleT = math.random() * 10, wobbleRate = 0.6 + math.random() * 0.8 }
+-- Smooth steering state: the direction you're "holding" right now, and which
+-- side it is rounding an obstacle on.
+local drive = { heading = nil, lastAt = os.clock(), detourSide = nil }
 local moveActionRef = nil
 local function moveAction()
 	if moveActionRef and moveActionRef.Parent then
@@ -841,15 +841,82 @@ local function isHazard(part)
 	return part.Material == Enum.Material.CrackedLava or string.find(name, "lava", 1, true) ~= nil or string.find(name, "kill", 1, true) ~= nil
 end
 
+-- Pass the Bomb drops the floor in rings. Each tile gets a FallAt time a couple
+-- of seconds early (that's the shaking). Treat one that's going soon as gone.
+local function doomed(part)
+	local at = part and part:GetAttribute("FallAt")
+	return type(at) == "number" and at - serverNow() < 3.5
+end
+
+-- Middle of the rings that are dropping, so you can stay in from the edge.
+local shrink = { at = 0, center = nil }
+local function shrinkCenter()
+	if os.clock() - shrink.at < 4 then
+		return shrink.center
+	end
+	shrink.at = os.clock()
+	shrink.center = nil
+	local arena = nil
+	local private = LocalPlayer:GetAttribute("PrivateArena")
+	local folder = Workspace:FindFirstChild("PrivateArenas")
+	if type(private) == "string" and folder then
+		arena = folder:FindFirstChild(private)
+	end
+	arena = arena or Workspace:FindFirstChild("Arena")
+	if not arena then
+		return nil
+	end
+	local sum, count = Vector3.zero, 0
+	for _, part in ipairs(arena:GetDescendants()) do
+		if part:IsA("BasePart") and part.Anchored and part:GetAttribute("FallAt") ~= nil then
+			sum += part.Position
+			count += 1
+		end
+	end
+	if count > 0 then
+		shrink.center = sum / count
+	end
+	return shrink.center
+end
+
+local function groundUnder(origin, pos)
+	local ground = Workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -18, 0), rayParams)
+	if not ground or isHazard(ground.Instance) or ground.Normal.Y < 0.55 or doomed(ground.Instance) then
+		return false
+	end
+	-- A hit far below is the void, not the platform. Falling off ends the round.
+	return origin.Y - ground.Position.Y < 8
+end
+
+-- Pass the Bomb is the mode where leaving the floor puts you out. A basketball
+-- court has walls, a hoop and jump shots, and treating those as edges stops you playing.
+local function fallMatters()
+	return roundAttr("Mode") == "BombTag"
+end
+
 -- How good is running this way from here: open ground ahead, no wall, no lava.
 local function pathScore(root, direction)
 	local origin = root.Position
+	if fallMatters() then
+		local wall = Workspace:Raycast(origin + Vector3.new(0, 1.5, 0), direction * 6, rayParams)
+		if wall and wall.Instance and wall.Instance.CanCollide and math.abs(wall.Normal.Y) < 0.45 then
+			return wall.Distance < 4.5 and -8 or -3
+		end
+		for _, reach in ipairs({ 8, 16 }) do
+			if not groundUnder(origin, origin + direction * reach) then
+				return -10
+			end
+		end
+		local side = Vector3.new(-direction.Z, 0, direction.X)
+		if not groundUnder(origin, origin + direction * 12 + side * 3) or not groundUnder(origin, origin + direction * 12 - side * 3) then
+			return -10
+		end
+		return 0
+	end
 	local wall = Workspace:Raycast(origin, direction * 7, rayParams)
 	if wall and wall.Instance and wall.Instance.CanCollide then
 		return -2
 	end
-	-- Ground close below at two distances ahead, so it never runs off an edge
-	-- (falling off puts you out of the round).
 	for _, reach in ipairs({ 5, 10 }) do
 		local ahead = origin + direction * reach
 		local ground = Workspace:Raycast(ahead + Vector3.new(0, 2, 0), Vector3.new(0, -14, 0), rayParams)
@@ -875,19 +942,44 @@ local function refreshRayFilter()
 	rayParams.FilterDescendantsInstances = filter
 end
 
+local function rotateFlat(vector, angle)
+	local c, s = math.cos(angle), math.sin(angle)
+	return Vector3.new(vector.X * c - vector.Z * s, 0, vector.X * s + vector.Z * c)
+end
+
 local function bestDirection(root, want)
-	local best, bestScore = nil, -math.huge
-	-- 24 directions, with a pull toward where you're already going so it
-	-- doesn't flip-flop (flip-flopping kills your sprint and looks like a bot).
-	local heading = drive.heading
-	for step = 0, 23 do
+	want = flat(want)
+	if want.Magnitude < 0.05 then
+		return drive.heading or Vector3.new(0, 0, -1)
+	end
+	want = want.Unit
+	-- Clear straight line: take it exactly. A good player runs a clean line to
+	-- where they're going, not a staircase of fixed angles.
+	if pathScore(root, want) >= 0 then
+		drive.detourSide = nil
+		return want
+	end
+	-- Blocked: bend off the line by as little as works, and keep bending to the
+	-- same side as last time so it rounds a wall in one smooth arc instead of
+	-- flicking left-right.
+	local side = drive.detourSide or 0
+	local best, bestScore, bestSide = want, -math.huge, side
+	for step = 1, 12 do
 		local angle = step * math.pi / 12
-		local direction = Vector3.new(math.cos(angle), 0, math.sin(angle))
-		local score = direction:Dot(want) * 2 + pathScore(root, direction) + (heading and direction:Dot(heading) * 0.45 or 0)
-		if score > bestScore then
-			best, bestScore = direction, score
+		for _, sign in ipairs(side >= 0 and { 1, -1 } or { -1, 1 }) do
+			local direction = rotateFlat(want, angle * sign).Unit
+			local score = pathScore(root, direction)
+			if score >= 0 then
+				drive.detourSide = sign
+				return direction
+			end
+			score += direction:Dot(want)
+			if score > bestScore then
+				best, bestScore, bestSide = direction, score, sign
+			end
 		end
 	end
+	drive.detourSide = bestSide
 	return best
 end
 
@@ -918,13 +1010,8 @@ local function velocityOf(model, part)
 	return entry.vel
 end
 
--- Smooth, human steering. Turns toward where it wants to go at a thumbstick-like
--- rate instead of snapping, with a small wobble, and never into an edge.
-local function rotateFlat(vector, angle)
-	local c, s = math.cos(angle), math.sin(angle)
-	return Vector3.new(vector.X * c - vector.Z * s, 0, vector.X * s + vector.Z * c)
-end
-
+-- Smooth steering. Turns in an arc, the way a thumbstick actually moves.
+-- A one-frame reverse reads as a spin, so it never snaps the stick around.
 local function turnToward(current, desired, maxAngle)
 	local angle = math.acos(math.clamp(current:Dot(desired), -1, 1))
 	if angle <= maxAngle or angle < 1e-3 then
@@ -934,7 +1021,7 @@ local function turnToward(current, desired, maxAngle)
 	return rotateFlat(current, maxAngle * sign).Unit
 end
 
-local function smoothMove(root, desired, turnRate)
+local function smoothMove(root, desired, turnRate, reach)
 	desired = flat(desired)
 	if desired.Magnitude < 0.05 then
 		setMove(nil)
@@ -942,28 +1029,79 @@ local function smoothMove(root, desired, turnRate)
 	end
 	desired = desired.Unit
 	local now = os.clock()
-	local dt = math.clamp(now - drive.lastAt, 0.01, 0.2)
+	local dt = math.clamp(now - drive.lastAt, 0.01, 0.05)
 	drive.lastAt = now
 	local heading = drive.heading or desired
-	if heading:Dot(desired) < -0.6 and now - (drive.snapAt or 0) > 0.8 then
-		-- A real U-turn: humans flick the stick, so snap (but not over and over,
-		-- that spams Reverse moves and looks like a bot).
-		heading = desired
-		drive.snapAt = now
-	else
-		heading = turnToward(heading, desired, (turnRate or 10) * dt)
+	local offFloor = false
+	if fallMatters() then
+		local floorHit = Workspace:Raycast(root.Position, Vector3.new(0, -9, 0), rayParams)
+		local onFloor = floorHit and floorHit.Normal.Y > 0.55 and not isHazard(floorHit.Instance) and root.Position.Y - floorHit.Position.Y < 6
+		offFloor = not onFloor
+		if onFloor and doomed(floorHit.Instance) then
+			-- Standing on a tile that's about to drop: get in toward the middle now.
+			local center = shrinkCenter()
+			local inward = center and flat(center - root.Position)
+			if inward and inward.Magnitude > 1 then
+				desired = inward.Unit
+				turnRate = math.max(turnRate or 0, 14)
+				bot.status = "Floor's dropping, getting off it"
+			end
+		elseif onFloor and root.AssemblyLinearVelocity.Y > -8 then
+			drive.safePos = root.Position
+		elseif drive.safePos then
+			local back = flat(drive.safePos - root.Position)
+			if back.Magnitude > 1.5 then
+				desired = back.Unit
+				bot.status = "Getting back on the platform"
+			end
+			local state = movement() and movement().S
+			if state and (state.mode == "WallRun" or state.mode == "Air") then
+				state.jumpPressedAt = -10
+				state.jumpWasHeld = false
+			end
+		end
 	end
-	drive.wobbleT += dt * drive.wobbleRate
-	local wobble = math.sin(drive.wobbleT * 2.3) * 0.05 + math.sin(drive.wobbleT * 5.9) * 0.025
-	local out = rotateFlat(heading, wobble)
+	-- Callers pass urgency. A wander stays a slow arc. Closing on someone is allowed
+	-- to cut, because at full sprint a lazy turn just circles them.
+	local urgent = turnRate or 8
+	local rate = math.clamp(1.2 + urgent * 0.28, 1.4, 6)
+	if offFloor or (fallMatters() and pathScore(root, heading) <= -10) then
+		rate = 7.5
+	end
+	-- Going for something close (a loose ball, a runner, a downed teammate): an arc
+	-- wider than the gap orbits it forever at sprint speed. Turn as tight as it
+	-- takes to actually get there, like a player cutting hard to the ball.
+	local gap = math.acos(math.clamp(heading:Dot(desired), -1, 1))
+	local tight = false
+	if reach and reach > 0 and gap > 0.05 then
+		local speed = flat(root.AssemblyLinearVelocity).Magnitude
+		local needed = speed * 2 * math.sin(math.min(gap, math.pi / 2)) / math.max(reach, 1)
+		if needed * 1.3 > rate then
+			rate = math.min(needed * 1.3, 16)
+			tight = true
+		end
+	end
+	-- Eased turn: swings in quickly, then settles onto the new line without a
+	-- visible tick at the end, the way a good player rolls the stick.
+	local step = rate * dt
+	if not tight then
+		step = math.min(step, math.max(gap * (1 - math.exp(-dt * 7)), 0.012))
+	end
+	heading = turnToward(heading, desired, step)
+	local out = heading
 	local score = pathScore(root, out)
 	if score <= -10 then
-		-- Edge ahead: no time to be smooth.
-		out = desired
-		heading = desired
+		-- Edge ahead: curve off it hard. Only flick the stick if the drop is right
+		-- in front of you; further out a hard curve is enough and looks clean.
+		heading = turnToward(heading, desired, 4.5 * dt)
+		out = heading
+		local origin = root.Position
+		if not groundUnder(origin, origin + out * 5) then
+			out = desired
+			heading = desired
+		end
 	elseif score < 0 then
-		-- Wall ahead: curve off it quickly, but still curve.
-		heading = turnToward(heading, desired, 22 * dt)
+		heading = turnToward(heading, desired, 3.2 * dt)
 		out = heading
 	end
 	setMove(out)
@@ -972,9 +1110,9 @@ end
 
 -- Returns true when it is steering (or you are), false when you'd stand still.
 -- Moves every mode shares.
-local function steerTo(root, target, closeRange)
+local function steerTo(root, target, closeRange, precise)
 	local want = flat(target - root.Position)
-	if want.Magnitude < 2.5 then
+	if want.Magnitude < (precise and 0.8 or 2.5) then
 		-- Basically there: keep going the same way instead of jittering on top of it.
 		if drive.heading then
 			smoothMove(root, drive.heading, 6)
@@ -982,7 +1120,18 @@ local function steerTo(root, target, closeRange)
 		return
 	end
 	local direct = want.Magnitude < (closeRange or 12) and pathScore(root, want.Unit) >= 0
-	smoothMove(root, direct and want or bestDirection(root, want.Unit), direct and 14 or 10)
+	if not direct then
+		smoothMove(root, bestDirection(root, want.Unit), 10)
+		return
+	end
+	-- Close in like a player lining something up: point at it and cancel the
+	-- sideways drift your momentum carries, so you run straight through the spot
+	-- instead of swinging past it and circling back.
+	local unit = want.Unit
+	local velocity = flat(root.AssemblyLinearVelocity)
+	local sideways = velocity - unit * velocity:Dot(unit)
+	local aim = unit * math.max(velocity.Magnitude, 16) - sideways * 1.3
+	smoothMove(root, aim.Magnitude > 0.05 and aim or want, 14, want.Magnitude)
 end
 
 -- F / left click. The game works out who is grabbable (GrabTarget) in every mode.
@@ -996,6 +1145,38 @@ local function pressGrab(mod, now, force)
 	bot.grabAt = now + 0.3
 	pcall(mod.TryGrab)
 	return true
+end
+
+-- Infection items (soda, smoke, banana, snowball, spring). G is the game's
+-- use key; the server takes the aim. Banana drops behind you, snowball goes
+-- where this points.
+local function useItem(aim, now)
+	if now < (bot.itemAt or 0) or LocalPlayer:GetAttribute("AAAItem") == nil then
+		return false
+	end
+	local event = remote("ItemUse")
+	if not event then
+		return false
+	end
+	bot.itemAt = now + 1.2
+	pcall(event.FireServer, event, aim)
+	return true
+end
+
+local function closestPickup(root)
+	local folder = Workspace:FindFirstChild("AAAPickups")
+	if not folder then
+		return nil
+	end
+	local best, bestDistance = nil, 36
+	for _, child in ipairs(folder:GetChildren()) do
+		local pos = child:IsA("BasePart") and child.Position or child:GetPivot().Position
+		local distance = flat(pos - root.Position).Magnitude
+		if distance < bestDistance then
+			best, bestDistance = pos, distance
+		end
+	end
+	return best
 end
 
 -- Ankle breaker. The game breaks the chaser's ankles when they commit at you
@@ -1037,6 +1218,22 @@ local function holdDirection(root, direction, seconds, now)
 	end
 	bot.cutDir = direction
 	bot.cutUntil = now + seconds
+end
+
+-- Nothing to do: jog a straight line for a few seconds, then pick a new one.
+-- (Bending the way you're already going a little every frame is a circle.)
+-- Bias leans the new line a way (away from danger, toward the middle).
+local function wanderDir(root, bias, now)
+	local current = drive.wanderDir
+	if not current or now >= (drive.wanderUntil or 0) or pathScore(root, current) < 0 then
+		local pick = rotateFlat(drive.heading or myForward(root), (math.random() - 0.5) * math.rad(110))
+		if bias and bias.Magnitude > 0.05 then
+			pick = (pick.Unit + bias).Unit
+		end
+		drive.wanderDir = bestDirection(root, pick)
+		drive.wanderUntil = now + 2.5 + math.random() * 3
+	end
+	return drive.wanderDir
 end
 
 -- One move of a combo. Returns false if it has to wait (juke cooldown).
@@ -1310,7 +1507,7 @@ local function fleeFrom(root, list, range)
 end
 
 -- Sports: basketball or football in your arena. The ball's Carrier says who has it.
-local sport = { stealAt = 0, shootAt = 0, passAt = 0, shooting = false, lastDist = math.huge, progressAt = 0 }
+local sport = { stealAt = 0, stealTry = 0, enemyHad = false, shootAt = 0, passAt = 0, shooting = false, lastDist = math.huge, progressAt = 0 }
 local function sportArena()
 	local private = LocalPlayer:GetAttribute("PrivateArena")
 	if type(private) == "string" then
@@ -1376,6 +1573,18 @@ local function sportLogic(root, mod, now, userControl)
 	local char = LocalPlayer.Character
 	local playing = STATE.autoPlay == true and not userControl
 	local event = remote("Sport")
+
+	-- Only count a steal when the ball actually ends up yours (a swipe can miss,
+	-- or knock it loose and someone else grabs it).
+	local carrierTeam = carrier and carrier:GetAttribute("SportTeam")
+	if carrier == char and sport.enemyHad and now - (sport.stealTry or 0) < 2.5 then
+		stats.steals = (stats.steals or 0) + 1
+		sport.stealTry = 0
+		noteActivity("Stole the ball")
+	end
+	if carrier ~= nil then
+		sport.enemyHad = carrierTeam ~= nil and carrierTeam ~= team
+	end
 
 	if carrier == char and goal then
 		local toGoal = flat(goal.Position - root.Position)
@@ -1475,7 +1684,7 @@ local function sportLogic(root, mod, now, userControl)
 						mod.Action:Fire(kind == "Football" and "Tag" or "Grab", direction, false)
 					end)
 				end
-				stats.steals = (stats.steals or 0) + 1
+				sport.stealTry = now
 			end
 			return playing or userControl
 		end
@@ -1499,10 +1708,32 @@ local function sportLogic(root, mod, now, userControl)
 		return userControl
 	end
 
-	-- Loose ball: go get it (it picks up on touch).
-	bot.status = string.format("%s: going for the loose ball (%d studs)", label, flat(ballPos - root.Position).Magnitude)
+	-- Ball in the air (a shot, a rim rattle, a pass): the game stores the whole
+	-- flight on the ball, so go to where it comes down and wait there like a
+	-- player boxing out, instead of chasing its shadow around the rim.
+	local landing = nil
+	if ball:GetAttribute("State") == "flight" then
+		local p0, v0 = ball:GetAttribute("FlightP0"), ball:GetAttribute("FlightV0")
+		local dur, g = tonumber(ball:GetAttribute("FlightDur")), tonumber(ball:GetAttribute("FlightG"))
+		if typeof(p0) == "Vector3" and typeof(v0) == "Vector3" and dur and g then
+			landing = p0 + v0 * dur - Vector3.new(0, 0.5 * g * dur * dur, 0)
+		end
+	end
+	local spot = landing or ballPos
+	local gap = flat(spot - root.Position).Magnitude
+	if landing then
+		bot.status = string.format("%s: going to the rebound (%d studs)", label, gap)
+	else
+		bot.status = string.format("%s: going for the loose ball (%d studs)", label, gap)
+	end
 	if playing then
-		steerTo(root, ballPos, 14)
+		if landing and gap < 2.5 then
+			setMove(nil)
+			return true
+		end
+		-- Pickup only counts within a few studs of your middle and the ball sits on
+		-- the floor, so run right over it.
+		steerTo(root, spot, 40, true)
 		return true
 	end
 	return userControl
@@ -1774,12 +2005,8 @@ local function holdZone(root, zone)
 		steerTo(root, zone.Position, 10)
 		return
 	end
-	drive.wanderT = (drive.wanderT or 0) + 0.03
-	local drift = rotateFlat(drive.heading or myForward(root), math.sin(drive.wanderT * 0.9) * 0.4)
-	if pathScore(root, drift) < 0 then
-		drift = bestDirection(root, toward.Magnitude > 0.1 and toward.Unit or drift)
-	end
-	smoothMove(root, drift, 3)
+	local pull = toward.Magnitude > 0.1 and toward.Unit * math.clamp(toward.Magnitude / math.max(room, 1), 0, 1.5) or nil
+	smoothMove(root, wanderDir(root, pull, os.clock()), 3)
 end
 
 -- Returns true when Chase Tag movement is handled (cross, hold, or downed).
@@ -1836,8 +2063,15 @@ local function chaseCross(root, threatRoot, threatDistance)
 	if threatRoot and threatDistance and threatDistance < 16 and threatDistance > 0.1 then
 		local away = flat(root.Position - threatRoot.Position)
 		local side = Vector3.new(-want.Z, 0, want.X)
-		local sign = away.Magnitude > 0.1 and side:Dot(away) >= 0 and 1 or -1
-		want = (want.Unit * 1.15 + side.Unit * sign * 0.5).Unit
+		if side.Magnitude > 0.1 then
+			local lean = side.Unit:Dot(away)
+			if not drive.crossSide or math.abs(lean) > 0.35 then
+				drive.crossSide = lean >= 0 and 1 or -1
+			end
+			want = (want.Unit * 1.4 + side.Unit * drive.crossSide * 0.4).Unit
+		end
+	else
+		drive.crossSide = nil
 	end
 	smoothMove(root, bestDirection(root, want.Unit), distance < 30 and 12 or 8)
 	return true
@@ -2055,7 +2289,7 @@ local function botLogic()
 			if distance < nearestDistance then
 				nearest, nearestDistance, nearestRoot, nearestVel = other, distance, otherRoot, otherVel
 			end
-			local notice = mode == "BombTag" and 140 or 60
+			local notice = mode == "BombTag" and 140 or (mode == "Infection" and 120 or 60)
 			if not chasing and distance < notice and distance > 0.1 then
 				away += offset.Unit / math.max(distance, 4)
 			end
@@ -2073,7 +2307,7 @@ local function botLogic()
 			local lead = flat(nearestRoot.Position + nearestVel * 0.35 - root.Position)
 			if lead.Magnitude > 0.5 then
 				local direct = nearestDistance < 12 and pathScore(root, lead.Unit) >= 0
-				smoothMove(root, direct and lead or bestDirection(root, lead.Unit), direct and 15 or 10)
+				smoothMove(root, direct and lead or bestDirection(root, lead.Unit), direct and 15 or 10, direct and lead.Magnitude or nil)
 			end
 			steering = true
 		end
@@ -2099,6 +2333,13 @@ local function botLogic()
 			bot.pounceRange = 0
 			bot.pounceAt = now + 3.6
 			pcall(mod.DemoJuke, "Pounce")
+		end
+		-- Infected: soda and a snowball are how you actually catch a runner.
+		if mode == "Infection" and nearestDistance < 50 and nearestDistance > 7 then
+			local aim = flat(nearestRoot.Position + nearestVel * 0.25 - root.Position)
+			if aim.Magnitude > 0.1 then
+				useItem(aim.Unit, now)
+			end
 		end
 		return steering
 	end
@@ -2130,16 +2371,28 @@ local function botLogic()
 	end
 	-- Flee inside 45 studs, keep fleeing until 58 (no flip-flopping at the edge).
 	-- Pass the Bomb: stay well clear. Baiting the holder is how you catch the bomb.
+	-- Infection: one tag and you join them, so never walk up on them to style.
 	local fleeRange = bot.fleeing and 58 or 45
-	local bait = STATE.baitChasers == true and mode ~= "BombTag"
+	local bait = STATE.baitChasers == true and mode ~= "BombTag" and mode ~= "Infection"
 	if mode == "BombTag" then
 		fleeRange = bot.fleeing and 110 or 85
+	elseif mode == "Infection" then
+		fleeRange = bot.fleeing and 105 or 80
 	elseif bait then
 		fleeRange = bot.fleeing and 80 or 70
 	end
 	bot.fleeing = nearestRoot ~= nil and nearestDistance < fleeRange
 	if nearestRoot and nearestDistance < fleeRange and away.Magnitude > 1e-4 then
 		local want = away.Unit
+		-- Pass the Bomb: running straight away from the bomb ends at the edge, and
+		-- the edge is what drops next. Keep a pull toward the middle.
+		if mode == "BombTag" then
+			local center = shrinkCenter()
+			local inward = center and flat(center - root.Position)
+			if inward and inward.Magnitude > 12 then
+				want = (want + inward.Unit * math.clamp(inward.Magnitude / 50, 0.25, 0.95)).Unit
+			end
+		end
 		-- Bait Chasers: walk up on them at an angle, then run across them so
 		-- they commit and you can break them. Never in Pass the Bomb.
 		if bait and nearestDistance >= 24 then
@@ -2160,11 +2413,25 @@ local function botLogic()
 		elseif nearestDistance >= 24 then
 			bot.baitSide = 0
 		end
-		smoothMove(root, bestDirection(root, want), mode == "BombTag" and 11 or 7)
+		if mode == "Infection" and nearestDistance < 24 then
+			local aim = flat(nearestRoot.Position + nearestVel * 0.2 - root.Position)
+			if aim.Magnitude > 0.1 then
+				useItem(aim.Unit, now)
+			end
+		end
+		local turn = 7
+		if mode == "BombTag" then
+			turn = 11
+		elseif mode == "Infection" then
+			turn = 13
+		end
+		smoothMove(root, bestDirection(root, want), turn)
 		if not comboRunning then
 			local verb = "Running from "
 			if mode == "BombTag" then
 				verb = "Staying away from the bomb, "
+			elseif mode == "Infection" then
+				verb = "Staying clear of "
 			elseif bait and nearestDistance > 9 and nearestDistance < 24 then
 				verb = "Baiting "
 			end
@@ -2176,21 +2443,34 @@ local function botLogic()
 	-- from the chasers, instead of jogging into the middle of them.
 	if mode == "BombTag" and nearestRoot then
 		bot.status = "Bomb is far (" .. nearest.name .. string.format(", %d studs)", nearestDistance)
+	elseif mode == "Infection" and nearestRoot then
+		bot.status = "Infection: clear of " .. nearest.name .. string.format(" (%d studs)", nearestDistance)
 	else
 		bot.status = nearestRoot and "Safe, chaser far away" or "Safe"
 	end
 	if STATE.autoPlay == true and not userControl then
-		local heading = drive.heading or myForward(root)
-		local drift = heading
+		local pickup = mode == "Infection" and LocalPlayer:GetAttribute("AAAItem") == nil and (not nearestRoot or nearestDistance > 70) and closestPickup(root)
+		if pickup then
+			-- Run straight over it (a lazy turn just orbits it).
+			bot.status = "Infection: grabbing a powerup"
+			steerTo(root, pickup, 40, true)
+			return true
+		end
+		local bias = Vector3.zero
 		if nearestRoot then
 			local awayFrom = flat(root.Position - nearestRoot.Position)
 			if awayFrom.Magnitude > 0.1 then
-				drift = (heading * 2 + awayFrom.Unit).Unit
+				bias += awayFrom.Unit
 			end
 		end
-		drive.wanderT = (drive.wanderT or 0) + 0.03
-		drift = rotateFlat(drift, math.sin(drive.wanderT * 0.9) * 0.35)
-		smoothMove(root, bestDirection(root, drift), 4)
+		if mode == "BombTag" then
+			local center = shrinkCenter()
+			local inward = center and flat(center - root.Position)
+			if inward and inward.Magnitude > 12 then
+				bias += inward.Unit * math.clamp(inward.Magnitude / 40, 0.3, 1.2)
+			end
+		end
+		smoothMove(root, wanderDir(root, bias, now), 4)
 		return true
 	end
 	return false
@@ -2208,13 +2488,13 @@ local function keepMoving(now)
 	end
 	if now < (bot.jogUntil or 0) and bot.jogDir then
 		if pathScore(root, bot.jogDir) < 0 then
-			bot.jogDir = bestDirection(root, -bot.jogDir)
+			bot.jogDir = bestDirection(root, drive.heading or -bot.jogDir)
 		end
-		setMove(bot.jogDir)
+		smoothMove(root, bot.jogDir, 3)
 		return true
 	end
 	if now >= (bot.jogNext or 0) then
-		-- Jog roughly toward everyone else (the middle of the map), never off an edge.
+		-- A short jog, bent a little off the way you're already facing.
 		local sum, count = Vector3.zero, 0
 		for _, other in ipairs(others()) do
 			local offset = flat(other.root.Position - root.Position)
@@ -2223,15 +2503,15 @@ local function keepMoving(now)
 				count += 1
 			end
 		end
-		local angle = math.random() * math.pi * 2
-		local want = Vector3.new(math.cos(angle), 0, math.sin(angle))
+		local want = drive.heading or myForward(root)
+		want = rotateFlat(want, (math.random() - 0.5) * 0.9)
 		if count > 0 and (sum / count).Magnitude > 15 then
-			want = ((sum / count).Unit * 2 + want).Unit
+			want = (want.Unit * 1.4 + (sum / count).Unit).Unit
 		end
 		bot.jogDir = bestDirection(root, want)
 		bot.jogUntil = now + 1.2
 		bot.jogNext = now + 6
-		setMove(bot.jogDir)
+		smoothMove(root, bot.jogDir, 3)
 		return true
 	end
 	return false
@@ -2273,6 +2553,16 @@ task.spawn(function()
 end)
 
 hookChase()
+
+-- A reload can leave the game's slide key held down, which looks like you never stop sliding.
+task.defer(function()
+	local mod = movement()
+	local state = mod and mod.S
+	if state then
+		state.slideHeld = false
+		state.jumpWasHeld = false
+	end
+end)
 
 -- Anti AFK. Roblox kicks after 20 idle minutes. A VirtualUser click covers
 -- Roblox; a tiny mouse move through VirtualInputManager covers idle checks
@@ -3785,7 +4075,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.3"
+STATE.version = "1.3.7"
 
 if running() then
 	elevate()
