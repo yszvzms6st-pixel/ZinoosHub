@@ -1914,11 +1914,25 @@ local function crestRarityName(id)
 	return rarity and rarity.name or "?"
 end
 
+-- The game pops its own "keep old or equip new" window when a roll comes
+-- back. Once the hub has answered, that window stays up, so close it.
+local function closeCrestPrompt()
+	local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local root = gui and gui:FindFirstChild("RollBrawl")
+	local hud = root and root:FindFirstChild("HUD")
+	local prompt = hud and hud:FindFirstChild("CrestRoll")
+	if prompt then
+		prompt:Destroy()
+	end
+end
+
 local function settleCrest(d, key, old, new)
 	local better = crestRarity(new) > crestRarity(old)
 	local reply = invoke("Crest", better and "replace" or "keep")
 	if type(reply) == "table" and reply.ok then
 		d.crestPending = nil
+		task.delay(0.3, closeCrestPrompt)
+		task.delay(2.5, closeCrestPrompt)
 		if better then
 			d.crests = d.crests or {}
 			d.crests[key] = new
@@ -1950,6 +1964,7 @@ local function stepCrests()
 		end
 		return
 	end
+	closeCrestPrompt()
 	if (tonumber(d.crestTokens) or 0) < (tonumber(Crests.RollCost) or 1) then
 		crest.nextAt = os.clock() + 20
 		return
