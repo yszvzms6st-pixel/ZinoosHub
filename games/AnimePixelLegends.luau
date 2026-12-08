@@ -55,8 +55,10 @@ local STATE = {
 	autoLevel = true,
 	autoGrade = true,
 	autoAwaken = true,
+	autoTrain = true,
 	autoClaim = true,
 	stopOnMythic = false,
+	summonBanner = "Auto",
 	autoStory = true,
 	autoRaid = true,
 	raidBoss = "Rotate",
@@ -139,6 +141,7 @@ local FLAG_KEYS = {
 	AutoLevel = "autoLevel",
 	AutoGrade = "autoGrade",
 	AutoAwaken = "autoAwaken",
+	AutoTrain = "autoTrain",
 	AutoClaim = "autoClaim",
 	StopOnMythic = "stopOnMythic",
 	AutoStory = "autoStory",
@@ -168,6 +171,7 @@ local FLAG_KEYS = {
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
 local CHOICES = {
 	SummonCount = { key = "summonCount", options = { "x1", "x10", "x50" } },
+	SummonBanner = { key = "summonBanner", options = { "Auto", "Standard", "Limited Banner" } },
 	KeepGems = { key = "keepGems", options = { "0", "1K", "5K", "10K", "25K", "50K", "100K" } },
 	RaidBoss = { key = "raidBoss", options = { "Gun Devil", "Siege Golem", "Twin Devils", "Rotate" } },
 	RaidDiff = { key = "raidDiff", options = { "Auto", "Normal", "Nightmare", "Abyss" } },
@@ -404,6 +408,92 @@ local function teamSize()
 	return tonumber(Defs.TeamSize) or 4
 end
 
+-- Potential: what a hero would have fully trained (awakened, max level) at its
+-- current grade, using the game's own power math. Heroes you don't own count
+-- at +0. This is how the hub ranks heroes it should train or summon for.
+local function maxLevelOf(d, key)
+	local evo = setmetatable({ [key] = true }, { __index = type(d.evo) == "table" and d.evo or {} })
+	local ok, _, cap = pcall(Defs.LevelOf, setmetatable({ evo = evo }, { __index = d }), key)
+	return ok and tonumber(cap) or 80
+end
+
+local function heroPotential(d, key)
+	local lv = type(d.lv) == "table" and table.clone(d.lv) or {}
+	local evo = type(d.evo) == "table" and table.clone(d.evo) or {}
+	local owned = table.clone(d.owned)
+	lv[key] = maxLevelOf(d, key)
+	evo[key] = true
+	owned[key] = tonumber(owned[key]) or 0
+	local proxy = setmetatable({ team = { key }, lv = lv, evo = evo, owned = owned }, { __index = d })
+	local ok, power = pcall(Meta.TeamPower, proxy)
+	return ok and tonumber(power) or 0
+end
+STATE.heroPotential = function(key)
+	local d = data()
+	return d and heroPotential(d, key) or 0
+end
+
+-- Training: once the team is maxed, scrolls (and awakening) go to the benched
+-- hero with the highest potential, but only one that will clearly beat the
+-- weakest team hero. Auto Best Team swaps it in once it's actually stronger.
+local train = { key = nil, potential = 0, weakest = nil, weakPower = 0, checkedAt = -math.huge, text = "" }
+STATE.trainState = train
+local function pickTrainee(d)
+	if os.clock() - train.checkedAt < 60 and (train.key == nil or d.owned[train.key] ~= nil) then
+		return train.key
+	end
+	train.checkedAt = os.clock()
+	local weakest, weakPower = nil, math.huge
+	for _, key in ipairs(d.team or {}) do
+		local power = soloPower(d, key)
+		if power < weakPower then
+			weakest, weakPower = key, power
+		end
+	end
+	local previous = train.key
+	train.key, train.potential, train.weakest, train.weakPower = nil, 0, weakest, weakPower
+	if not weakest then
+		train.text = ""
+		return nil
+	end
+	local best, bestPotential = nil, weakPower * 1.1
+	local previousPotential = 0
+	for key in pairs(d.owned) do
+		if not table.find(d.team, key) then
+			local lv = levelOf(d, key)
+			local fullyTrained = lv >= maxLevelOf(d, key) and type(d.evo) == "table" and d.evo[key] == true
+			if not fullyTrained then
+				local potential = heroPotential(d, key)
+				if key == previous then
+					previousPotential = potential
+				end
+				if potential > bestPotential then
+					best, bestPotential = key, potential
+				end
+			end
+		end
+	end
+	-- Stick with the hero already being trained unless the new one is clearly
+	-- better, so scrolls already spent aren't wasted.
+	if best and best ~= previous and previousPotential > weakPower * 1.1 and bestPotential < previousPotential * 1.15 then
+		best, bestPotential = previous, previousPotential
+	end
+	if best then
+		train.key, train.potential = best, bestPotential
+		train.text = string.format("Training %s: %s power when maxed (beats %s at %s)", heroName(best, d), shortNumber(bestPotential), heroName(weakest, d), shortNumber(weakPower))
+	else
+		train.text = "No benched hero can beat your weakest team hero yet"
+	end
+	return best
+end
+STATE.pickTrainee = function()
+	local d = data()
+	if d then
+		train.checkedAt = -math.huge
+		return pickTrainee(d)
+	end
+end
+
 -- Waves -------------------------------------------------------------------------
 
 local battle = { nextAt = 0 }
@@ -461,7 +551,11 @@ local function wantsGemsForAwaken(d)
 	-- Awakening a team hero needs gems too; summons leave enough for it once a
 	-- team hero is close to its level cap.
 	local need = 0
-	for _, key in ipairs(d.team or {}) do
+	local keys = table.clone(d.team or {})
+	if STATE.autoTrain == true and train.key and d.owned[train.key] ~= nil then
+		table.insert(keys, train.key)
+	end
+	for _, key in ipairs(keys) do
 		local level, cap = levelOf(d, key)
 		if cap - level <= 5 then
 			local ok, req = pcall(Defs.AwakenReq, key, d)
@@ -516,18 +610,90 @@ local function noteSummons(results)
 	summon.lastText = table.concat(parts, ", ")
 end
 
-local function doSummon(count, mode)
-	local featured = nil
+-- Banner pick. Every banner has the same odds and they share one pity counter,
+-- so the only difference is WHICH Mythics are featured (half of all Mythic
+-- pulls). Auto rolls where the featured Mythics are strongest when trained.
+local BANNER_OPTIONS = { "Auto", "Standard", "Limited Banner" }
+local bannerPick = { at = -math.huge, id = nil, text = "" }
+local function featuredNow()
 	if BannerUI and type(BannerUI.FeaturedNow) == "function" then
 		local ok, value = pcall(BannerUI.FeaturedNow)
-		featured = ok and value or nil
+		return ok and value or nil
 	end
+end
+local function liveBanners()
+	local list = {}
+	local okNow, now = pcall(function()
+		return BannerUI.Now()
+	end)
+	now = okNow and now or serverNow()
+	for _, banner in ipairs(type(Defs.Banners) == "table" and Defs.Banners or {}) do
+		local ok, live = pcall(Defs.BannerLive, banner, now)
+		if ok and live and type(banner.id) == "string" then
+			table.insert(list, banner)
+		end
+	end
+	return list
+end
+local function featuredScore(d, keys)
+	local total, count = 0, 0
+	for _, key in ipairs(keys) do
+		if type(key) == "string" and Defs.Chars and Defs.Chars[key] then
+			total += heroPotential(d, key)
+			count += 1
+		end
+	end
+	return count > 0 and total / count or 0
+end
+local function chooseBanner(d)
+	local mode = STATE.summonBanner or "Auto"
+	if mode == "Standard" then
+		local featured = featuredNow()
+		bannerPick.text = "Standard" .. (featured and (" (featured " .. heroName(featured) .. ")") or "")
+		return nil
+	end
+	if os.clock() - bannerPick.at < 120 and bannerPick.mode == mode then
+		return bannerPick.id
+	end
+	bannerPick.at, bannerPick.mode = os.clock(), mode
+	local live = liveBanners()
+	if mode == "Limited Banner" then
+		local banner = live[1]
+		bannerPick.id = banner and banner.id or nil
+		bannerPick.text = banner and tostring(banner.name) or "Standard (no limited banner is up)"
+		return bannerPick.id
+	end
+	local featured = featuredNow()
+	local bestId, bestScore = nil, featured and featuredScore(d, { featured }) or 0
+	local bestName = "Standard" .. (featured and (" (featured " .. heroName(featured) .. ")") or "")
+	for _, banner in ipairs(live) do
+		local keys = type(banner.featured) == "table" and banner.featured or {}
+		local score = featuredScore(d, keys)
+		if score > bestScore * 1.02 then
+			local names = {}
+			for _, key in ipairs(keys) do
+				table.insert(names, heroName(key))
+			end
+			bestId, bestScore = banner.id, score
+			bestName = tostring(banner.name) .. " (featured " .. table.concat(names, ", ") .. ")"
+		end
+	end
+	bannerPick.id = bestId
+	bannerPick.text = bestName .. " · strongest Mythics right now"
+	return bestId
+end
+STATE.bannerPick = bannerPick
+
+local function doSummon(count, mode)
+	local d = data()
+	local bannerId = d and chooseBanner(d) or nil
+	local featured = bannerId == nil and featuredNow() or nil
 	local tier = nil
 	if mode ~= "free" and BannerUI and type(BannerUI.TierId) == "function" then
 		local ok, value = pcall(BannerUI.TierId)
 		tier = ok and value or nil
 	end
-	local reply = invoke("Roll", count, nil, mode, featured, tier)
+	local reply = invoke("Roll", count, bannerId, mode, featured, tier)
 	if type(reply) ~= "table" then
 		return false, "no reply"
 	end
@@ -610,6 +776,16 @@ local function stepLevel()
 			end
 		end
 	end
+	-- Team maxed: scrolls go to the benched hero being trained.
+	if not pick and STATE.autoTrain == true then
+		local key = pickTrainee(d)
+		if key then
+			local lv, cap = levelOf(d, key)
+			if lv < cap then
+				pick = key
+			end
+		end
+	end
 	if not pick then
 		return
 	end
@@ -678,7 +854,11 @@ local function stepAwaken()
 	if not d then
 		return
 	end
-	for _, key in ipairs(d.team or {}) do
+	local keys = table.clone(d.team or {})
+	if STATE.autoTrain == true and train.key and d.owned[train.key] ~= nil then
+		table.insert(keys, train.key)
+	end
+	for _, key in ipairs(keys) do
 		local ok, needs = pcall(Defs.AwakenNeeds, d, key)
 		if type(d.evo) == "table" and d.evo[key] == true then
 			ok = false
@@ -2995,7 +3175,7 @@ local function installHub()
 			Icon = "sparkles",
 			Callback = function()
 				elevate()
-				confirm("Use the recommended settings?", "Turns on every feature: best team, scrolls, grade ups, awakening, free + gem summons (keeps " .. tostring(STATE.keepGems) .. " gems), max speed, auto claim, story, raids, boss rush, pets, crests, ramen, tavern and guild. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on every feature: best team, scrolls, grade ups, awakening, training your next best hero, free + gem summons (keeps " .. tostring(STATE.keepGems) .. " gems), max speed, auto claim, story, raids, boss rush, pets, crests, ramen, tavern and guild. Your look settings stay as they are.", function()
 					for key, value in pairs(STATE.recommended or {}) do
 						STATE[key] = value
 					end
@@ -3029,6 +3209,7 @@ local function installHub()
 		toggle(growBox, "Auto Use XP Scrolls", "autoLevel", "Uses your XP scrolls (large first) on the lowest-level hero in your team")
 		toggle(growBox, "Auto Grade Up (Dupes)", "autoGrade", "Uses duplicate heroes to grade them up (+1 to +5), like the GRADE UP button")
 		toggle(growBox, "Auto Awaken", "autoAwaken", "Awakens team heroes at level 60 when you have the gems. Summons leave those gems alone when a team hero is close")
+		toggle(growBox, "Train Next Best Hero", "autoTrain", "Once your team is maxed, scrolls and awakening go to the benched hero that will be strongest when maxed (a new Mythic counts too), but only if it will beat your weakest team hero. Auto Best Team puts it in once it's actually stronger")
 	end
 
 	local summonInfo
@@ -3037,6 +3218,12 @@ local function installHub()
 		toggle(summonBox, "Auto Free Summon", "autoFreeSummon", "Uses the free x10 summon every day")
 		toggle(summonBox, "Auto Summon With Gems", "autoSummon", "Keeps summoning on the main banner while you have more gems than the amount you keep")
 		toggle(summonBox, "Stop On Mythic+", "stopOnMythic", "Turns Auto Summon With Gems off as soon as you pull a Mythic or Secret hero")
+		choice(summonBox, "Summon Banner", "All banners have the same odds and share pity. Auto rolls where the featured Mythics are strongest when maxed", BANNER_OPTIONS, function()
+			return STATE.summonBanner
+		end, function(option)
+			STATE.summonBanner = option
+			bannerPick.at = -math.huge
+		end)
 		choice(summonBox, "Summon Size", "x10 is the usual pull. x50 needs enough gems for 50", SUMMON_OPTIONS, function()
 			return STATE.summonCount
 		end, function(option)
@@ -3313,17 +3500,35 @@ local function installHub()
 		if team.lastText ~= "" then
 			teamLines[#teamLines + 1] = team.lastText
 		end
+		if STATE.autoTrain == true then
+			local trainee = train.key
+			if trainee and d.owned[trainee] ~= nil then
+				local lv, cap = levelOf(d, trainee)
+				teamLines[#teamLines + 1] = string.format("Training %s · Lv %d/%d%s · %s power when maxed (beats %s at %s)", heroName(trainee, d), lv, cap, type(d.evo) == "table" and d.evo[trainee] == true and " awakened" or "", shortNumber(train.potential), heroName(train.weakest or "", d), shortNumber(train.weakPower))
+			elseif train.text ~= "" then
+				teamLines[#teamLines + 1] = train.text
+			end
+		end
 		setInfo(heroInfo, table.concat(teamLines, "\n"))
 
 		local freeIn = freeReadyIn(d)
 		local freeText = freeIn <= 0 and "Free x10 ready" or ("Free x10 in " .. string.format("%d:%02d:%02d", freeIn // 3600, freeIn % 3600 // 60, freeIn % 60))
+		local okPity, pity = pcall(Defs.PityOf, d)
+		local pityMax = tonumber(Defs.StandardPity) or 5000
+		if bannerPick.text == "" then
+			pcall(chooseBanner, d)
+		end
 		setInfo(summonInfo, string.format(
-			"%s gems  ·  x10 costs %s  ·  keeping %s\n%s  ·  Total summons %s\n%s",
+			"%s gems  ·  x10 costs %s  ·  keeping %s\n%s  ·  Total summons %s\nMythic pity %s/%s (a Mythic is guaranteed at %s)\nBanner: %s\n%s",
 			shortNumber(d.gems or 0),
 			shortNumber(summonCost(d, 10)),
 			tostring(STATE.keepGems),
 			freeText,
 			tostring(d.rolls or 0),
+			shortNumber(okPity and tonumber(pity) or 0),
+			shortNumber(pityMax),
+			shortNumber(pityMax),
+			bannerPick.text ~= "" and bannerPick.text or "Standard",
 			summon.lastText ~= "" and ("Last: " .. summon.lastText) or "No summons this session yet"
 		))
 		do
@@ -3478,7 +3683,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.0"
+STATE.version = "1.3.0"
 
 if running() then
 	elevate()
