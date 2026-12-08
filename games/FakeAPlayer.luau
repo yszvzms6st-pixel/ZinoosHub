@@ -47,6 +47,7 @@ local STATE = {
 	autoPlay = true,
 	autoJuke = true,
 	baitChasers = false,
+	groundFix = false,
 	autoVoteMode = false,
 	voteMode = "Chase Tag",
 	chaserEsp = true,
@@ -116,6 +117,7 @@ local FLAG_KEYS = {
 	AutoPlay = "autoPlay",
 	AutoJuke = "autoJuke",
 	BaitChasers = "baitChasers",
+	GroundFix = "groundFix",
 	AutoVoteMode = "autoVoteMode",
 	ChaserEsp = "chaserEsp",
 	AutoClaim = "autoClaim",
@@ -407,6 +409,36 @@ local function roundText()
 		text ..= "\n" .. message
 	end
 	return title, text
+end
+
+-- No Floating Look. Everyone else's game decides if you're on the ground by
+-- checking for floor within 3.6 studs under your middle. Avatars with long
+-- legs sit higher than that, so on other screens they're always in the
+-- in-air pose (floating). Lowering your hip height to normal-avatar height
+-- (middle ~3.3 above the floor) fixes it; your feet still clear the floor.
+local groundFix = { original = setmetatable({}, { __mode = "k" }) }
+local function stepGroundFix()
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not root then
+		return
+	end
+	local original = groundFix.original[humanoid]
+	if STATE.groundFix ~= true then
+		if original and humanoid.HipHeight ~= original then
+			humanoid.HipHeight = original
+		end
+		groundFix.original[humanoid] = nil
+		return
+	end
+	local target = 3.3 - root.Size.Y / 2
+	if humanoid.HipHeight > target + 0.01 then
+		if not original then
+			groundFix.original[humanoid] = humanoid.HipHeight
+		end
+		humanoid.HipHeight = target
+	end
 end
 
 -- Stay In Rounds. When you stop pressing keys the game marks you AFK
@@ -3605,6 +3637,8 @@ local function installHub()
 			task.spawn(stepStayIn)
 		elseif key == "autoPlay" and not on then
 			releaseBot()
+		elseif key == "groundFix" then
+			task.spawn(stepGroundFix)
 		elseif key == "chaserEsp" and not on then
 			clearEsp()
 		elseif (key == "autoClaim" or key == "autoSpin" or key == "useSavedSpins") and on then
@@ -3870,6 +3904,7 @@ local function installHub()
 		toggle(playBox, "Auto Play Rounds", "autoPlay", "Plays every mode for you: in Chase Tag it crosses end to end for the 300 point run (picks you, chooses SOLO), runs from chasers and tags runners (Infection, Bomb Tag, Duels), drives to the hoop and dunks, shoots and steals (basketball and football), hunts your Shadow Hunt target, steals Glowing Tails from behind. Bots count too. Press any move key to take over")
 		toggle(playBox, "Auto Juke", "autoJuke", "Breaks ankles with real combos (Crossover into Cut back, Hesi into Crossover, Spin into Cut, Double Crossover, Stepback, Triple Cut, Slide Under). Picks the move for how they come at you, times it like a person, never the same combo twice in a row. As the chaser it pounces. Works while you play yourself too")
 		toggle(playBox, "Bait Chasers", "baitChasers", "Runs across chasers instead of straight away so they commit at you, then breaks their ankles. More ankle breaks, but riskier")
+		toggle(playBox, "No Floating Look", "groundFix", "If your avatar has long legs, everyone else sees you floating in the air pose (the game thinks you're off the ground). This lowers you to normal height so you look like you're running on the floor")
 	botInfo = info(playBox, "Status", "Waiting for a round")
 
 		local roundBox = section(playTab, "Staying In", "users")
@@ -4183,7 +4218,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.9"
+STATE.version = "1.4.0"
 
 if running() then
 	elevate()
@@ -4210,6 +4245,7 @@ task.spawn(function()
 	elevate()
 	while running() do
 		pcall(stepStayIn)
+		pcall(stepGroundFix)
 		pcall(stepVoteMode)
 		pcall(stepEsp)
 		pcall(hidePausePopup)
