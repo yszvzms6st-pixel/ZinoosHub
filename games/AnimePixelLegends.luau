@@ -73,6 +73,8 @@ local STATE = {
 	autoGear = true,
 	autoCraft = true,
 	autoWorldBoss = true,
+	autoSecretBoss = true,
+	autoCraftMythic = true,
 	autoSalvage = true,
 	autoUpgradeGear = false,
 	antiAfk = true,
@@ -156,6 +158,8 @@ local FLAG_KEYS = {
 	AutoGear = "autoGear",
 	AutoCraft = "autoCraft",
 	AutoWorldBoss = "autoWorldBoss",
+	AutoSecretBoss = "autoSecretBoss",
+	AutoCraftMythic = "autoCraftMythic",
 	AutoSalvage = "autoSalvage",
 	AutoUpgradeGear = "autoUpgradeGear",
 	AntiAfk = "antiAfk",
@@ -1158,6 +1162,51 @@ local function onBattleEvent(name, payload)
 		-- Leave the results screen so the next raid/story is allowed.
 		task.spawn(invoke, "Rush", "leave")
 		noteActivity(modes.lastText)
+	elseif name == "secret" and payload.op == "offer" then
+		-- A Secret Boss shows up now and then during waves or story: gems,
+		-- scrolls and a shot at Mythic+ gear. Losing sends the waves back to the
+		-- start (best wave stays), so it only fights with a clear power edge.
+		if STATE.autoSecretBoss ~= true then
+			return
+		end
+		local d = data()
+		local power = d and teamPowerNow(d) or 0
+		local rec = tonumber(payload.rec) or 0
+		if power >= rec * 1.2 then
+			modes.secretPrev, modes.secretPrevSince = modes.busy, modes.since
+			modes.busy, modes.since = "Secret Boss", os.clock()
+			modes.lastText = "Fighting the Secret Boss (" .. shortNumber(power) .. " power vs " .. shortNumber(rec) .. ")"
+			noteActivity(modes.lastText)
+			task.spawn(function()
+				local reply = invoke("Secret", "fight")
+				if type(reply) ~= "table" or not reply.ok then
+					if modes.busy == "Secret Boss" then
+						modes.busy, modes.since = modes.secretPrev, modes.secretPrevSince or os.clock()
+					end
+					noteActivity("Secret Boss fight refused: " .. replyText(reply))
+				end
+			end)
+		else
+			modes.lastText = "Skipped the Secret Boss: needs " .. shortNumber(rec * 1.2) .. " power to be safe (team has " .. shortNumber(power) .. ")"
+			noteActivity(modes.lastText)
+			task.spawn(invoke, "Secret", "ignore")
+		end
+	elseif name == "secretend" then
+		if modes.busy == "Secret Boss" then
+			modes.busy, modes.since = modes.secretPrev, modes.secretPrevSince or os.clock()
+		end
+		modes.secretPrev = nil
+		modes.gems += tonumber(payload.gems) or 0
+		if payload.win == true then
+			modes.secrets = (modes.secrets or 0) + 1
+			modes.lastText = "Beat the Secret Boss (+" .. tostring(payload.gems or 0) .. " gems" .. (payload.item and ", got treasure!" or "") .. ")"
+			if payload.item then
+				notify("Secret Boss treasure!", "Check your gear bag")
+			end
+		else
+			modes.lastText = "Lost to the Secret Boss"
+		end
+		noteActivity(modes.lastText)
 	end
 end
 
@@ -1266,6 +1315,11 @@ local function tryRaid(d)
 	local boss = raidBossKey()
 	local reply = invoke("Raid", "create", diffIndex, boss)
 	if type(reply) ~= "table" or not reply.ok then
+		if string.find(string.lower(replyText(reply)), "finish your", 1, true) then
+			-- A run is still going (e.g. the hub was re-run mid-story): wait for it.
+			modes.busy, modes.since = "Story", os.clock()
+			return true
+		end
 		modes.raidPauseUntil = os.clock() + 300
 		noteActivity("Raid refused: " .. replyText(reply))
 		return false
@@ -1583,7 +1637,12 @@ local function stepRamen()
 			end
 		end
 		if have > 0 then
-			local reply = invoke("Ramen", "eat", id, current == id)
+			-- The 3rd arg confirms swapping out a different meal that's about to end
+			-- (otherwise the game answers need = "replace" and nothing is eaten).
+			local reply = invoke("Ramen", "eat", id, current ~= nil and current ~= id)
+			if type(reply) == "table" and reply.need == "replace" then
+				reply = invoke("Ramen", "eat", id, true)
+			end
 			if type(reply) == "table" and reply.ok then
 				ramen.eaten += 1
 				d.meal = { k = id, untilT = serverNow() + (tonumber(reply.left) or 3600) }
@@ -1840,7 +1899,7 @@ local function bestGear(d)
 end
 
 local function stepGear()
-	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoCraft ~= true then
+	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoCraft ~= true and STATE.autoCraftMythic ~= true then
 		return
 	end
 	local d = data()
@@ -1929,6 +1988,39 @@ local function stepGear()
 						noteActivity("Craft refused: " .. replyText(reply))
 					end
 					break
+				end
+			end
+		end
+	end
+	-- Mythic tokens (from extra copies of a +5 Mythic, or trades): 10 craft any
+	-- Mythic at the Blacksmith. Picks the one that's strongest when maxed and
+	-- isn't +5 yet.
+	if STATE.autoCraftMythic == true and os.clock() >= (gear.mythicAt or 0) then
+		gear.mythicAt = os.clock() + 30
+		local cost = tonumber(Defs.MythicCraftCost) or 10
+		if (tonumber(d.mythicTokens) or 0) >= cost then
+			local okList, list = pcall(Defs.MythicList)
+			local maxStars = tonumber(Defs.MaxStars) or 5
+			local pick, pickPower
+			for _, key in ipairs(okList and type(list) == "table" and list or {}) do
+				key = type(key) == "table" and key.id or key
+				local stars = d.owned[key] ~= nil and ((tonumber(d.owned[key]) or 0) + (type(d.dupes) == "table" and tonumber(d.dupes[key]) or 0)) or -1
+				if type(key) == "string" and stars < maxStars then
+					local power = STATE.heroPotential(key)
+					if not pick or power > pickPower then
+						pick, pickPower = key, power
+					end
+				end
+			end
+			if pick then
+				local isNew = d.owned[pick] == nil
+				local reply = invoke("Gear", "mythic", pick)
+				if type(reply) == "table" and reply.ok then
+					noteActivity("Crafted a Mythic: " .. heroName(pick, d) .. (isNew and " joined you!" or " +1"))
+					notify("Mythic crafted!", heroName(pick, d))
+				else
+					gear.mythicAt = os.clock() + 300
+					noteActivity("Mythic craft refused: " .. replyText(reply))
 				end
 			end
 		end
@@ -3275,6 +3367,9 @@ local function installHub()
 		local wbBox = section(modesTab, "World Boss", "crown")
 		toggle(wbBox, "Auto World Boss", "autoWorldBoss", "Joins the World Boss fight every time it shows up (every 6 hours, for an hour). Your loot bags depend on your damage and Auto Claim opens them")
 
+		local secretBox = section(modesTab, "Secret Boss", "star")
+		toggle(secretBox, "Auto Secret Boss", "autoSecretBoss", "When the rare Secret Boss shows up, fights him if your team has 1.2x his power target (gems, scrolls, a shot at Mythic+ gear), otherwise skips him. Losing would send your waves back to the start, so it plays safe")
+
 		modesInfo = info(modesTab, "Runs", "Loading...")
 	end
 
@@ -3288,6 +3383,7 @@ local function installHub()
 		toggle(gearBox, "Auto Equip Best Gear", "autoGear", "Puts the gear that adds the most team power on your team (2 slots per hero, the same item doesn't stack)")
 		toggle(gearBox, "Auto Salvage Commons", "autoSalvage", "When your gear bag passes 60/100, turns Common gear you don't wear into ore so new drops aren't lost. Epic and up, upgraded and locked gear are never touched")
 		toggle(gearBox, "Auto Craft Legendary Gear", "autoCraft", "Crafts a Legendary as soon as a story map has 150 fragments (fragments are all it costs). Picks the one you own the fewest of")
+		toggle(gearBox, "Auto Craft Mythic Hero", "autoCraftMythic", "With 10 Mythic tokens (from extra copies of a +5 Mythic, or trades) crafts the Mythic that's strongest when maxed at the Blacksmith")
 		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades the gear your team wears (lowest first). This costs GEMS and keeps the Keep Gems amount from the Summon tab")
 
 		local crestBox = section(extrasTab, "Crests", "shield")
@@ -3549,7 +3645,7 @@ local function installHub()
 					and string.format("Boss Rush: team needs %s power (has %s)", shortNumber(STATE.rushRec()), shortNumber(power))
 					or ("Boss Rush: ready once an hour" .. wait(modes.rushPauseUntil)),
 				"World Boss: " .. tostring(modes.wbText or "checking...") .. " · joined " .. tostring(modes.wbFights or 0) .. "x",
-				string.format("Won %d stories (%d lost) · %d raids (%d lost) · %d boss rushes · +%s gems", modes.stories, modes.storyLosses, modes.raids, modes.raidLosses, modes.rushes, shortNumber(modes.gems)),
+				string.format("Won %d stories (%d lost) · %d raids (%d lost) · %d boss rushes · %d secret bosses · +%s gems", modes.stories, modes.storyLosses, modes.raids, modes.raidLosses, modes.rushes, modes.secrets or 0, shortNumber(modes.gems)),
 			}
 			if modes.lastText ~= "" then
 				rows[#rows + 1] = "Last: " .. modes.lastText
@@ -3683,7 +3779,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.0"
+STATE.version = "1.3.1"
 
 if running() then
 	elevate()
