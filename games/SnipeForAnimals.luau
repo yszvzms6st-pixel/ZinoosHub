@@ -638,7 +638,86 @@ end
 
 -- Hunting -----------------------------------------------------------------------
 local hunt = { lastShot = 0, lockUntil = 0, shots = {} }
-local far = { cache = {}, next = 1, misses = {}, skip = {} }
+local far = { cache = {}, next = 1, misses = {}, skip = {}, watched = "", activeStage = nil }
+-- The server only lists and spawns animals for the stages you're watching
+-- (HerdWatch, max Herd.MaxStagesDrawn). Keep the stages your scope looks at,
+-- then add the far stages the hub needs.
+local function viewStages()
+	local list, seen = {}, {}
+	local function add(stage)
+		if stage and not seen[stage] then
+			seen[stage] = true
+			list[#list + 1] = stage
+		end
+	end
+	local stages = workspace:FindFirstChild("Stages")
+	local camera = workspace.CurrentCamera
+	local ahead = (Herd and tonumber(Herd.ViewAhead)) or 450
+	local behind = (Herd and tonumber(Herd.ViewBehind)) or 120
+	local found = {}
+	if stages and camera then
+		local z = camera.CFrame.Position.Z
+		for i = 1, 20 do
+			local part = stages:FindFirstChild("Stage" .. i)
+			local lane = part and part:GetAttribute("LaneZ")
+			if typeof(lane) == "number" then
+				local gap = lane - z
+				if gap > -behind and gap < ahead then
+					found[#found + 1] = { i, math.abs(gap) }
+				end
+			end
+		end
+	end
+	table.sort(found, function(a, b)
+		return a[2] < b[2]
+	end)
+	add(tonumber(attr("ReachStage")))
+	for _, entry in ipairs(found) do
+		add(entry[1])
+	end
+	return list
+end
+local function watchStages(...)
+	local remote = Remotes:FindFirstChild("HerdWatch")
+	if not remote then
+		return false
+	end
+	local cap = (Herd and tonumber(Herd.MaxStagesDrawn)) or 6
+	local list, seen = {}, {}
+	local extras = {}
+	local extra = table.pack(...)
+	for i = 1, extra.n do
+		local stage = tonumber(extra[i])
+		if stage and not seen[stage] then
+			seen[stage] = true
+			extras[#extras + 1] = stage
+		end
+	end
+	for _, stage in ipairs(viewStages()) do
+		if #list + #extras >= cap then
+			break
+		end
+		if not seen[stage] then
+			seen[stage] = true
+			list[#list + 1] = stage
+		end
+	end
+	for _, stage in ipairs(extras) do
+		if #list < cap then
+			list[#list + 1] = stage
+		end
+	end
+	local key = table.concat(list, ",")
+	if key ~= far.watched then
+		far.watched = key
+		pcall(remote.FireServer, remote, list)
+		return true
+	end
+	return false
+end
+local function watching(stage)
+	return table.find(string.split(far.watched, ","), tostring(stage)) ~= nil
+end
 STATE.hunt = hunt
 local function cutscenePlaying()
 	if not ShotCutscene or type(ShotCutscene.isPlaying) ~= "function" then
@@ -1001,6 +1080,9 @@ task.spawn(function()
 				far.next = far.next > #stages and 1 or far.next
 				local stage = stages[far.next]
 				far.next += 1
+				if watchStages(far.activeStage, stage) then
+					task.wait(0.4)
+				end
 				local ok, list = pcall(remote.InvokeServer, remote, stage)
 				elevate()
 				if ok and type(list) == "table" then
@@ -1062,6 +1144,13 @@ local function stepHunt()
 	end
 	local farHerd, farWhy = farTarget()
 	if farHerd then
+		local farStage = tonumber(farHerd.Stage)
+		far.activeStage = farStage
+		if farStage and not watching(farStage) then
+			watchStages(farStage)
+			STATE.status = string.format("Hunting · looking at Stage %s for the %s", tostring(farStage), farHerd.Name)
+			return
+		end
 		hunt.lastShot = os.clock()
 		fire("ShotFx", Vector3.new(0, tonumber(farHerd.Y) or 0, tonumber(farHerd.Z) or 0))
 		fire("HerdShoot", farHerd.Id, luckySnipeOn())
@@ -1074,6 +1163,11 @@ local function stepHunt()
 		end
 		STATE.status = string.format("Hunting · %s · %s (Stage %s)", farHerd.Name, farWhy == "quest" and "for your quest" or "new for your Index", tostring(farHerd.Stage))
 		return
+	end
+	if far.activeStage then
+		-- Done with the far stage: hand the view back to the stages in front of you.
+		far.activeStage = nil
+		watchStages()
 	end
 	local target, value = bestTarget()
 	if not target then
@@ -3933,7 +4027,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.8"
+STATE.version = "1.6.9"
 
 if running() then
 	elevate()
