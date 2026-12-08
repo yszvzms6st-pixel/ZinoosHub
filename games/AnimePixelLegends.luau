@@ -68,6 +68,7 @@ local STATE = {
 	autoRush = true,
 	autoHatch = true,
 	autoFusePets = true,
+	autoPetSkins = true,
 	autoCrest = true,
 	autoRamen = true,
 	autoTavern = true,
@@ -154,6 +155,7 @@ local FLAG_KEYS = {
 	AutoRush = "autoRush",
 	AutoHatch = "autoHatch",
 	AutoFusePets = "autoFusePets",
+	AutoPetSkins = "autoPetSkins",
 	AutoCrest = "autoCrest",
 	AutoRamen = "autoRamen",
 	AutoTavern = "autoTavern",
@@ -1898,7 +1900,8 @@ local function stepPets()
 			if pet and not pet.lk and (tonumber(pet.st) or 0) < maxStars then
 				local ok, fodder = pcall(Pets.Fodder, d, id)
 				local food = ok and fodder and d.petBag[fodder]
-				if food and fodder ~= d.petId and not food.lk then
+				local okSkin, fodderSkin = pcall(Pets.SkinOn, d, fodder)
+				if food and fodder ~= d.petId and not food.lk and not (okSkin and fodderSkin) then
 					local reply = invoke("Pet", "fuse", id, fodder)
 					if type(reply) == "table" and reply.ok then
 						pets.fused += 1
@@ -1915,6 +1918,91 @@ local function stepPets()
 				end
 			end
 		end
+	end
+end
+
+-- Pet skins -----------------------------------------------------------------------
+-- A skin on your active pet gives the whole team +2% (Rare) to +8% (Mythic)
+-- HP and ATK. Skins come from Pet Capsule Tokens (or trades/auctions). Opens
+-- the tokens and keeps the best skin you own on the active pet.
+
+local skins = { nextAt = 0, opened = 0, worn = 0 }
+STATE.skinState = skins
+local function skinBoost(key)
+	local ok, boost = pcall(Pets.SkinBoostOf, key)
+	return ok and tonumber(boost) or 0
+end
+local function skinName(key)
+	local def = key and Pets.Skins and Pets.Skins[key]
+	return def and def.name or tostring(key)
+end
+local function stepSkins()
+	if STATE.autoPetSkins ~= true or not Pets or not Pets.Skins or os.clock() < skins.nextAt then
+		return
+	end
+	skins.nextAt = os.clock() + 10
+	local d = data()
+	if not d then
+		return
+	end
+	local tokens = math.floor(tonumber(d.capSpins) or 0)
+	local capsule = Pets.Capsules and Pets.Capsules[1]
+	if tokens > 0 and capsule then
+		local count = tokens >= 10 and 10 or 1
+		local reply = invoke("Pet", "capsule", capsule.id, count)
+		if type(reply) == "table" and reply.ok then
+			skins.opened += count
+			d.capSpins = tokens - count
+			local names = {}
+			for _, pull in ipairs(type(reply.pulls) == "table" and reply.pulls or {}) do
+				local key = type(pull) == "table" and (pull.k or pull.key) or pull
+				names[#names + 1] = skinName(key)
+			end
+			noteActivity("Opened " .. count .. " pet capsule" .. (count == 1 and "" or "s") .. (#names > 0 and (": " .. table.concat(names, ", ")) or ""))
+			skins.nextAt = os.clock() + 3
+		else
+			noteActivity("Pet capsule refused: " .. replyText(reply))
+			skins.nextAt = os.clock() + 120
+		end
+		return
+	end
+	local petId = d.petId
+	if not petId or petId == "" then
+		return
+	end
+	local okOn, current = pcall(Pets.SkinOn, d, petId)
+	current = okOn and current or nil
+	local best, bestBoost, wornOn = nil, skinBoost(current), nil
+	for key in pairs(Pets.Skins) do
+		local okCount, count = pcall(Pets.Eggs, d, "psk_" .. key)
+		if okCount and (tonumber(count) or 0) > 0 and skinBoost(key) > bestBoost then
+			best, bestBoost, wornOn = key, skinBoost(key), nil
+		end
+	end
+	-- A better skin can also be on a pet that isn't active anymore.
+	for otherId, key in pairs(type(d.petSkinOn) == "table" and d.petSkinOn or {}) do
+		if otherId ~= petId and type(key) == "string" and skinBoost(key) > bestBoost then
+			best, bestBoost, wornOn = key, skinBoost(key), otherId
+		end
+	end
+	if not best then
+		return
+	end
+	if wornOn then
+		local off = invoke("Pet", "skinoff", wornOn)
+		if type(off) ~= "table" or not off.ok then
+			skins.nextAt = os.clock() + 120
+			return
+		end
+		task.wait(0.4)
+	end
+	local reply = invoke("Pet", "skin", best, petId)
+	if type(reply) == "table" and reply.ok then
+		skins.worn += 1
+		noteActivity("Put the " .. skinName(best) .. " skin on your active pet (+" .. math.floor(bestBoost * 100 + 0.5) .. "% HP/ATK)")
+	else
+		noteActivity("Pet skin refused: " .. replyText(reply))
+		skins.nextAt = os.clock() + 120
 	end
 end
 
@@ -3825,7 +3913,8 @@ local function installHub()
 	do
 		local petBox = section(extrasTab, "Pets", "paw-print")
 		toggle(petBox, "Auto Hatch Eggs", "autoHatch", "Hatches your pet and beast eggs (10 at a time). The game puts your best pet on by itself")
-		toggle(petBox, "Auto Fuse Pet Copies", "autoFusePets", "Feeds copies of the same pet into it for stars (your equipped pet first). Locked pets are never used")
+		toggle(petBox, "Auto Fuse Pet Copies", "autoFusePets", "Feeds copies of the same pet into it for stars (your equipped pet first). Locked and skinned pets are never used")
+		toggle(petBox, "Auto Pet Skins", "autoPetSkins", "Opens your Pet Capsule Tokens and keeps your best skin on your active pet (skins give the whole team +2% to +8% HP and ATK, only on the active pet). Moves it over when your active pet changes")
 
 		local gearBox = section(extrasTab, "Gear", "sword")
 		toggle(gearBox, "Auto Equip Best Gear", "autoGear", "Puts the gear that adds the most team power on your team (2 slots per hero, the same item doesn't stack)")
@@ -4117,6 +4206,12 @@ local function installHub()
 			local okCap, petCap = pcall(Pets.Cap, d)
 			setInfo(extrasInfo, table.concat({
 				string.format("Pets: %s eggs · %s/%s pets · hatched %d, fused %d", tostring(okEggs and eggs or "?"), tostring(okCount and petCount or "?"), tostring(okCap and petCap or "?"), pets.hatched, pets.fused),
+				(function()
+					local okSkin, skinKey = pcall(Pets.SkinOn, d, d.petId)
+					local def = okSkin and skinKey and Pets.Skins and Pets.Skins[skinKey]
+					local sk = STATE.skinState or { opened = 0, worn = 0 }
+					return string.format("Pet skin: %s · %s capsule tokens · opened %d", def and (def.name .. " (+" .. math.floor((Pets.SkinBoostOf(skinKey) or 0) * 100 + 0.5) .. "% HP/ATK)") or "none on your active pet", shortNumber(d.capSpins or 0), sk.opened)
+				end)(),
 				string.format("Gear: %d/%s in bag · put on %d, crafted %d, salvaged %d, upgraded %d", STATE.gearCount(), tostring(Meta.GearCap or 100), gear.equipped, gear.crafted or 0, gear.salvaged, gear.upgrades),
 				string.format("Crests: %s tokens · %d/%d team heroes have one · rolled %d, upgraded %d", shortNumber(d.crestTokens or 0), crestsDone, #(d.team or {}), crest.rolls, crest.upgrades),
 				mealId and string.format("Ramen: %s for %d:%02d more · ate %d", mealName(mealId), mealLeftSec // 60, mealLeftSec % 60, ramen.eaten) or ("Ramen: no meal buff · ate " .. ramen.eaten),
@@ -4232,7 +4327,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.5.0"
+STATE.version = "1.6.0"
 
 if running() then
 	elevate()
@@ -4247,7 +4342,7 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
-		for _, step in ipairs({ stepBattle, stepClaims, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes }) do
+		for _, step in ipairs({ stepBattle, stepClaims, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
