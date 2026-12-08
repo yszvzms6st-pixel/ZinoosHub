@@ -68,6 +68,9 @@ local STATE = {
 	autoRamen = true,
 	autoTavern = true,
 	autoGuild = true,
+	autoGear = true,
+	autoSalvage = true,
+	autoUpgradeGear = false,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -145,6 +148,9 @@ local FLAG_KEYS = {
 	AutoRamen = "autoRamen",
 	AutoTavern = "autoTavern",
 	AutoGuild = "autoGuild",
+	AutoGear = "autoGear",
+	AutoSalvage = "autoSalvage",
+	AutoUpgradeGear = "autoUpgradeGear",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
@@ -1505,6 +1511,201 @@ local function stepGuild()
 	guild.lastText = "Checked the guild " .. os.date("%H:%M")
 end
 
+-- Gear ----------------------------------------------------------------------------
+-- Every hero has Meta.GearSlots (2) gear slots. Story and raids drop gear into
+-- a 100-piece bag; once it's full new drops are lost.
+
+local gear = { nextAt = 0, upgradeAt = 0, equipped = 0, salvaged = 0, upgrades = 0, lastText = "" }
+STATE.gearState = gear
+
+local function gearCount(d)
+	local count = 0
+	for _ in pairs(d.gear or {}) do
+		count += 1
+	end
+	return count
+end
+STATE.gearCount = function()
+	local d = data()
+	return d and gearCount(d) or 0
+end
+
+local function wornSet(d)
+	local worn = {}
+	for _, slots in pairs(d.equip or {}) do
+		for _, id in pairs(slots) do
+			if id ~= "" then
+				worn[id] = true
+			end
+		end
+	end
+	return worn
+end
+
+local function equipPower(d, equip)
+	local proxy = setmetatable({ equip = equip }, { __index = d })
+	local ok, power = pcall(Meta.TeamPower, proxy)
+	return ok and tonumber(power) or 0
+end
+
+-- Greedy: keeps putting the one piece that adds the most team power into the
+-- best slot until nothing helps. The same item twice on one hero doesn't stack.
+local function bestGear(d)
+	local slots = tonumber(Meta.GearSlots) or 2
+	local equip = {}
+	for key, list in pairs(d.equip or {}) do
+		equip[key] = table.clone(list)
+	end
+	local pool = {}
+	for id in pairs(d.gear or {}) do
+		table.insert(pool, id)
+	end
+	table.sort(pool, function(a, b)
+		local ga, gb = d.gear[a], d.gear[b]
+		if (ga.r or 0) ~= (gb.r or 0) then
+			return (ga.r or 0) > (gb.r or 0)
+		end
+		return (ga.l or 0) > (gb.l or 0)
+	end)
+	for index = #pool, 41, -1 do
+		pool[index] = nil
+	end
+	local moves = {}
+	for _ = 1, #(d.team or {}) * slots do
+		local current = equipPower(d, equip)
+		local best, bestHero, bestSlot, bestId = 0, nil, nil, nil
+		local worn = {}
+		for key, list in pairs(equip) do
+			if table.find(d.team, key) then
+				for _, id in pairs(list) do
+					worn[id] = true
+				end
+			end
+		end
+		for _, hero in ipairs(d.team or {}) do
+			equip[hero] = equip[hero] or {}
+			for slot = 1, slots do
+				local old = equip[hero][slot]
+				for _, id in ipairs(pool) do
+					if not worn[id] and id ~= old then
+						local same = false
+						for other = 1, slots do
+							local otherId = equip[hero][other]
+							if other ~= slot and otherId and d.gear[otherId] and d.gear[otherId].t == d.gear[id].t then
+								same = true
+							end
+						end
+						if not same then
+							equip[hero][slot] = id
+							local gain = equipPower(d, equip) - current
+							if gain > best then
+								best, bestHero, bestSlot, bestId = gain, hero, slot, id
+							end
+						end
+					end
+				end
+				equip[hero][slot] = old
+			end
+		end
+		if not bestHero or best < 1 then
+			break
+		end
+		equip[bestHero][bestSlot] = bestId
+		table.insert(moves, { hero = bestHero, slot = bestSlot, id = bestId, gain = best })
+	end
+	return moves
+end
+
+local function stepGear()
+	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true then
+		return
+	end
+	local d = data()
+	if not d or type(d.gear) ~= "table" then
+		return
+	end
+	if os.clock() >= gear.nextAt then
+		gear.nextAt = os.clock() + 60
+		if STATE.autoGear == true then
+			local moves = bestGear(d)
+			for _, move in ipairs(moves) do
+				local reply = invoke("Gear", "equip", move.hero, move.slot, move.id)
+				if type(reply) == "table" and reply.ok then
+					d.equip = d.equip or {}
+					d.equip[move.hero] = d.equip[move.hero] or {}
+					d.equip[move.hero][move.slot] = move.id
+					gear.equipped += 1
+				else
+					break
+				end
+				task.wait(0.4)
+			end
+			if #moves > 0 then
+				local total = 0
+				for _, move in ipairs(moves) do
+					total += move.gain
+				end
+				gear.lastText = "Put on " .. #moves .. " gear piece" .. (#moves == 1 and "" or "s") .. " (+" .. shortNumber(total) .. " power)"
+				noteActivity(gear.lastText)
+			end
+		end
+		-- Commons (never upgraded, not worn, not locked) go to ore once the bag
+		-- is past 60, so new drops always have room.
+		if STATE.autoSalvage == true and gearCount(d) >= 60 then
+			local worn = wornSet(d)
+			local list = {}
+			for id, piece in pairs(d.gear) do
+				if (tonumber(piece.r) or 0) <= 1 and not worn[id] and not piece.lk and (tonumber(piece.l) or 0) == 0 then
+					table.insert(list, id)
+				end
+			end
+			if #list > 0 then
+				local reply = invoke("Gear", "salvagemany", list)
+				if type(reply) == "table" and reply.ok then
+					for _, id in ipairs(list) do
+						d.gear[id] = nil
+					end
+					gear.salvaged += #list
+					noteActivity("Salvaged " .. #list .. " common gear for ore")
+				end
+			end
+		end
+	end
+	-- Upgrades cost gems, so they keep the same gems the summons keep.
+	if STATE.autoUpgradeGear == true and os.clock() >= gear.upgradeAt then
+		gear.upgradeAt = os.clock() + 4
+		local maxLevel = tonumber(Meta.GearMaxLevel) or 5
+		local pick, pickPiece
+		for _, key in ipairs(d.team or {}) do
+			for _, id in pairs(type(d.equip) == "table" and d.equip[key] or {}) do
+				local piece = d.gear[id]
+				if piece and (tonumber(piece.l) or 0) < maxLevel and (not pickPiece or (piece.l or 0) < (pickPiece.l or 0)) then
+					pick, pickPiece = id, piece
+				end
+			end
+		end
+		if not pick then
+			gear.upgradeAt = os.clock() + 60
+			return
+		end
+		local okCost, cost = pcall(Meta.UpgradeCost, pickPiece)
+		cost = okCost and tonumber(cost) or math.huge
+		if (tonumber(d.gems) or 0) - cost < (KEEP_VALUES[STATE.keepGems] or 0) then
+			gear.upgradeAt = os.clock() + 30
+			return
+		end
+		local reply = invoke("Gear", "upgrade", pick)
+		if type(reply) == "table" and reply.ok then
+			pickPiece.l = (tonumber(pickPiece.l) or 0) + 1
+			d.gems = (tonumber(d.gems) or 0) - cost
+			gear.upgrades += 1
+			noteActivity("Upgraded gear to +" .. pickPiece.l .. " (" .. shortNumber(cost) .. " gems)")
+		else
+			gear.upgradeAt = os.clock() + 60
+		end
+	end
+end
+
 -- Codes ---------------------------------------------------------------------------
 
 STATE.redeemCode = function(code)
@@ -2811,6 +3012,11 @@ local function installHub()
 		toggle(petBox, "Auto Hatch Eggs", "autoHatch", "Hatches your pet and beast eggs (10 at a time). The game puts your best pet on by itself")
 		toggle(petBox, "Auto Fuse Pet Copies", "autoFusePets", "Feeds copies of the same pet into it for stars (your equipped pet first). Locked pets are never used")
 
+		local gearBox = section(extrasTab, "Gear", "sword")
+		toggle(gearBox, "Auto Equip Best Gear", "autoGear", "Puts the gear that adds the most team power on your team (2 slots per hero, the same item doesn't stack)")
+		toggle(gearBox, "Auto Salvage Commons", "autoSalvage", "When your gear bag passes 60/100, turns Common gear you don't wear into ore so new drops aren't lost. Epic and up, upgraded and locked gear are never touched")
+		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades the gear your team wears (lowest first). This costs GEMS and keeps the Keep Gems amount from the Summon tab")
+
 		local crestBox = section(extrasTab, "Crests", "shield")
 		toggle(crestBox, "Auto Roll Crests", "autoCrest", "Spends crest tokens on your team (weakest crest first). A new crest only replaces the old one if it's a higher rarity")
 
@@ -3070,6 +3276,7 @@ local function installHub()
 			local okCap, petCap = pcall(Pets.Cap, d)
 			setInfo(extrasInfo, table.concat({
 				string.format("Pets: %s eggs · %s/%s pets · hatched %d, fused %d", tostring(okEggs and eggs or "?"), tostring(okCount and petCount or "?"), tostring(okCap and petCap or "?"), pets.hatched, pets.fused),
+				string.format("Gear: %d/%s in bag · put on %d, salvaged %d, upgraded %d", STATE.gearCount(), tostring(Meta.GearCap or 100), gear.equipped, gear.salvaged, gear.upgrades),
 				string.format("Crests: %s tokens · %d/%d team heroes have one · rolled %d, upgraded %d", shortNumber(d.crestTokens or 0), crestsDone, #(d.team or {}), crest.rolls, crest.upgrades),
 				mealId and string.format("Ramen: %s for %d:%02d more · ate %d", mealName(mealId), mealLeftSec // 60, mealLeftSec % 60, ramen.eaten) or ("Ramen: no meal buff · ate " .. ramen.eaten),
 				"Tavern: " .. ((d.guild or "") == "" and "join a guild to use the tavern board" or (tavern.lastText ~= "" and tavern.lastText or ("sent " .. tavern.sent .. ", collected " .. tavern.collected))),
@@ -3184,7 +3391,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.1.0"
+STATE.version = "1.1.1"
 
 if running() then
 	elevate()
@@ -3199,7 +3406,7 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
-		for _, step in ipairs({ stepBattle, stepClaims, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepCrests, stepRamen, stepTavern, stepGuild, stepModes }) do
+		for _, step in ipairs({ stepBattle, stepClaims, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
