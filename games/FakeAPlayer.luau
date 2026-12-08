@@ -910,9 +910,12 @@ end
 local function pathScore(root, direction)
 	local origin = root.Position
 	if fallMatters() then
-		local wall = Workspace:Raycast(origin + Vector3.new(0, 1.5, 0), direction * 6, rayParams)
-		if wall and wall.Instance and wall.Instance.CanCollide and math.abs(wall.Normal.Y) < 0.45 then
-			return wall.Distance < 4.5 and -8 or -3
+		local look = math.clamp(flat(root.AssemblyLinearVelocity).Magnitude * 0.3, 6, 11)
+		for _, height in ipairs({ 1.5, -1.9 }) do
+			local wall = Workspace:Raycast(origin + Vector3.new(0, height, 0), direction * look, rayParams)
+			if wall and wall.Instance and wall.Instance.CanCollide and math.abs(wall.Normal.Y) < 0.45 then
+				return wall.Distance < 4.5 and -8 or -3
+			end
 		end
 		for _, reach in ipairs({ 8, 16 }) do
 			if not groundUnder(origin, origin + direction * reach) then
@@ -925,9 +928,17 @@ local function pathScore(root, direction)
 		end
 		return 0
 	end
-	local wall = Workspace:Raycast(origin, direction * 7, rayParams)
-	if wall and wall.Instance and wall.Instance.CanCollide then
-		return -2
+	-- Look far enough ahead for the speed you're at, and at knee height too:
+	-- running into a crate or wall makes the game vault / wall-run you, which
+	-- looks like flying about on everyone else's screen.
+	local look = math.clamp(flat(root.AssemblyLinearVelocity).Magnitude * 0.42, 7, 15)
+	for _, height in ipairs({ 0.4, -1.9 }) do
+		local wall = Workspace:Raycast(origin + Vector3.new(0, height, 0), direction * look, rayParams)
+		-- (knee ray: skip stair steps, only real crates/walls count)
+		local tall = height > 0 or not wall or not wall.Instance:IsA("BasePart") or wall.Instance.Size.Y > 1.6
+		if wall and wall.Instance and wall.Instance.CanCollide and math.abs(wall.Normal.Y) < 0.6 and tall then
+			return -2
+		end
 	end
 	for _, reach in ipairs({ 5, 10 }) do
 		local ahead = origin + direction * reach
@@ -4172,7 +4183,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.8"
+STATE.version = "1.3.9"
 
 if running() then
 	elevate()
