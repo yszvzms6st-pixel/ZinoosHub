@@ -1012,7 +1012,7 @@ local COMBOS = {
 	{ name = "Stepback → Crossover", steps = { { "stepback" }, { "cross", 1, 0.9 } }, lunge = true },
 	{ name = "Crossover → Spin", steps = { { "cross", 1 }, { "spin", -1, 0.9 } } },
 	{ name = "Triple Cut", steps = { { "cut", 1 }, { "cut", -1, 0.3 }, { "cut", 1, 0.3 } } },
-	{ name = "Slide Under", steps = { { "slide" } }, lunge = true, headOn = true, weight = 0.5, needSpeed = 14 },
+	{ name = "Slide Under", steps = { { "slide" } }, lunge = true, headOn = true, weight = 1.3, needSpeed = 14 },
 }
 
 local combo = { active = false, i = 1, nextAt = 0, side = 1, lastIndex = 0, lastEndAt = 0, encounter = nil, encounterAt = 0, ttc = 0.4, skip = false, name = nil, lastName = nil, lastAt = 0 }
@@ -1090,16 +1090,36 @@ local function comboStep(step, root, mod, now, userControl)
 		local exit = rotateFlat(forward, math.rad(68 + math.random() * 24) * side).Unit
 		setMove(exit)
 		holdDirection(root, exit, 0.32 + math.random() * 0.1, now)
-	elseif kind == "slide" then
-		if state then
-			state.slideRequestAt = moveClock(mod)
-			state.slideHeld = true
-			task.delay(0.45 + math.random() * 0.15, function()
-				state.slideHeld = false
-			end)
+	elseif kind == "slide" or kind == "through" or kind == "poster" then
+		local aim = combo.aim
+		if not aim or aim.Magnitude < 0.05 then
+			aim = forward
+		else
+			aim = flat(aim)
+			aim = aim.Magnitude > 0.05 and aim.Unit or forward
 		end
-		if steer then
-			holdDirection(root, forward, 0.55, now)
+		if kind == "poster" then
+			if state then
+				state.jumpPressedAt = moveClock(mod)
+			end
+			if steer then
+				setMove(aim)
+				holdDirection(root, aim, 0.4, now)
+			end
+		else
+			-- A slide aimed through someone who is facing you is a nutmeg.
+			-- The game locks onto their legs and plays it. Anywhere else it is a slide under.
+			if state then
+				state.slideRequestAt = moveClock(mod)
+				state.slideHeld = true
+				task.delay(kind == "through" and 0.6 or (0.45 + math.random() * 0.15), function()
+					state.slideHeld = false
+				end)
+			end
+			if steer then
+				setMove(aim)
+				holdDirection(root, aim, kind == "through" and 0.62 or 0.55, now)
+			end
 		end
 	end
 	if isJuke then
@@ -1205,12 +1225,45 @@ local function ankleBreaker(root, mod, now, userControl, threatModel, threatRoot
 	if timeToContact > combo.ttc and distance > 2.6 then
 		return false
 	end
+	-- The embarrassing ones. A slide straight through someone facing you is a
+	-- nutmeg. A jump over a commit is a poster. Pass the Bomb never runs at
+	-- the holder just to style on them.
+	local modeNow = roundAttr("Mode")
+	local toThem = flat(threatRoot.Position - root.Position)
+	local mySpeed = flat(root.AssemblyLinearVelocity).Magnitude
+	local theirLook = flat(threatRoot.CFrame.LookVector)
+	local facingUs = toThem.Magnitude > 0.5 and theirLook.Magnitude > 0.1 and theirLook.Unit:Dot(-toThem.Unit) > 0.4
+	local lane = toThem.Magnitude > 0.5 and pathScore(root, toThem.Unit) or -10
+	local canStyle = modeNow ~= "BombTag" and now - (combo.specialAt or 0) > 2.8 and lane > -10
+	if canStyle and mySpeed >= 13 and distance < 8 and distance > 2.2 then
+		local specialName, specialStep = nil, nil
+		if facingUs then
+			specialName, specialStep = "Through the legs", "through"
+		elseif closing >= 6 and distance < 6.5 then
+			specialName, specialStep = "Poster", "poster"
+		end
+		if specialName then
+			combo.active = true
+			combo.i = 1
+			combo.steps = { { specialStep } }
+			combo.side = 1
+			combo.aim = toThem
+			combo.nextAt = now
+			combo.name = specialName
+			combo.lastName = specialName
+			combo.lastAt = now
+			combo.specialAt = now
+			stats.combos = (stats.combos or 0) + 1
+			return true
+		end
+	end
 	local index, side = pickCombo(root, threatRoot, threatVel)
 	local chosen = COMBOS[index]
 	combo.active = true
 	combo.i = 1
 	combo.steps = chosen.steps
 	combo.side = side
+	combo.aim = nil
 	combo.lastIndex = index
 	combo.nextAt = now
 	combo.name = chosen.name
@@ -1257,7 +1310,7 @@ local function fleeFrom(root, list, range)
 end
 
 -- Sports: basketball or football in your arena. The ball's Carrier says who has it.
-local sport = { stealAt = 0, shootAt = 0, shooting = false, lastDist = math.huge, progressAt = 0 }
+local sport = { stealAt = 0, shootAt = 0, passAt = 0, shooting = false, lastDist = math.huge, progressAt = 0 }
 local function sportArena()
 	local private = LocalPlayer:GetAttribute("PrivateArena")
 	if type(private) == "string" then
@@ -1335,7 +1388,7 @@ local function sportLogic(root, mod, now, userControl)
 				defenders[#defenders + 1] = other
 			end
 		end
-		local defender, _, defenderVel = closest(root, defenders)
+		local defender, defenderDistance, defenderVel = closest(root, defenders)
 		jukeFrom(root, mod, now, userControl, defender and defender.root, defenderVel)
 		if STATE.autoPlay ~= true then
 			bot.status = label .. ": you have the ball"
@@ -1346,14 +1399,49 @@ local function sportLogic(root, mod, now, userControl)
 		end
 		sport.lastDist = math.min(sport.lastDist, distance)
 		local stuck = now - sport.progressAt > 2.5
+		local open = (defenderDistance or 999) > 11
+		-- Pass to a teammate who is clearly closer to the goal and not marked.
+		local maxPass = tonumber(cfg("Sport", "MaxPassDistance")) or 90
+		local mate, mateGain = nil, 16
+		for _, other in ipairs(others()) do
+			if other.model:GetAttribute("SportTeam") == team and not other.frozen then
+				local apart = flat(other.root.Position - root.Position).Magnitude
+				local theirGoal = flat(goal.Position - other.root.Position).Magnitude
+				if apart > 8 and apart < maxPass and distance - theirGoal > mateGain then
+					local marked = false
+					for _, def in ipairs(defenders) do
+						if flat(def.root.Position - other.root.Position).Magnitude < 7 then
+							marked = true
+							break
+						end
+					end
+					if not marked then
+						mate, mateGain = other, distance - theirGoal
+					end
+				end
+			end
+		end
+		if mate and event and (not open or stuck or mateGain >= 40) and now >= sport.passAt and not (bot.cutDir and now < bot.cutUntil) then
+			sport.passAt = now + 0.7
+			local passDir = flat(mate.root.Position - root.Position)
+			passDir = passDir.Magnitude > 0.1 and passDir.Unit or direction
+			pcall(event.FireServer, event, "Pass", passDir, mate.model)
+			bot.status = string.format("%s: passing to %s", label, mate.name)
+			return playing or userControl
+		end
 		if not sport.shooting and now >= sport.shootAt then
 			local dunkRange = (tonumber(ball:GetAttribute("DunkReach")) or 7) - 1.5
+			local threeRange = tonumber(cfg("Sport", "Basketball", "ThreeRange")) or 27
 			if kind ~= "Football" and distance <= dunkRange then
 				sport.shootAt = now + 1.2
 				sportShoot(direction, kind, true)
-			elseif kind == "Football" and (distance <= 24 or (stuck and distance <= 34)) then
+			elseif kind == "Football" and (distance <= 24 or (open and distance <= 36) or (stuck and distance <= 40)) then
 				sport.shootAt = now + 1.2
 				sportShoot(direction, kind, false)
+			elseif kind ~= "Football" and open and distance <= threeRange and distance > dunkRange + 6 then
+				sport.shootAt = now + 1.6
+				sportShoot(direction, kind, false)
+				bot.status = "Basketball: open three"
 			elseif kind ~= "Football" and stuck and distance <= 24 then
 				sport.shootAt = now + 1.5
 				sportShoot(direction, kind, false)
@@ -1482,9 +1570,16 @@ local function specialLogic(mode, root, mod, now, userControl)
 
 	if mode == "ShadowHunt" then
 		local list = enemies()
-		local threat, _, threatVel = closest(root, list)
-		jukeFrom(root, mod, now, userControl, threat and threat.root, threatVel)
 		local target = huntTarget()
+		-- Break the person hunting you, not the one you're supposed to tag.
+		local hunters = {}
+		for _, other in ipairs(list) do
+			if other.model ~= target then
+				hunters[#hunters + 1] = other
+			end
+		end
+		local threat, _, threatVel = closest(root, hunters)
+		jukeFrom(root, mod, now, userControl, threat and threat.root, threatVel)
 		local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
 		if targetRoot then
 			local distance = flat(targetRoot.Position - root.Position).Magnitude
@@ -1756,6 +1851,81 @@ local function chaseChoice(action, value)
 	return pcall(event.FireServer, event, action, value)
 end
 
+-- Chase Tag only lets you pick someone up during a together run, and only from
+-- right next to them. Hold it for the revive time, then let go.
+local revive = { target = nil, untilAt = 0, sent = false }
+local function downedMate(root)
+	local best, bestDistance = nil, 14
+	local models = {}
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player.Character then
+			models[#models + 1] = player.Character
+		end
+	end
+	local folder = Workspace:FindFirstChild("Bots")
+	if folder then
+		for _, model in ipairs(folder:GetChildren()) do
+			models[#models + 1] = model
+		end
+	end
+	for _, model in ipairs(models) do
+		local downed = model ~= LocalPlayer.Character and (model:GetAttribute("Downed") == true or model:HasTag("AAADowned"))
+		local part = downed and model:FindFirstChild("HumanoidRootPart")
+		if part then
+			local distance = flat(part.Position - root.Position).Magnitude
+			if distance < bestDistance then
+				best, bestDistance = model, distance
+			end
+		end
+	end
+	return best, bestDistance
+end
+
+local function stepRevive(root, now)
+	if chase.phase ~= "Run" or LocalPlayer:GetAttribute("Downed") == true then
+		if revive.sent then
+			chaseChoice("reviveStop", nil)
+			revive.sent = false
+		end
+		revive.target = nil
+		return false
+	end
+	local holding = revive.sent and now < revive.untilAt and revive.target and revive.target.Parent
+	local stillDown = holding and (revive.target:GetAttribute("Downed") == true or revive.target:HasTag("AAADowned"))
+	if stillDown then
+		local part = revive.target:FindFirstChild("HumanoidRootPart")
+		if part then
+			steerTo(root, part.Position, 4)
+		end
+		bot.status = "Picking up " .. revive.target.Name
+		return true
+	end
+	if revive.sent then
+		chaseChoice("reviveStop", nil)
+		revive.sent = false
+		revive.target = nil
+	end
+	local mate, distance = downedMate(root)
+	if not mate then
+		return false
+	end
+	local part = mate:FindFirstChild("HumanoidRootPart")
+	if not part then
+		return false
+	end
+	bot.status = "Going to pick up " .. mate.Name
+	steerTo(root, part.Position, 4)
+	if distance < 5.5 then
+		if chaseChoice("revive", mate) then
+			revive.sent = true
+			revive.target = mate
+			revive.untilAt = now + (tonumber(cfg("Modes", "ChaseTag", "ReviveTime")) or 3) + 0.4
+			noteActivity("Picking up " .. mate.Name)
+		end
+	end
+	return true
+end
+
 local function hookChase()
 	local roundEvent = remote("RoundEvent")
 	if roundEvent then
@@ -1885,7 +2055,8 @@ local function botLogic()
 			if distance < nearestDistance then
 				nearest, nearestDistance, nearestRoot, nearestVel = other, distance, otherRoot, otherVel
 			end
-			if not chasing and distance < 60 and distance > 0.1 then
+			local notice = mode == "BombTag" and 140 or 60
+			if not chasing and distance < notice and distance > 0.1 then
 				away += offset.Unit / math.max(distance, 4)
 			end
 		end
@@ -1896,7 +2067,7 @@ local function botLogic()
 			bot.status = "No runners left"
 			return false
 		end
-		bot.status = "Chasing " .. nearest.name .. string.format(" (%d studs)", nearestDistance)
+		bot.status = (mode == "BombTag" and "Passing the bomb to " or "Chasing ") .. nearest.name .. string.format(" (%d studs)", nearestDistance)
 		local steering = userControl
 		if STATE.autoPlay == true and not userControl then
 			local lead = flat(nearestRoot.Position + nearestVel * 0.35 - root.Position)
@@ -1918,7 +2089,13 @@ local function botLogic()
 		if (bot.pounceRange or 0) <= 0 then
 			bot.pounceRange = 6 + math.random() * 2.5
 		end
-		if STATE.autoJuke == true and nearestDistance < bot.pounceRange and now >= bot.pounceAt and mod and type(mod.DemoJuke) == "function" then
+		-- Don't dive when they're cutting. That's how chasers get their own ankles broken.
+		local cutting = false
+		if nearestRoot and nearestVel.Magnitude > 8 and nearestDistance > 0.1 then
+			local line = flat(nearestRoot.Position - root.Position)
+			cutting = line.Magnitude > 0.1 and nearestVel.Unit:Dot(line.Unit) < 0.35
+		end
+		if mode ~= "BombTag" and not cutting and STATE.autoJuke == true and nearestDistance < bot.pounceRange and now >= bot.pounceAt and mod and type(mod.DemoJuke) == "function" then
 			bot.pounceRange = 0
 			bot.pounceAt = now + 3.6
 			pcall(mod.DemoJuke, "Pounce")
@@ -1945,25 +2122,32 @@ local function botLogic()
 	bot.cutDir = nil
 	-- Chase Tag: cross end to end when it is your run (300 points). Combos above
 	-- still break a chaser who commits on the way.
+	if mode == "ChaseTag" and stepRevive(root, now) then
+		return true
+	end
 	if mode == "ChaseTag" and chaseCross(root, nearestRoot, nearestDistance) then
 		return true
 	end
 	-- Flee inside 45 studs, keep fleeing until 58 (no flip-flopping at the edge).
+	-- Pass the Bomb: stay well clear. Baiting the holder is how you catch the bomb.
 	local fleeRange = bot.fleeing and 58 or 45
-	if STATE.baitChasers == true then
+	local bait = STATE.baitChasers == true and mode ~= "BombTag"
+	if mode == "BombTag" then
+		fleeRange = bot.fleeing and 110 or 85
+	elseif bait then
 		fleeRange = bot.fleeing and 80 or 70
 	end
 	bot.fleeing = nearestRoot ~= nil and nearestDistance < fleeRange
 	if nearestRoot and nearestDistance < fleeRange and away.Magnitude > 1e-4 then
 		local want = away.Unit
 		-- Bait Chasers: walk up on them at an angle, then run across them so
-		-- they commit and you can break them.
-		if STATE.baitChasers == true and nearestDistance >= 24 then
+		-- they commit and you can break them. Never in Pass the Bomb.
+		if bait and nearestDistance >= 24 then
 			if (bot.baitSide or 0) == 0 then
 				bot.baitSide = math.random() < 0.5 and 1 or -1
 			end
 			want = rotateFlat(want, math.rad(125) * bot.baitSide).Unit
-		elseif STATE.baitChasers == true and nearestDistance > 9 and nearestDistance < 24 then
+		elseif bait and nearestDistance > 9 and nearestDistance < 24 then
 			if (bot.baitSide or 0) == 0 then
 				bot.baitSide = math.random() < 0.5 and 1 or -1
 			end
@@ -1976,15 +2160,25 @@ local function botLogic()
 		elseif nearestDistance >= 24 then
 			bot.baitSide = 0
 		end
-		smoothMove(root, bestDirection(root, want), 7)
+		smoothMove(root, bestDirection(root, want), mode == "BombTag" and 11 or 7)
 		if not comboRunning then
-			bot.status = (STATE.baitChasers == true and nearestDistance > 9 and nearestDistance < 24 and "Baiting " or "Running from ") .. nearest.name .. string.format(" (%d studs)", nearestDistance)
+			local verb = "Running from "
+			if mode == "BombTag" then
+				verb = "Staying away from the bomb, "
+			elseif bait and nearestDistance > 9 and nearestDistance < 24 then
+				verb = "Baiting "
+			end
+			bot.status = verb .. nearest.name .. string.format(" (%d studs)", nearestDistance)
 		end
 		return true
 	end
 	-- Safe: wander calmly (keeps you moving for the AFK check), drifting away
 	-- from the chasers, instead of jogging into the middle of them.
-	bot.status = nearestRoot and "Safe, chaser far away" or "Safe"
+	if mode == "BombTag" and nearestRoot then
+		bot.status = "Bomb is far (" .. nearest.name .. string.format(", %d studs)", nearestDistance)
+	else
+		bot.status = nearestRoot and "Safe, chaser far away" or "Safe"
+	end
 	if STATE.autoPlay == true and not userControl then
 		local heading = drive.heading or myForward(root)
 		local drift = heading
@@ -3591,7 +3785,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.0"
+STATE.version = "1.3.3"
 
 if running() then
 	elevate()
