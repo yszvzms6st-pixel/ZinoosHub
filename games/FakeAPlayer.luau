@@ -1314,6 +1314,21 @@ local COMBOS = {
 	{ name = "Crossover → Spin", steps = { { "cross", 1 }, { "spin", -1, 0.9 } } },
 	{ name = "Triple Cut", steps = { { "cut", 1 }, { "cut", -1, 0.3 }, { "cut", 1, 0.3 } } },
 	{ name = "Slide Under", steps = { { "slide" } }, lunge = true, headOn = true, weight = 1.3, needSpeed = 14 },
+	-- v1.4.1 runner combos
+	{ name = "Killer Crossover", steps = { { "cross", 1 }, { "cross", -1, 0.9 }, { "cut", 1, 0.28 } }, headOn = true },
+	{ name = "Hesi → Spin", steps = { { "hesi" }, { "spin", 1, 0.9 } }, headOn = true },
+	{ name = "Stepback → Spin", steps = { { "stepback" }, { "spin", 1, 0.9 } }, lunge = true },
+	{ name = "Spin → Crossover → Cut", steps = { { "spin", 1 }, { "cross", -1, 0.9 }, { "cut", 1, 0.28 } } },
+	{ name = "Hesi → Stepback → Crossover", steps = { { "hesi" }, { "stepback", 1, 0.9 }, { "cross", 1, 0.9 } }, headOn = true },
+	{ name = "Crossover → Reverse", steps = { { "cross", 1 }, { "reverse", 1, 0.3 } }, lunge = true },
+	{ name = "Cut → Reverse", steps = { { "cut", 1 }, { "reverse", -1, 0.32 } }, lunge = true },
+	{ name = "Crossover → Slide", steps = { { "cross", 1 }, { "slide", 1, 0.34 } }, needSpeed = 14 },
+	{ name = "Stepback → Cut", steps = { { "stepback" }, { "cut", 1, 0.3 } } },
+	{ name = "Double Spin", steps = { { "spin", 1 }, { "spin", -1, 0.9 } }, lunge = true, weight = 0.7 },
+	-- Infection: use your item in the middle of the move.
+	{ name = "Crossover → Soda Burst", steps = { { "cross", 1 }, { "item", 1, 0.2 }, { "cut", 1, 0.25 } }, needItem = "Soda", weight = 2.2 },
+	{ name = "Smoke → Spin", steps = { { "item" }, { "spin", 1, 0.15 } }, needItem = "Smoke", weight = 2.2 },
+	{ name = "Banana Crossover", steps = { { "cross", 1 }, { "item", 1, 0.25 } }, needItem = "Banana", weight = 2.2 },
 }
 
 local combo = { active = false, i = 1, nextAt = 0, side = 1, lastIndex = 0, lastEndAt = 0, encounter = nil, encounterAt = 0, ttc = 0.4, skip = false, name = nil, lastName = nil, lastAt = 0 }
@@ -1407,6 +1422,37 @@ local function comboStep(step, root, mod, now, userControl)
 		local exit = rotateFlat(forward, math.rad(68 + math.random() * 24) * side).Unit
 		setMove(exit)
 		holdDirection(root, exit, 0.32 + math.random() * 0.1, now)
+	elseif kind == "reverse" then
+		-- A hard plant back the other way (130°+ = the game's Reverse, with a
+		-- burst). Bend it to whichever side goes past them, not into them.
+		if not steer then
+			return true
+		end
+		local angle = math.rad(138 + math.random() * 14)
+		local toThreat = combo.threatRoot and combo.threatRoot.Parent and flat(combo.threatRoot.Position - root.Position)
+		local best, bestScore = nil, -math.huge
+		for _, s in ipairs({ side, -side }) do
+			local exit = rotateFlat(forward, angle * s).Unit
+			local score = pathScore(root, exit) + (s == side and 0.3 or 0)
+			if toThreat and toThreat.Magnitude > 0.1 then
+				score -= exit:Dot(toThreat.Unit) * 2
+			end
+			if score > bestScore then
+				best, bestScore = exit, score
+			end
+		end
+		setMove(best)
+		holdDirection(root, best, 0.38 + math.random() * 0.08, now)
+	elseif kind == "item" then
+		-- Use the held item mid-move (Soda burst, Smoke shield, Banana drop).
+		local aim = steer and bot.cutDir or forward
+		local event = remote("ItemUse")
+		if event and LocalPlayer:GetAttribute("AAAItem") ~= nil then
+			bot.itemAt = os.clock() + 1.2
+			local item = tostring(LocalPlayer:GetAttribute("AAAItem"))
+			pcall(event.FireServer, event, aim)
+			noteActivity("Used " .. item .. " in a combo")
+		end
 	elseif kind == "slide" or kind == "through" or kind == "poster" then
 		local aim = combo.aim
 		if not aim or aim.Magnitude < 0.05 then
@@ -1472,6 +1518,9 @@ local function pickCombo(root, threatRoot, threatVel)
 			weight *= 1.8
 		end
 		if entry.needSpeed and mySpeed < entry.needSpeed then
+			weight = 0
+		end
+		if entry.needItem and tostring(LocalPlayer:GetAttribute("AAAItem")) ~= entry.needItem then
 			weight = 0
 		end
 		if index == combo.lastIndex then
@@ -1581,6 +1630,7 @@ local function ankleBreaker(root, mod, now, userControl, threatModel, threatRoot
 	combo.steps = chosen.steps
 	combo.side = side
 	combo.aim = nil
+	combo.threatRoot = threatRoot
 	combo.lastIndex = index
 	combo.nextAt = now
 	combo.name = chosen.name
@@ -4218,7 +4268,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.0"
+STATE.version = "1.4.1"
 
 if running() then
 	elevate()
