@@ -135,7 +135,7 @@ local MODE_NAMES = {
 	Sport = "Sports",
 	BombTag = "Bomb Tag",
 	ShadowHunt = "Shadow Hunt",
-	Tail = "Tail Tag",
+	Tail = "Glowing Tail",
 	Duels = "Duels",
 }
 local VOTE_OPTIONS = { "Chase Tag", "Infection", "Sports", "Bomb Tag" }
@@ -195,7 +195,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { votes = 0, unAfk = 0, claims = 0, spins = 0, jukes = 0, breaks = 0 }
+local stats = { votes = 0, unAfk = 0, claims = 0, spins = 0, jukes = 0, breaks = 0, shots = 0, steals = 0 }
 STATE.stats = stats
 STATE.activity = {}
 
@@ -910,6 +910,396 @@ local function velocityOf(model, part)
 end
 
 -- Returns true when it is steering (or you are), false when you'd stand still.
+-- Moves every mode shares.
+local function steerTo(root, target, closeRange)
+	local want = flat(target - root.Position)
+	if want.Magnitude < 0.5 then
+		return
+	end
+	local direct = want.Magnitude < (closeRange or 12) and pathScore(root, want.Unit) >= 0
+	setMove(direct and want or bestDirection(root, want.Unit))
+end
+
+-- F / left click. The game works out who is grabbable (GrabTarget) in every mode.
+local function pressGrab(mod, now, force)
+	if not (mod and type(mod.TryGrab) == "function" and mod.GrabEnabled == true) then
+		return false
+	end
+	if now < (bot.grabAt or 0) or (mod.GrabTarget == nil and not force) then
+		return false
+	end
+	bot.grabAt = now + 0.3
+	pcall(mod.TryGrab)
+	return true
+end
+
+-- Juke when someone is closing in fast (how ankles get broken).
+local function jukeFrom(root, mod, now, userControl, threatRoot, threatVel)
+	if STATE.autoJuke ~= true or not threatRoot or not mod or type(mod.DemoJuke) ~= "function" or now < bot.jukeAt then
+		return false
+	end
+	local toMe = flat(root.Position - threatRoot.Position)
+	local distance = toMe.Magnitude
+	local closing = distance > 0.1 and flat(threatVel - root.AssemblyLinearVelocity):Dot(toMe.Unit) or 0
+	if distance >= 10 or closing <= 4 then
+		return false
+	end
+	bot.jukeAt = now + 1
+	local side = Vector3.new(-toMe.Z, 0, toMe.X).Unit
+	if pathScore(root, -side) > pathScore(root, side) then
+		side = -side
+	end
+	if not userControl and STATE.autoPlay == true then
+		bot.cutDir = (side * 0.85 + toMe.Unit * 0.5).Unit
+		bot.cutUntil = now + 0.4
+		setMove(bot.cutDir)
+	end
+	pcall(mod.DemoJuke, "Juke")
+	stats.jukes += 1
+	return true
+end
+
+-- The closest of a list (within this arena), with its speed.
+local function closest(root, list)
+	local best, bestDistance, bestVel = nil, math.huge, Vector3.zero
+	for _, other in ipairs(list) do
+		local distance = flat(other.root.Position - root.Position).Magnitude
+		if distance < bestDistance and distance < 400 then
+			best, bestDistance = other, distance
+		end
+	end
+	if best then
+		bestVel = velocityOf(best.model, best.root)
+	end
+	return best, bestDistance, bestVel
+end
+
+local function fleeFrom(root, list, range)
+	local away = Vector3.zero
+	for _, other in ipairs(list) do
+		local offset = flat(root.Position - other.root.Position)
+		local distance = offset.Magnitude
+		if distance < range and distance > 0.1 then
+			away += offset.Unit / math.max(distance, 4)
+		end
+	end
+	if away.Magnitude < 1e-4 then
+		return false
+	end
+	setMove(bestDirection(root, away.Unit))
+	return true
+end
+
+-- Sports: basketball or football in your arena. The ball's Carrier says who has it.
+local sport = { stealAt = 0, shootAt = 0, shooting = false, lastDist = math.huge, progressAt = 0 }
+local function sportArena()
+	local private = LocalPlayer:GetAttribute("PrivateArena")
+	if type(private) == "string" then
+		local folder = Workspace:FindFirstChild("PrivateArenas")
+		local arena = folder and folder:FindFirstChild(private)
+		if arena then
+			return arena
+		end
+	end
+	return Workspace:FindFirstChild("Arena")
+end
+
+local function sportShoot(direction, kind, dunk)
+	local event = remote("Sport")
+	if not event then
+		return
+	end
+	stats.shots = (stats.shots or 0) + 1
+	if dunk then
+		pcall(event.FireServer, event, "Shoot", direction, nil, "dunk")
+		local mod = movement()
+		if mod and mod.Action then
+			pcall(function()
+				mod.Action:Fire("Dunk", direction, true)
+			end)
+		end
+		return
+	end
+	if kind == "Football" then
+		pcall(event.FireServer, event, "Shoot", direction, 0.08)
+		return
+	end
+	-- Basketball jump shot: the game times the meter from ShootStart, and a
+	-- 0.45 s hold is a perfect release.
+	sport.shooting = true
+	task.spawn(function()
+		local mod = movement()
+		if mod and type(mod.ShotJump) == "function" then
+			pcall(mod.ShotJump)
+		end
+		pcall(event.FireServer, event, "ShootStart")
+		task.wait(tonumber(cfg("Sport", "Basketball", "ReleaseTime")) or 0.45)
+		pcall(event.FireServer, event, "Shoot", direction, tonumber(cfg("Sport", "Basketball", "ReleaseTime")) or 0.45)
+		task.wait(0.3)
+		sport.shooting = false
+	end)
+end
+
+local function sportLogic(root, mod, now, userControl)
+	local arena = sportArena()
+	local ball = arena and arena:FindFirstChild("SportBall", true)
+	local team = LocalPlayer:GetAttribute("SportTeam") or (LocalPlayer.Character and LocalPlayer.Character:GetAttribute("SportTeam"))
+	if not ball or not team then
+		bot.status = "Sports: waiting for the ball"
+		return false
+	end
+	local kind = ball:GetAttribute("Sport") or "Basketball"
+	local label = kind == "Football" and "Football" or "Basketball"
+	local goal = arena:FindFirstChild("Goal" .. tostring(3 - team), true)
+	local holder = ball:FindFirstChild("Carrier")
+	local carrier = holder and holder.Value
+	local ballPos = ball:IsA("BasePart") and ball.Position or ball:GetPivot().Position
+	local char = LocalPlayer.Character
+	local playing = STATE.autoPlay == true and not userControl
+	local event = remote("Sport")
+
+	if carrier == char and goal then
+		local toGoal = flat(goal.Position - root.Position)
+		local distance = toGoal.Magnitude
+		local direction = distance > 0.1 and toGoal.Unit or flat(root.CFrame.LookVector).Unit
+		-- Defenders closing in: juke them (that's an ankle break too).
+		local defenders = {}
+		for _, other in ipairs(others()) do
+			if other.model:GetAttribute("SportTeam") ~= nil and other.model:GetAttribute("SportTeam") ~= team then
+				defenders[#defenders + 1] = other
+			end
+		end
+		local defender, _, defenderVel = closest(root, defenders)
+		jukeFrom(root, mod, now, userControl, defender and defender.root, defenderVel)
+		if STATE.autoPlay ~= true then
+			bot.status = label .. ": you have the ball"
+			return userControl
+		end
+		if distance < sport.lastDist - 1.5 then
+			sport.progressAt = now
+		end
+		sport.lastDist = math.min(sport.lastDist, distance)
+		local stuck = now - sport.progressAt > 2.5
+		if not sport.shooting and now >= sport.shootAt then
+			local dunkRange = (tonumber(ball:GetAttribute("DunkReach")) or 7) - 1.5
+			if kind ~= "Football" and distance <= dunkRange then
+				sport.shootAt = now + 1.2
+				sportShoot(direction, kind, true)
+			elseif kind == "Football" and (distance <= 24 or (stuck and distance <= 34)) then
+				sport.shootAt = now + 1.2
+				sportShoot(direction, kind, false)
+			elseif kind ~= "Football" and stuck and distance <= 24 then
+				sport.shootAt = now + 1.5
+				sportShoot(direction, kind, false)
+			end
+		end
+		bot.status = string.format("%s: driving to the %s (%d studs)", label, kind == "Football" and "goal" or "hoop", distance)
+		if playing and not (bot.cutDir and now < bot.cutUntil) then
+			steerTo(root, goal.Position, 8)
+		end
+		return playing or userControl
+	end
+	sport.lastDist, sport.progressAt = math.huge, now
+
+	if carrier ~= nil and carrier:GetAttribute("SportTeam") ~= nil and carrier:GetAttribute("SportTeam") ~= team then
+		-- They have it: run at the carrier and steal.
+		local carrierRoot = carrier:FindFirstChild("HumanoidRootPart")
+		if carrierRoot then
+			local distance = flat(carrierRoot.Position - root.Position).Magnitude
+			bot.status = string.format("%s: defending %s (%d studs)", label, carrier.Name, distance)
+			if playing then
+				steerTo(root, carrierRoot.Position + velocityOf(carrier, carrierRoot) * 0.25, 12)
+			end
+			local reach = tonumber(cfg("Sport", "SwipeRange")) or 3.6
+			if STATE.autoPlay == true and event and distance <= reach + 0.4 and now >= sport.stealAt then
+				sport.stealAt = now + (tonumber(cfg("Sport", "SwipeCooldown")) or 1.05) + 0.05
+				local direction = flat(carrierRoot.Position - root.Position)
+				direction = direction.Magnitude > 0.01 and direction.Unit or Vector3.new(0, 0, 1)
+				pcall(event.FireServer, event, "Steal", direction)
+				if mod and mod.Action then
+					pcall(function()
+						mod.Action:Fire(kind == "Football" and "Tag" or "Grab", direction, false)
+					end)
+				end
+				stats.steals = (stats.steals or 0) + 1
+			end
+			return playing or userControl
+		end
+	end
+
+	if carrier ~= nil and goal then
+		-- A teammate has it: get open near their hoop.
+		local carrierRoot = carrier:FindFirstChild("HumanoidRootPart")
+		local spot = goal.Position + flat(root.Position - goal.Position).Unit * 14
+		if carrierRoot then
+			local side = flat(goal.Position - carrierRoot.Position)
+			if side.Magnitude > 1 then
+				spot = goal.Position - side.Unit * 12 + Vector3.new(-side.Unit.Z, 0, side.Unit.X) * 8
+			end
+		end
+		bot.status = label .. ": teammate has it, getting open"
+		if playing and flat(spot - root.Position).Magnitude > 4 then
+			steerTo(root, spot, 10)
+			return true
+		end
+		return userControl
+	end
+
+	-- Loose ball: go get it (it picks up on touch).
+	bot.status = string.format("%s: going for the loose ball (%d studs)", label, flat(ballPos - root.Position).Magnitude)
+	if playing then
+		steerTo(root, ballPos, 14)
+		return true
+	end
+	return userControl
+end
+
+-- Shadow Hunt: the game puts a highlight called AAAHuntTarget on your target.
+local hunt = { mark = nil, lookAt = 0 }
+local function huntTarget()
+	local mark = hunt.mark
+	if not (mark and mark.Parent) and os.clock() >= hunt.lookAt then
+		hunt.lookAt = os.clock() + 1
+		mark = nil
+		local places = { Workspace.CurrentCamera, LocalPlayer:FindFirstChildOfClass("PlayerGui") }
+		for _, other in ipairs(others()) do
+			places[#places + 1] = other.model
+		end
+		for _, place in ipairs(places) do
+			local found = place and place:FindFirstChild("AAAHuntTarget", true)
+			if found then
+				mark = found
+				break
+			end
+		end
+		hunt.mark = mark
+	end
+	if not (mark and mark.Parent) then
+		return nil
+	end
+	local model = (mark:IsA("Highlight") and mark.Adornee) or mark.Parent
+	if model and not model:IsA("Model") then
+		model = model:FindFirstAncestorOfClass("Model")
+	end
+	return model
+end
+
+-- Everyone else, as enemies: other team when there are teams, everyone otherwise.
+local function enemies()
+	local char = LocalPlayer.Character
+	local myTeam = char and (char:GetAttribute("DuelTeam") or char:GetAttribute("SportTeam")) or LocalPlayer:GetAttribute("DuelTeam")
+	local list = {}
+	for _, other in ipairs(others()) do
+		local theirTeam = other.model:GetAttribute("DuelTeam") or other.model:GetAttribute("SportTeam")
+		if not other.frozen and other.model:GetAttribute("HuntOut") ~= true and other.role ~= "Spectator" and other.role ~= "Out" and (myTeam == nil or theirTeam ~= myTeam) then
+			list[#list + 1] = other
+		end
+	end
+	return list
+end
+
+-- Modes that aren't plain runner/chaser tag.
+local function specialLogic(mode, root, mod, now, userControl)
+	local char = LocalPlayer.Character
+	if mode == "Sport" or LocalPlayer:GetAttribute("SportTeam") ~= nil then
+		return true, sportLogic(root, mod, now, userControl)
+	end
+	local playing = STATE.autoPlay == true and not userControl
+	if bot.cutDir and now < bot.cutUntil then
+		setMove(bot.cutDir)
+		return true, true
+	end
+	bot.cutDir = nil
+
+	if mode == "ShadowHunt" then
+		local list = enemies()
+		local threat, _, threatVel = closest(root, list)
+		jukeFrom(root, mod, now, userControl, threat and threat.root, threatVel)
+		local target = huntTarget()
+		local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
+		if targetRoot then
+			local distance = flat(targetRoot.Position - root.Position).Magnitude
+			bot.status = string.format("Shadow Hunt: hunting %s (%d studs)", target.Name, distance)
+			if playing then
+				steerTo(root, targetRoot.Position + velocityOf(target, targetRoot) * 0.3, 12)
+			end
+			if STATE.autoPlay == true then
+				pressGrab(mod, now, distance < 4)
+			end
+			return true, playing or userControl
+		end
+		bot.status = "Shadow Hunt: looking for your target"
+		return true, userControl
+	end
+
+	if mode == "Tail" then
+		local serverTime = Workspace:GetServerTimeNow()
+		local tails, chasers = {}, {}
+		for _, other in ipairs(enemies()) do
+			if other.model:FindFirstChild("AAATail") and (tonumber(other.model:GetAttribute("TailImmuneUntil")) or 0) < serverTime then
+				tails[#tails + 1] = other
+			end
+			chasers[#chasers + 1] = other
+		end
+		local hasTail = char and char:FindFirstChild("AAATail") ~= nil
+		local threat, threatDistance, threatVel = closest(root, chasers)
+		if hasTail then
+			jukeFrom(root, mod, now, userControl, threat and threat.root, threatVel)
+		end
+		if STATE.autoPlay == true then
+			pressGrab(mod, now, false)
+		end
+		if hasTail and threat and threatDistance < 22 then
+			bot.status = string.format("Glowing Tail: protecting your tail from %s (%d studs)", threat.name, threatDistance)
+			if playing then
+				fleeFrom(root, chasers, 30)
+			end
+			return true, playing or userControl
+		end
+		local target, distance = closest(root, tails)
+		if target then
+			bot.status = string.format("Glowing Tail: going for %s's tail (%d studs)", target.name, distance)
+			if playing then
+				-- Grabs only work from behind, so aim for a spot behind them.
+				local behind = target.root.Position - flat(target.root.CFrame.LookVector).Unit * (distance > 8 and 4 or 1.5)
+				steerTo(root, behind, 12)
+			end
+			return true, playing or userControl
+		end
+		bot.status = hasTail and "Glowing Tail: safe, holding your tail" or "Glowing Tail: no tails to steal"
+		return true, userControl
+	end
+
+	-- Anything else (Duels, new modes): if the game lets you tag, chase the other
+	-- side and tag; if not, run from them.
+	local list = enemies()
+	local target, distance, targetVel = closest(root, list)
+	if not target then
+		return false, false
+	end
+	local canTag = mod and mod.GrabEnabled == true
+	if canTag then
+		bot.status = string.format("%s: chasing %s (%d studs)", modeName(mode), target.name, distance)
+		if playing then
+			steerTo(root, target.root.Position + targetVel * 0.3, 12)
+		end
+		if STATE.autoPlay == true then
+			pressGrab(mod, now, distance < 5)
+		end
+		return true, playing or userControl
+	end
+	jukeFrom(root, mod, now, userControl, target.root, targetVel)
+	if distance < 45 then
+		bot.status = string.format("%s: running from %s (%d studs)", modeName(mode), target.name, distance)
+		if playing then
+			fleeFrom(root, list, 60)
+		end
+		return true, playing or userControl
+	end
+	bot.status = modeName(mode) .. ": safe"
+	return true, userControl
+end
+
 local function botLogic()
 	if roundAttr("State") ~= "Active" or not inRound(LocalPlayer) then
 		bot.status = (STATE.autoPlay == true or STATE.autoJuke == true) and "Waiting for your round" or "Off"
@@ -928,17 +1318,26 @@ local function botLogic()
 		bot.status = "Stunned"
 		return true
 	end
-	local mine = roleOf(LocalPlayer)
-	local chasing = CHASER_ROLES[mine] == true
-	if not chasing and not RUNNER_ROLES[mine] then
-		bot.status = "Not a tag round (" .. tostring(mine or "?") .. "), just keeping you moving"
-		return false
-	end
 	local now = os.clock()
 	if userMoving() then
 		bot.userAt = now
 	end
 	local userControl = now - bot.userAt < 1.5
+	local mine = roleOf(LocalPlayer)
+	local chasing = CHASER_ROLES[mine] == true
+	local mode = roundAttr("Mode")
+	if mode == "Sport" or mode == "ShadowHunt" or mode == "Tail" or (not chasing and not RUNNER_ROLES[mine]) then
+		if mine == "Out" or mine == "Spectator" then
+			bot.status = "You're out this round, waiting for the next one"
+			return false
+		end
+		local handled, steering = specialLogic(mode, root, mod, now, userControl)
+		if handled then
+			return steering
+		end
+		bot.status = modeName(mode) .. ": nobody near, keeping you moving"
+		return false
+	end
 
 	-- Who matters: chasers when you run, runners when you chase.
 	local nearest, nearestDistance, nearestRoot, nearestVel = nil, math.huge, nil, Vector3.zero
@@ -2300,7 +2699,7 @@ local function installHub()
 	local botInfo, rewardsInfo
 	do
 		local playBox = section(playTab, "Auto Play", "zap")
-		toggle(playBox, "Auto Play Rounds", "autoPlay", "Moves for you in tag rounds: runs from the chasers when you're a runner, runs down and tags the runners when you're the chaser. Bots count too. Press any move key to take over")
+		toggle(playBox, "Auto Play Rounds", "autoPlay", "Plays every mode for you: runs from chasers and tags runners (Chase Tag, Infection, Bomb Tag, Duels), drives to the hoop and dunks, shoots and steals (basketball and football), hunts your Shadow Hunt target, steals Glowing Tails from behind. Bots count too. Press any move key to take over")
 		toggle(playBox, "Auto Juke", "autoJuke", "Jukes the moment a chaser commits at you, which is how ankles get broken (40 ankles each). As the chaser it pounces when a runner is close. Works while you play yourself too")
 		botInfo = info(playBox, "Status", "Waiting for a round")
 
@@ -2487,7 +2886,7 @@ local function installHub()
 		setInfo(roundCard, line)
 		local lines = {
 			string.format("Ankles broken %d  ·  Jukes %d  ·  Rewards %d  ·  Spins %d", stats.breaks, stats.jukes, stats.claims, stats.spins),
-			string.format("AFK turned off %d  ·  Votes %d", stats.unAfk, stats.votes),
+			string.format("Shots %d  ·  Steals %d  ·  AFK turned off %d  ·  Votes %d", stats.shots, stats.steals, stats.unAfk, stats.votes),
 		}
 		if STATE.antiAfk == true then
 			lines[#lines + 1] = STATE.antiAfkOperational == true and "Anti AFK active" or "Anti AFK waiting for idle"
@@ -2615,7 +3014,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.0.0"
+STATE.version = "1.1.0"
 
 if running() then
 	elevate()
