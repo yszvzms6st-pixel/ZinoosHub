@@ -18,6 +18,7 @@ local GAMES = {
 	{ name = "Steal an Anime Pack", file = "StealAnAnimePack.luau", gameId = 10701622575 },
 	{ name = "Throw An Egg Into Space", file = "ThrowAnEgg.luau", gameId = 10775691788 },
 	{ name = "Fake a Player", file = "FakeAPlayer.luau", gameId = 10772423220 },
+	{ name = "Anime Pixel Legends", file = "AnimePixelLegends.luau", gameId = 10774764208 },
 }
 
 local entry = nil

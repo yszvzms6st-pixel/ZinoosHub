@@ -1,0 +1,2413 @@
+-- Zinoos hub for Anime Pixel Legends.
+-- Same WindUI window as the other Zinoos games. It keeps your waves on auto at
+-- max speed, summons (free + gems, keeping the gems you choose), puts your
+-- strongest team in, uses your XP scrolls, grades heroes up with dupes,
+-- awakens them and claims every free reward.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+if game.GameId ~= 10774764208 then
+	warn("[Zinoos hub] This only runs in Anime Pixel Legends")
+	return
+end
+
+local function elevate()
+	if typeof(setthreadidentity) == "function" then
+		pcall(setthreadidentity, 8)
+	end
+end
+elevate()
+
+local LocalPlayer = Players.LocalPlayer
+local genv = getgenv()
+
+-- One copy at a time: a new run stops the old one first.
+if typeof(genv.ZinoosPixelStop) == "function" then
+	pcall(genv.ZinoosPixelStop)
+	elevate()
+end
+genv.ZinoosPixelGen = (typeof(genv.ZinoosPixelGen) == "number" and genv.ZinoosPixelGen or 0) + 1
+local token = genv.ZinoosPixelGen
+local function running()
+	return genv.ZinoosPixelGen == token
+end
+
+local STATE = {
+	_gen = token,
+	autoBattle = true,
+	maxSpeed = true,
+	autoFreeSummon = true,
+	autoSummon = true,
+	summonCount = "x10",
+	keepGems = "10K",
+	autoTeam = true,
+	autoLevel = true,
+	autoGrade = true,
+	autoAwaken = true,
+	autoClaim = true,
+	antiAfk = true,
+	autoReconnect = false,
+	noPausePopup = true,
+	fpsBoost = false,
+	disable3d = false,
+	hideOnStart = true,
+	streamerMode = false,
+	notifications = true,
+	toggleKey = "RightControl",
+	hubSize = "Compact",
+	windTheme = "Zinoos",
+	toggleControls = {},
+	status = "Starting",
+	detail = "",
+}
+genv.ZinoosPixelState = STATE
+
+-- This account is the hub owner; the menu shows an Admin tag only for them.
+STATE.adminIds = {
+	[9346336323] = true,
+}
+STATE.admin = STATE.adminIds[LocalPlayer.UserId] == true
+
+local runtime = { connections = {}, cleanups = {} }
+local function trackConnection(connection)
+	table.insert(runtime.connections, connection)
+	return connection
+end
+local function hubCleanup(fn)
+	table.insert(runtime.cleanups, fn)
+end
+
+local function shutdownHub()
+	if genv.ZinoosPixelGen == token then
+		genv.ZinoosPixelGen = token + 1
+	end
+	STATE._unloaded = true
+	STATE.walkSpeed = false
+	STATE.noPausePopup = false
+	for _, connection in ipairs(runtime.connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(runtime.connections)
+	for index = #runtime.cleanups, 1, -1 do
+		pcall(runtime.cleanups[index])
+		runtime.cleanups[index] = nil
+	end
+end
+genv.ZinoosPixelStop = shutdownHub
+local function unloadHub()
+	shutdownHub()
+end
+
+local CONFIG_PATH = "Rayfield/Configurations/ZinoosHub/AnimePixelLegends_" .. tostring(LocalPlayer.UserId) .. ".rfld"
+
+local FLAG_KEYS = {
+	AutoBattle = "autoBattle",
+	MaxSpeed = "maxSpeed",
+	AutoFreeSummon = "autoFreeSummon",
+	AutoSummon = "autoSummon",
+	AutoTeam = "autoTeam",
+	AutoLevel = "autoLevel",
+	AutoGrade = "autoGrade",
+	AutoAwaken = "autoAwaken",
+	AutoClaim = "autoClaim",
+	AntiAfk = "antiAfk",
+	AutoReconnect = "autoReconnect",
+	NoPausePopup = "noPausePopup",
+	FpsBoost = "fpsBoost",
+	Disable3d = "disable3d",
+	HideOnStart = "hideOnStart",
+	StreamerMode = "streamerMode",
+	Notifications = "notifications",
+}
+
+local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
+local CHOICES = {
+	SummonCount = { key = "summonCount", options = { "x1", "x10", "x50" } },
+	KeepGems = { key = "keepGems", options = { "0", "1K", "5K", "10K", "25K", "50K", "100K" } },
+	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
+	WindTheme = { key = "windTheme" },
+	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
+}
+
+local function loadSaved()
+	if typeof(readfile) ~= "function" or typeof(isfile) ~= "function" or not isfile(CONFIG_PATH) then
+		return
+	end
+	local ok, saved = pcall(function()
+		return HttpService:JSONDecode(readfile(CONFIG_PATH))
+	end)
+	if not ok or type(saved) ~= "table" then
+		return
+	end
+	for flag, key in pairs(FLAG_KEYS) do
+		if type(saved[flag]) == "boolean" then
+			STATE[key] = saved[flag]
+		end
+	end
+	for flag, choice in pairs(CHOICES) do
+		local value = saved[flag]
+		if type(value) == "string" and (not choice.options or table.find(choice.options, value)) then
+			STATE[choice.key] = value
+		end
+	end
+end
+
+local function saveConfig()
+	if typeof(writefile) ~= "function" then
+		return
+	end
+	if typeof(makefolder) == "function" then
+		pcall(makefolder, "Rayfield")
+		pcall(makefolder, "Rayfield/Configurations")
+		pcall(makefolder, "Rayfield/Configurations/ZinoosHub")
+	end
+	local payload = {}
+	for flag, key in pairs(FLAG_KEYS) do
+		payload[flag] = STATE[key] == true
+	end
+	for flag, choice in pairs(CHOICES) do
+		payload[flag] = STATE[choice.key]
+	end
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode(payload)
+	end)
+	if ok then
+		pcall(writefile, CONFIG_PATH, encoded)
+	end
+end
+STATE.writeConfig = saveConfig
+
+local stats = { summons = 0, bigPulls = 0, newHeroes = 0, scrolls = 0, levels = 0, grades = 0, awakened = 0, teamChanges = 0, claimed = 0 }
+STATE.stats = stats
+STATE.activity = {}
+local function noteActivity(text)
+	if STATE.activity[#STATE.activity] == text then
+		return
+	end
+	table.insert(STATE.activity, text)
+	while #STATE.activity > 8 do
+		table.remove(STATE.activity, 1)
+	end
+end
+
+local function notify(title, message)
+	noteActivity(tostring(title) .. (message and message ~= "" and (" · " .. tostring(message)) or ""))
+	if STATE.notifications == false then
+		return
+	end
+	if typeof(STATE.toast) == "function" then
+		pcall(STATE.toast, { title = tostring(title), message = tostring(message or "") })
+	end
+end
+
+local SUFFIXES = { "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
+local function shortNumber(value)
+	value = tonumber(value) or 0
+	local sign = value < 0 and "-" or ""
+	value = math.abs(value)
+	if value < 1000 then
+		return sign .. tostring(math.floor(value))
+	end
+	local index = 0
+	while value >= 1000 and index < #SUFFIXES do
+		value /= 1000
+		index += 1
+	end
+	return sign .. string.format(value >= 100 and "%.0f%s" or "%.2f%s", value, SUFFIXES[index])
+end
+STATE.shortNumber = shortNumber
+
+local function attr(name)
+	return LocalPlayer:GetAttribute(name)
+end
+
+-- Several of the game's player attributes are JSON strings.
+local function jsonAttr(name)
+	local raw = attr(name)
+	if type(raw) ~= "string" or raw == "" then
+		return {}
+	end
+	local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+	return ok and type(decoded) == "table" and decoded or {}
+end
+
+-- Game modules. Anime Pixel Legends keeps your whole save in one table that
+-- the game's own UI module hands out (UI.Data()); the server pushes changes
+-- into it, so reading it is free.
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local ClientFolder = ReplicatedStorage:WaitForChild("Client")
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local function gameModule(parent, name)
+	local ok, result = pcall(function()
+		return require(parent:WaitForChild(name, 20))
+	end)
+	elevate()
+	return ok and result or nil
+end
+local Defs = gameModule(Shared, "Defs")
+local Meta = gameModule(Shared, "Meta")
+local Balance = gameModule(Shared, "Balance")
+local GameUI = gameModule(ClientFolder, "UI")
+local BannerUI = gameModule(ClientFolder, "BannerUI")
+elevate()
+
+local function invoke(remoteName, ...)
+	if not running() then
+		return nil, "stopped"
+	end
+	local remote = Remotes:FindFirstChild(remoteName)
+	if not remote or not remote:IsA("RemoteFunction") then
+		return nil, "missing remote " .. remoteName
+	end
+	local packed = table.pack(...)
+	local ok, a, b = pcall(function()
+		return remote:InvokeServer(table.unpack(packed, 1, packed.n))
+	end)
+	elevate()
+	if not ok then
+		return nil, a
+	end
+	return a, b
+end
+
+local function fire(remoteName, ...)
+	local remote = Remotes:FindFirstChild(remoteName)
+	if not remote or not remote:IsA("RemoteEvent") then
+		return false
+	end
+	local packed = table.pack(...)
+	local ok = pcall(function()
+		remote:FireServer(table.unpack(packed, 1, packed.n))
+	end)
+	elevate()
+	return ok
+end
+
+local function data()
+	if not GameUI or type(GameUI.Data) ~= "function" then
+		return nil
+	end
+	local ok, d = pcall(GameUI.Data)
+	elevate()
+	if ok and type(d) == "table" and type(d.owned) == "table" then
+		return d
+	end
+	return nil
+end
+STATE.data = data
+
+local function serverNow()
+	local ok, now = pcall(Defs.ServerNow)
+	return ok and tonumber(now) or os.time()
+end
+
+-- Heroes ------------------------------------------------------------------------
+
+local function heroName(key, d)
+	local ok, form = pcall(Defs.Form, key, d and type(d.evo) == "table" and d.evo[key] == true)
+	if ok and type(form) == "table" and type(form.name) == "string" then
+		return form.name
+	end
+	return tostring(key)
+end
+
+local function isSecret(key)
+	local ok, secret = pcall(Defs.IsSecret, key)
+	return ok and secret == true
+end
+
+local function rarityOf(key)
+	if isSecret(key) then
+		return 5
+	end
+	local def = Defs.Chars and Defs.Chars[key]
+	return def and tonumber(def.rarity) or 1
+end
+
+local function rarityName(rarity)
+	if rarity >= 5 then
+		return "Secret"
+	end
+	local entry = Defs.Rarities and Defs.Rarities[rarity]
+	return entry and entry.name or "?"
+end
+
+local function levelOf(d, key)
+	local ok, level, cap = pcall(Defs.LevelOf, d, key)
+	if not ok then
+		return 1, 60
+	end
+	return tonumber(level) or 1, tonumber(cap) or 60
+end
+
+-- Team power is the game's own number (Meta.TeamPower: stats, level, grade,
+-- gear, pets and the team bonuses). A proxy table lets it rate a team that
+-- isn't set yet.
+local function teamPower(d, team)
+	local proxy = setmetatable({ team = team }, { __index = d })
+	local ok, power = pcall(Meta.TeamPower, proxy)
+	return ok and tonumber(power) or 0
+end
+
+local function soloPower(d, key)
+	return teamPower(d, { key })
+end
+
+local function teamSize()
+	return tonumber(Defs.TeamSize) or 4
+end
+
+-- Waves -------------------------------------------------------------------------
+
+local battle = { nextAt = 0 }
+local function stepBattle()
+	if os.clock() < battle.nextAt then
+		return
+	end
+	battle.nextAt = os.clock() + 3
+	local d = data()
+	if not d then
+		return
+	end
+	if STATE.autoBattle == true and d.auto ~= true then
+		if fire("Setting", "auto", true) then
+			d.auto = true
+			noteActivity("Turned the game's Auto (specials) on")
+		end
+	end
+	if STATE.maxSpeed == true then
+		local ok, best = pcall(Defs.MaxSpeed, d)
+		best = ok and tonumber(best) or nil
+		if best and (tonumber(d.speed) or 1) < best then
+			if fire("Setting", "speed", best) then
+				d.speed = best
+				noteActivity("Battle speed set to x" .. tostring(best))
+			end
+		end
+	end
+end
+
+-- Summons -----------------------------------------------------------------------
+
+local KEEP_OPTIONS = { "0", "1K", "5K", "10K", "25K", "50K", "100K" }
+local KEEP_VALUES = { ["0"] = 0, ["1K"] = 1000, ["5K"] = 5000, ["10K"] = 10000, ["25K"] = 25000, ["50K"] = 50000, ["100K"] = 100000 }
+local SUMMON_OPTIONS = { "x1", "x10", "x50" }
+local SUMMON_COUNTS = { x1 = 1, x10 = 10, x50 = 50 }
+
+local summon = { nextAt = 0, lastText = "", pulls = 0 }
+STATE.summonState = summon
+
+local function freeReadyIn(d)
+	local ok, left = pcall(Defs.FreeLeft, d, BannerUI and BannerUI.Now and BannerUI.Now() or serverNow())
+	return ok and tonumber(left) or math.huge
+end
+
+local function summonCost(d, count)
+	local ok, cost = pcall(Defs.SummonCost, d, count)
+	return ok and tonumber(cost) or math.huge
+end
+
+local function wantsGemsForAwaken(d)
+	if STATE.autoAwaken ~= true then
+		return 0
+	end
+	-- Awakening a team hero needs gems too; summons leave enough for it once a
+	-- team hero is close to its level cap.
+	local need = 0
+	for _, key in ipairs(d.team or {}) do
+		local level, cap = levelOf(d, key)
+		if cap - level <= 5 then
+			local ok, req = pcall(Defs.AwakenReq, key, d)
+			if not ok or type(req) ~= "table" then
+				ok, req = pcall(Defs.AwakenReq, d, key)
+			end
+			if ok and type(req) == "table" and tonumber(req.gems) then
+				need = math.max(need, tonumber(req.gems))
+			end
+		end
+	end
+	return need
+end
+
+local function noteSummons(results)
+	if type(results) ~= "table" then
+		return
+	end
+	local counts = {}
+	for _, result in ipairs(results) do
+		local key = type(result) == "table" and result.key
+		if key then
+			local rarity = rarityOf(key)
+			counts[rarity] = (counts[rarity] or 0) + 1
+			stats.summons += 1
+			if rarity >= 3 then
+				stats.bigPulls += 1
+			end
+			if result.new == true then
+				stats.newHeroes += 1
+				notify("New hero!", heroName(key) .. " (" .. rarityName(rarity) .. ")")
+			elseif rarity >= 4 then
+				notify(rarityName(rarity) .. " pulled!", heroName(key))
+			end
+		end
+	end
+	local parts = {}
+	for rarity = 5, 1, -1 do
+		if counts[rarity] then
+			table.insert(parts, counts[rarity] .. " " .. rarityName(rarity))
+		end
+	end
+	summon.lastText = table.concat(parts, ", ")
+end
+
+local function doSummon(count, mode)
+	local featured = nil
+	if BannerUI and type(BannerUI.FeaturedNow) == "function" then
+		local ok, value = pcall(BannerUI.FeaturedNow)
+		featured = ok and value or nil
+	end
+	local tier = nil
+	if mode ~= "free" and BannerUI and type(BannerUI.TierId) == "function" then
+		local ok, value = pcall(BannerUI.TierId)
+		tier = ok and value or nil
+	end
+	local reply = invoke("Roll", count, nil, mode, featured, tier)
+	if type(reply) ~= "table" then
+		return false, "no reply"
+	end
+	if not reply.ok then
+		return false, tostring(reply.msg or "refused")
+	end
+	summon.pulls += 1
+	noteSummons(reply.results)
+	return true
+end
+
+local function stepSummon()
+	if STATE.autoFreeSummon ~= true and STATE.autoSummon ~= true then
+		return
+	end
+	if os.clock() < summon.nextAt then
+		return
+	end
+	local d = data()
+	if not d then
+		return
+	end
+	local count, mode
+	if STATE.autoFreeSummon == true and freeReadyIn(d) <= 0 then
+		count, mode = 10, "free"
+	elseif STATE.autoSummon == true then
+		count = SUMMON_COUNTS[STATE.summonCount] or 10
+		local keep = (KEEP_VALUES[STATE.keepGems] or 0) + wantsGemsForAwaken(d)
+		local gems = tonumber(d.gems) or 0
+		if gems - summonCost(d, count) < keep then
+			summon.nextAt = os.clock() + 5
+			return
+		end
+	else
+		return
+	end
+	local okWait, wait = pcall(Defs.SummonWait, count)
+	summon.nextAt = os.clock() + math.max(1.2, (okWait and tonumber(wait) or 1) + 0.4)
+	STATE.status = mode == "free" and "Free summon" or ("Summoning " .. tostring(STATE.summonCount))
+	local ok, why = doSummon(count, mode)
+	if ok then
+		if mode == "free" then
+			notify("Free summon used", summon.lastText)
+		end
+		noteActivity((mode == "free" and "Free summon: " or "Summon: ") .. summon.lastText)
+	else
+		local lower = string.lower(why or "")
+		if string.find(lower, "too fast", 1, true) then
+			summon.nextAt = os.clock() + 1.5
+		else
+			summon.nextAt = os.clock() + 15
+			noteActivity("Summon refused: " .. tostring(why))
+		end
+	end
+end
+STATE.summonNow = function(count)
+	return doSummon(count or 10, nil)
+end
+
+-- Levels, grades and awakening -------------------------------------------------
+
+local SCROLL_ORDER = { "l", "m", "s" }
+local level = { nextAt = 0 }
+local function stepLevel()
+	if STATE.autoLevel ~= true or os.clock() < level.nextAt then
+		return
+	end
+	level.nextAt = os.clock() + 3
+	local d = data()
+	if not d or type(d.scrolls) ~= "table" then
+		return
+	end
+	-- The lowest team hero that still has room to level gets the scrolls.
+	local pick, pickLevel
+	for _, key in ipairs(d.team or {}) do
+		if d.owned[key] ~= nil then
+			local lv, cap = levelOf(d, key)
+			if lv < cap and (not pick or lv < pickLevel) then
+				pick, pickLevel = key, lv
+			end
+		end
+	end
+	if not pick then
+		return
+	end
+	for _, id in ipairs(SCROLL_ORDER) do
+		local have = tonumber(d.scrolls[id]) or 0
+		if have > 0 then
+			local reply = invoke("Level", "scroll", pick, id, math.min(10, have))
+			if type(reply) == "table" and reply.ok then
+				local used = tonumber(reply.used) or 1
+				stats.scrolls += used
+				if type(reply.scrolls) == "table" then
+					d.scrolls = reply.scrolls
+				end
+				if type(d.lv) == "table" and reply.lv then
+					d.lv[pick] = reply.lv
+				end
+				if (tonumber(reply.levels) or 0) > 0 then
+					stats.levels += tonumber(reply.levels)
+					noteActivity(heroName(pick, d) .. " reached level " .. tostring(reply.lv))
+				end
+				level.nextAt = os.clock() + 0.6
+			else
+				level.nextAt = os.clock() + 20
+				noteActivity("Scroll refused: " .. tostring(type(reply) == "table" and reply.msg or reply))
+			end
+			return
+		end
+	end
+end
+
+local grade = { nextAt = 0 }
+local function stepGrades()
+	if STATE.autoGrade ~= true or os.clock() < grade.nextAt then
+		return
+	end
+	grade.nextAt = os.clock() + 4
+	local d = data()
+	if not d or type(d.dupes) ~= "table" then
+		return
+	end
+	local maxGrade = tonumber(Balance and Balance.MaxGrade) or 5
+	for key, count in pairs(d.dupes) do
+		if (tonumber(count) or 0) > 0 and d.owned[key] ~= nil and (tonumber(d.owned[key]) or 0) < maxGrade then
+			local reply = invoke("Level", "dupe", key)
+			if type(reply) == "table" and reply.ok then
+				d.owned[key] = reply.stars
+				d.dupes[key] = (tonumber(reply.left) or 0) > 0 and reply.left or nil
+				stats.grades += 1
+				noteActivity(heroName(key, d) .. " is now +" .. tostring(reply.stars))
+				grade.nextAt = os.clock() + 0.6
+			else
+				grade.nextAt = os.clock() + 20
+			end
+			return
+		end
+	end
+end
+
+local awaken = { nextAt = 0 }
+local function stepAwaken()
+	if STATE.autoAwaken ~= true or os.clock() < awaken.nextAt then
+		return
+	end
+	awaken.nextAt = os.clock() + 5
+	local d = data()
+	if not d then
+		return
+	end
+	for _, key in ipairs(d.team or {}) do
+		local ok, needs = pcall(Defs.AwakenNeeds, d, key)
+		if ok and type(needs) == "table" and #needs > 0 then
+			local ready = true
+			for _, need in ipairs(needs) do
+				if type(need) ~= "table" or need.ok ~= true then
+					ready = false
+					break
+				end
+			end
+			if ready then
+				local reply = invoke("Evolve", key)
+				if type(reply) == "table" and reply.ok then
+					stats.awakened += 1
+					notify("Awakened!", heroName(key, d))
+				else
+					awaken.nextAt = os.clock() + 30
+					noteActivity("Awaken refused: " .. tostring(type(reply) == "table" and reply.msg or reply))
+				end
+				return
+			end
+		end
+	end
+end
+
+-- Best team: starts from the strongest single heroes, then swaps one at a time
+-- while the game's team power goes up (team bonuses count). It only changes
+-- the team when the new one is clearly stronger, because a team change
+-- restarts the wave.
+local team = { nextAt = 0, lastText = "" }
+local function bestTeam(d)
+	local owned = {}
+	for key in pairs(d.owned) do
+		table.insert(owned, { key = key, power = soloPower(d, key) })
+	end
+	table.sort(owned, function(a, b)
+		return a.power > b.power
+	end)
+	local size = math.min(teamSize(), #owned)
+	local pick = {}
+	for index = 1, size do
+		pick[index] = owned[index].key
+	end
+	local best = teamPower(d, pick)
+	local pool = math.min(#owned, size + 10)
+	for _ = 1, 3 do
+		local improved = false
+		for slot = 1, size do
+			for index = 1, pool do
+				local key = owned[index].key
+				if not table.find(pick, key) then
+					local try = table.clone(pick)
+					try[slot] = key
+					local power = teamPower(d, try)
+					if power > best then
+						best, pick, improved = power, try, true
+					end
+				end
+			end
+		end
+		if not improved then
+			break
+		end
+	end
+	return pick, best
+end
+STATE.bestTeam = function()
+	local d = data()
+	if d then
+		return bestTeam(d)
+	end
+end
+
+local function sameTeam(a, b)
+	if #a ~= #b then
+		return false
+	end
+	local set = {}
+	for _, key in ipairs(a) do
+		set[key] = true
+	end
+	for _, key in ipairs(b) do
+		if not set[key] then
+			return false
+		end
+	end
+	return true
+end
+
+local function stepTeam(force)
+	if STATE.autoTeam ~= true and not force then
+		return
+	end
+	if os.clock() < team.nextAt and not force then
+		return
+	end
+	team.nextAt = os.clock() + 45
+	local d = data()
+	if not d then
+		return
+	end
+	local current = d.team or {}
+	local now = teamPower(d, current)
+	local pick, power = bestTeam(d)
+	if #pick == 0 or sameTeam(pick, current) then
+		team.lastText = "Your team is already the strongest (" .. shortNumber(now) .. " power)"
+		return
+	end
+	if not force and power < now * 1.03 then
+		team.lastText = "Best team found is only a little stronger; keeping yours"
+		return
+	end
+	if fire("SetTeam", pick) then
+		d.team = table.clone(pick)
+		stats.teamChanges += 1
+		local names = {}
+		for _, key in ipairs(pick) do
+			table.insert(names, heroName(key, d))
+		end
+		team.lastText = "Team set: " .. table.concat(names, ", ") .. " (" .. shortNumber(now) .. " → " .. shortNumber(power) .. ")"
+		notify("Stronger team set", shortNumber(now) .. " → " .. shortNumber(power) .. " power")
+	end
+end
+STATE.setBestTeam = function()
+	stepTeam(true)
+	return team.lastText
+end
+
+-- Free rewards ------------------------------------------------------------------
+
+local claims = { nextAt = 0, groupTried = false }
+local function claimReply(reply, label)
+	if type(reply) == "table" and reply.ok then
+		stats.claimed += 1
+		noteActivity("Claimed " .. label)
+		return 1
+	end
+	return 0
+end
+
+local function stepClaims(force)
+	if STATE.autoClaim ~= true and not force then
+		return 0
+	end
+	if os.clock() < claims.nextAt and not force then
+		return 0
+	end
+	claims.nextAt = os.clock() + 15
+	local d = data()
+	if not d then
+		return 0
+	end
+	local got = 0
+	local ok, ready = pcall(Meta.Claimable, d)
+	ready = ok and type(ready) == "table" and ready or {}
+	if ready.daily then
+		got += claimReply(invoke("Claim", "daily"), "the daily gift")
+	end
+	if ready.missions or ready.milestones then
+		got += claimReply(invoke("Claim", "all"), "missions and achievements")
+		ok, ready = pcall(Meta.Claimable, d)
+		ready = ok and type(ready) == "table" and ready or {}
+		if ready.missions then
+			got += claimReply(invoke("Claim", "bonus"), "the mission bonus")
+		end
+	end
+	if ready.index then
+		for _, milestone in ipairs(Meta.Milestones or {}) do
+			if milestone.sec == "index" and not (type(d.ms) == "table" and d.ms[milestone.id]) then
+				local okProgress, progress = pcall(Meta.MilestoneProgress, d, milestone)
+				if okProgress and (tonumber(progress) or 0) >= (tonumber(milestone.goal) or math.huge) then
+					got += claimReply(invoke("Claim", "milestone", milestone.id), "an Index reward")
+				end
+			end
+		end
+	end
+	if type(d.offline) == "table" then
+		got += claimReply(invoke("Claim", "offline"), "offline rewards")
+	end
+	if (tonumber(d.wbBags) or 0) > 0 then
+		got += claimReply(invoke("WorldBoss", "openbag"), "a World Boss bag")
+	end
+	return got
+end
+STATE.claimNow = function()
+	return stepClaims(true)
+end
+
+-- Player helpers.
+-- The game sends you to a new server after about 18 minutes with no input
+-- ("YOU ARE AFK: REJOINING..."). Only real input resets its clock, so Anti AFK
+-- also nudges the mouse by a pixel or two, which counts.
+local virtualInput = nil
+pcall(function()
+	virtualInput = game:GetService("VirtualInputManager")
+end)
+local pulseAntiAfk = function()
+	if not running() or STATE.antiAfk ~= true then
+		return false
+	end
+	local ok = pcall(function()
+		local virtual = game:GetService("VirtualUser") :: any
+		virtual:CaptureController()
+		virtual:ClickButton2(Vector2.new(-1, -1))
+	end)
+	if virtualInput then
+		local moved = pcall(function()
+			local camera = Workspace.CurrentCamera
+			local size = camera and camera.ViewportSize or Vector2.new(800, 600)
+			virtualInput:SendMouseMoveEvent(size.X * 0.5 + math.random(-3, 3), size.Y * 0.62 + math.random(-3, 3), game)
+		end)
+		ok = ok or moved
+	end
+	STATE.antiAfkOperational = ok
+	return ok
+end
+trackConnection(LocalPlayer.Idled:Connect(function()
+	pulseAntiAfk()
+end))
+local pauseGuisBefore = setmetatable({}, { __mode = "k" })
+local function restorePausePopup()
+	elevate()
+	for gui, enabled in pairs(pauseGuisBefore) do
+		if gui.Parent then
+			gui.Enabled = enabled
+		end
+	end
+	table.clear(pauseGuisBefore)
+end
+hubCleanup(restorePausePopup)
+local function hidePausePopup()
+	if STATE.noPausePopup ~= true then
+		restorePausePopup()
+		return
+	end
+	elevate()
+	local pause = CoreGui:FindFirstChild("RobloxNetworkPauseNotification")
+	if pause and pause:IsA("ScreenGui") then
+		if pauseGuisBefore[pause] == nil then
+			pauseGuisBefore[pause] = pause.Enabled
+		end
+		pause.Enabled = false
+	end
+end
+
+local reconnectPending = false
+pcall(function()
+	trackConnection(GuiService.ErrorMessageChanged:Connect(function(message)
+		if STATE.autoReconnect == true and reconnectPending ~= true and type(message) == "string" and message ~= "" then
+			reconnectPending = true
+			task.delay(2, function()
+				if not running() or STATE.autoReconnect ~= true then
+					reconnectPending = false
+					return
+				end
+				local ok = pcall(function()
+					TeleportService:Teleport(game.PlaceId, LocalPlayer)
+				end)
+				task.delay(ok and 15 or 0, function()
+					reconnectPending = false
+				end)
+			end)
+		end
+	end))
+end)
+
+-- AFK Black Screen + Potato Mode (shared Zinoos version).
+-- Black screen: stops drawing the world (GPU rests, PC runs cool) and covers
+-- the game with black and a live summary. It sits just under the hub menu, so
+-- the menu still opens on top. Potato: lowest graphics, plain materials, no
+-- decals, flat water, no shadows, fog, glow, particles or lights; all of it is
+-- remembered and put back when turned off.
+do
+	local perfRun = game:GetService("RunService")
+	local perfLighting = game:GetService("Lighting")
+	local perfWorkspace = game:GetService("Workspace")
+	local perfPlayers = game:GetService("Players")
+	local perfCore = game:GetService("CoreGui")
+	local perfStarted = os.clock()
+	local afkScreen = nil
+
+	local function perfShort(value)
+		if type(value) ~= "number" then
+			return tostring(value)
+		end
+		local suffixes = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td" }
+		local index = 1
+		local number = math.abs(value)
+		while number >= 1000 and index < #suffixes do
+			number /= 1000
+			index += 1
+		end
+		if index == #suffixes and number >= 1000 then
+			return string.format("%.2e", value)
+		end
+		local text = number >= 100 and string.format("%.0f", number) or string.format("%.2f", number):gsub("%.?0+$", "")
+		return (value < 0 and "-" or "") .. text .. suffixes[index]
+	end
+
+	local function perfLines()
+		local status = tostring(STATE.status or "Running")
+		if STATE.detail and tostring(STATE.detail) ~= "" then
+			status ..= "  ·  " .. tostring(STATE.detail)
+		end
+		local stats = {}
+		local board = perfPlayers.LocalPlayer and perfPlayers.LocalPlayer:FindFirstChild("leaderstats")
+		if board then
+			for _, value in ipairs(board:GetChildren()) do
+				if value:IsA("ValueBase") and #stats < 3 then
+					local ok, raw = pcall(function()
+						return value.Value
+					end)
+					if ok then
+						table.insert(stats, value.Name .. " " .. perfShort(tonumber(raw) or raw))
+					end
+				end
+			end
+		end
+		local seconds = math.floor(os.clock() - perfStarted)
+		local uptime = string.format("Running %d:%02d:%02d", seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+		return { status, table.concat(stats, "   ·   "), uptime }
+	end
+
+	local function perfParent()
+		local ok, hidden = pcall(function()
+			return typeof(gethui) == "function" and gethui() or nil
+		end)
+		return ok and hidden or perfCore
+	end
+
+	-- Just under the hub's menu (WindUI), wherever it lives.
+	local function perfOrder(parent)
+		local wind = parent:FindFirstChild("WindUI") or perfCore:FindFirstChild("WindUI", true)
+		if wind and wind:IsA("ScreenGui") then
+			return wind.DisplayOrder - 1
+		end
+		return 0
+	end
+
+	local function destroyScreen()
+		if afkScreen then
+			local gui = afkScreen
+			afkScreen = nil
+			pcall(function()
+				gui:Destroy()
+			end)
+		end
+	end
+
+	local function buildScreen()
+		local parent = perfParent()
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosAfkScreen"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		gui.DisplayOrder = perfOrder(parent)
+		local back = Instance.new("Frame")
+		back.Size = UDim2.fromScale(1, 1)
+		back.BackgroundColor3 = Color3.new(0, 0, 0)
+		back.BorderSizePixel = 0
+		back.Active = true
+		back.Parent = gui
+		local function label(y, size, color, bold)
+			local text = Instance.new("TextLabel")
+			text.BackgroundTransparency = 1
+			text.AnchorPoint = Vector2.new(0.5, 0.5)
+			text.Position = UDim2.fromScale(0.5, y)
+			text.Size = UDim2.new(0.9, 0, 0, size + 8)
+			text.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+			text.TextSize = size
+			text.TextColor3 = color
+			text.TextWrapped = true
+			text.Text = ""
+			text.Parent = back
+			return text
+		end
+		label(0.38, 30, Color3.fromRGB(162, 75, 255), true).Text = "ZINOOS HUB"
+		label(0.43, 13, Color3.fromRGB(150, 150, 160), true).Text = "AFK MODE  ·  THE HUB IS STILL RUNNING"
+		local rows = {
+			label(0.50, 18, Color3.fromRGB(235, 235, 245)),
+			label(0.55, 17, Color3.fromRGB(195, 195, 210)),
+			label(0.60, 15, Color3.fromRGB(150, 150, 165)),
+		}
+		label(0.68, 13, Color3.fromRGB(115, 115, 130)).Text = "Open the hub to turn off AFK Black Screen."
+		gui.Parent = parent
+		afkScreen = gui
+		task.spawn(function()
+			while afkScreen == gui and gui.Parent and running() do
+				local ok, lines = pcall(perfLines)
+				if ok then
+					for index, row in ipairs(rows) do
+						row.Text = lines[index] or ""
+					end
+				end
+				-- The menu may be built after the black screen: stay under it.
+				pcall(function()
+					local order = perfOrder(gui.Parent)
+					if gui.DisplayOrder ~= order then
+						gui.DisplayOrder = order
+					end
+				end)
+				task.wait(1)
+			end
+		end)
+	end
+
+	function STATE.apply3d()
+		local on = STATE.disable3d == true and running()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(not on)
+		end)
+		if on and not (afkScreen and afkScreen.Parent) then
+			pcall(buildScreen)
+		elseif not on then
+			destroyScreen()
+		end
+	end
+
+	local POTATO_EFFECTS = {
+		ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true, Sparkles = true,
+		PointLight = true, SpotLight = true, SurfaceLight = true,
+		BloomEffect = true, BlurEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true, ColorCorrectionEffect = true,
+	}
+	local potato = nil
+
+	local function potatoOne(profile, instance)
+		if potato ~= profile then
+			return
+		end
+		local class = instance.ClassName
+		if POTATO_EFFECTS[class] then
+			local ok, enabled = pcall(function()
+				return instance.Enabled
+			end)
+			if ok and enabled then
+				profile.enabled[instance] = true
+				pcall(function()
+					instance.Enabled = false
+				end)
+			end
+		elseif instance:IsA("BasePart") then
+			if profile.parts[instance] == nil then
+				local ok, saved = pcall(function()
+					return { instance.Material, instance.Reflectance, instance.CastShadow }
+				end)
+				if ok then
+					profile.parts[instance] = saved
+					pcall(function()
+						instance.Material = Enum.Material.SmoothPlastic
+						instance.Reflectance = 0
+						instance.CastShadow = false
+					end)
+				end
+			end
+		elseif class == "Decal" or class == "Texture" then
+			if profile.decals[instance] == nil then
+				profile.decals[instance] = instance.Transparency
+				pcall(function()
+					instance.Transparency = 1
+				end)
+			end
+		elseif class == "Atmosphere" then
+			if profile.atmosphere[instance] == nil then
+				profile.atmosphere[instance] = { instance.Density, instance.Haze, instance.Glare }
+				pcall(function()
+					instance.Density = 0
+					instance.Haze = 0
+					instance.Glare = 0
+				end)
+			end
+		end
+	end
+
+	function STATE.applyFpsBoost()
+		if STATE.fpsBoost == true and running() then
+			if potato then
+				return
+			end
+			local weak = { __mode = "k" }
+			local profile = {
+				enabled = setmetatable({}, weak),
+				parts = setmetatable({}, weak),
+				decals = setmetatable({}, weak),
+				atmosphere = setmetatable({}, weak),
+				connections = {},
+			}
+			potato = profile
+			pcall(function()
+				profile.quality = settings().Rendering.QualityLevel
+				settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+			end)
+			pcall(function()
+				profile.shadows = perfLighting.GlobalShadows
+				perfLighting.GlobalShadows = false
+			end)
+			pcall(function()
+				local terrain = perfWorkspace.Terrain
+				profile.water = { terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance }
+				terrain.WaterWaveSize = 0
+				terrain.WaterWaveSpeed = 0
+				terrain.WaterReflectance = 0
+			end)
+			for _, root in ipairs({ perfWorkspace, perfLighting }) do
+				table.insert(profile.connections, root.DescendantAdded:Connect(function(instance)
+					task.defer(potatoOne, profile, instance)
+				end))
+			end
+			task.spawn(function()
+				local stack = { perfWorkspace, perfLighting }
+				local done = 0
+				while #stack > 0 and potato == profile do
+					local current = table.remove(stack)
+					local ok, children = pcall(current.GetChildren, current)
+					if ok then
+						for _, child in ipairs(children) do
+							stack[#stack + 1] = child
+							potatoOne(profile, child)
+							done += 1
+							if done % 400 == 0 then
+								perfRun.Heartbeat:Wait()
+							end
+						end
+					end
+				end
+			end)
+		elseif potato then
+			local profile = potato
+			potato = nil
+			for _, connection in ipairs(profile.connections) do
+				pcall(function()
+					connection:Disconnect()
+				end)
+			end
+			pcall(function()
+				if profile.quality then
+					settings().Rendering.QualityLevel = profile.quality
+				end
+				if profile.shadows ~= nil then
+					perfLighting.GlobalShadows = profile.shadows
+				end
+				if profile.water then
+					local terrain = perfWorkspace.Terrain
+					terrain.WaterWaveSize = profile.water[1]
+					terrain.WaterWaveSpeed = profile.water[2]
+					terrain.WaterReflectance = profile.water[3]
+				end
+			end)
+			task.spawn(function()
+				local done = 0
+				local function step()
+					done += 1
+					if done % 400 == 0 then
+						perfRun.Heartbeat:Wait()
+					end
+				end
+				for instance in pairs(profile.enabled) do
+					pcall(function()
+						instance.Enabled = true
+					end)
+					step()
+				end
+				for part, saved in pairs(profile.parts) do
+					pcall(function()
+						part.Material = saved[1]
+						part.Reflectance = saved[2]
+						part.CastShadow = saved[3]
+					end)
+					step()
+				end
+				for decal, transparency in pairs(profile.decals) do
+					pcall(function()
+						decal.Transparency = transparency
+					end)
+					step()
+				end
+				for atmosphere, saved in pairs(profile.atmosphere) do
+					pcall(function()
+						atmosphere.Density = saved[1]
+						atmosphere.Haze = saved[2]
+						atmosphere.Glare = saved[3]
+					end)
+				end
+			end)
+		end
+	end
+
+	hubCleanup(function()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(true)
+		end)
+		destroyScreen()
+		STATE.fpsBoost = false
+		STATE.applyFpsBoost()
+	end)
+end
+
+function STATE.rejoin()
+	pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+	end)
+end
+
+local function publicServers()
+	local ok, body = pcall(function()
+		return game:HttpGet("https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100")
+	end)
+	local decoded = ok and select(2, pcall(HttpService.JSONDecode, HttpService, body))
+	local list = {}
+	for _, server in ipairs(type(decoded) == "table" and decoded.data or {}) do
+		if server.id ~= game.JobId and (tonumber(server.playing) or 0) < (tonumber(server.maxPlayers) or 0) then
+			list[#list + 1] = server
+		end
+	end
+	return list
+end
+
+function STATE.hop(lowest)
+	local list = publicServers()
+	if #list == 0 then
+		return false
+	end
+	local pick = list[math.random(1, #list)]
+	if lowest then
+		table.sort(list, function(a, b)
+			return (tonumber(a.playing) or 0) < (tonumber(b.playing) or 0)
+		end)
+		pick = list[1]
+	end
+	pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.id, LocalPlayer)
+	end)
+	return true
+end
+
+-- The dashboard is the same WindUI window the other Zinoos games use.
+local WINDUI_URL = "https://github.com/Footagesus/WindUI/releases/download/1.6.66/main.lua"
+
+local function loadWindUI()
+	local caches = type(genv.ZinoosWindUISources) == "table" and genv.ZinoosWindUISources or {}
+	genv.ZinoosWindUISources = caches
+	local source = caches[WINDUI_URL]
+	if type(source) ~= "string" or #source < 1000 then
+		local ok, body = pcall(function()
+			return game:HttpGet(WINDUI_URL)
+		end)
+		elevate()
+		if not ok or type(body) ~= "string" or #body < 1000 then
+			return nil, "download failed"
+		end
+		source = body
+		caches[WINDUI_URL] = source
+	end
+	local chunk, compileError = loadstring(source, "=WindUI")
+	if not chunk then
+		caches[WINDUI_URL] = nil
+		return nil, compileError
+	end
+	local ok, library = pcall(chunk)
+	elevate()
+	if not ok or type(library) ~= "table" then
+		caches[WINDUI_URL] = nil
+		return nil, tostring(library)
+	end
+	return library
+end
+
+local ZINOOS_THEME = {
+	Name = "Zinoos",
+	Accent = Color3.fromHex("#1c1733"),
+	Dialog = Color3.fromHex("#15111f"),
+	Outline = Color3.fromHex("#FFFFFF"),
+	Text = Color3.fromHex("#F5F7FB"),
+	Placeholder = Color3.fromHex("#9BA8BA"),
+	Background = Color3.fromHex("#0d0b14"),
+	Button = Color3.fromHex("#5b4bb5"),
+	Icon = Color3.fromHex("#b4a7ff"),
+	Toggle = Color3.fromHex("#8268FF"),
+	Slider = Color3.fromHex("#8268FF"),
+	Checkbox = Color3.fromHex("#8268FF"),
+	PanelBackground = Color3.fromHex("#FFFFFF"),
+	PanelBackgroundTransparency = 0.96,
+	SliderIcon = Color3.fromHex("#908F95"),
+	Primary = Color3.fromHex("#8268FF"),
+	LabelBackground = Color3.fromHex("#000000"),
+	LabelBackgroundTransparency = 0.83,
+	ElementBackground = Color3.fromHex("#1a1628"),
+	ElementBackgroundTransparency = 0,
+}
+
+local function installHub()
+	elevate()
+
+	local WindUI, loadError = loadWindUI()
+	if not WindUI then
+		warn("[Zinoos hub] Menu could not load (" .. tostring(loadError) .. "). Automation is still running with your saved settings.")
+		return
+	end
+	pcall(WindUI.AddTheme, WindUI, ZINOOS_THEME)
+	pcall(WindUI.SetNotificationLower, WindUI, true)
+	elevate()
+
+	local camera = Workspace.CurrentCamera
+	local view = camera and camera.ViewportSize or Vector2.new(1280, 720)
+	local touch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+	local small = touch or view.X < 900 or view.Y < 560
+	local themeName = type(STATE.windTheme) == "string" and STATE.windTheme ~= "" and STATE.windTheme or "Zinoos"
+	if type(WindUI.Themes) == "table" and WindUI.Themes[themeName] == nil then
+		themeName = "Zinoos"
+	end
+
+	local Window = WindUI:CreateWindow({
+		Title = "Zinoos Hub",
+		Icon = "sparkles",
+		Author = "Anime Pixel Legends",
+		Folder = "ZinoosHub",
+		Size = small and UDim2.fromOffset(520, 330) or UDim2.fromOffset(720, 520),
+		MinSize = small and Vector2.new(420, 260) or Vector2.new(560, 360),
+		MaxSize = Vector2.new(900, 620),
+		Theme = themeName,
+		Resizable = true,
+		SideBarWidth = small and 150 or 190,
+		HideSearchBar = false,
+		ScrollBarEnabled = not small,
+		AutoScale = true,
+		ToggleKey = Enum.KeyCode[STATE.toggleKey] or Enum.KeyCode.RightControl,
+		User = { Enabled = true, Anonymous = false },
+		OpenButton = {
+			Title = "Zinoos Hub",
+			Icon = "sparkles",
+			CornerRadius = UDim.new(1, 0),
+			StrokeThickness = 2,
+			Color = ColorSequence.new(Color3.fromHex("8268FF"), Color3.fromHex("C084FC")),
+			OnlyMobile = false,
+			Enabled = true,
+			Draggable = true,
+			Position = UDim2.new(0.5, 0, 0, 6),
+		},
+	})
+	elevate()
+	if not Window then
+		warn("[Zinoos hub] Menu window could not be created.")
+		return
+	end
+
+	local okFit, fitScale = pcall(Window.GetUIScale, Window)
+	fitScale = okFit and tonumber(fitScale) or 1
+	local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
+	do
+		local scale = fitScale * (SIZE_FACTORS[STATE.hubSize] or 1)
+		if small then
+			scale = math.min(scale, fitScale)
+		end
+		if math.abs(scale - fitScale) > 0.001 then
+			pcall(Window.SetUIScale, Window, scale)
+		end
+		elevate()
+	end
+	pcall(Window.Tag, Window, { Title = "v" .. tostring(STATE.version or "1.0.0"), Color = Color3.fromHex("#8268FF") })
+	if STATE.admin then
+		pcall(Window.Tag, Window, { Title = "Admin", Color = Color3.fromHex("#F6BE3A") })
+	end
+
+	local windowGone = false
+	hubCleanup(function()
+		if not windowGone then
+			windowGone = true
+			elevate()
+			pcall(Window.Destroy, Window)
+		end
+		for _, name in ipairs({ "ScreenGui", "NotificationGui", "DropdownGui", "TooltipGui" }) do
+			local layer = WindUI[name]
+			if typeof(layer) == "Instance" then
+				pcall(layer.Destroy, layer)
+			end
+		end
+		STATE.toast = nil
+	end)
+
+	local function rebuildMenu()
+		if windowGone then
+			return
+		end
+		windowGone = true
+		elevate()
+		pcall(Window.Destroy, Window)
+		task.delay(0.35, function()
+			if running() then
+				elevate()
+				local ok, err = pcall(installHub)
+				if not ok then
+					warn("[Zinoos hub] Menu rebuild failed: " .. tostring(err))
+				end
+			end
+		end)
+	end
+	pcall(Window.OnDestroy, Window, function()
+		if not windowGone then
+			windowGone = true
+			if running() then
+				task.defer(unloadHub)
+			end
+		end
+	end)
+
+	STATE.toast = function(entry)
+		task.spawn(function()
+			elevate()
+			pcall(WindUI.Notify, WindUI, {
+				Title = tostring(entry.title),
+				Content = tostring(entry.message),
+				Icon = "bell",
+				Duration = 4.5,
+			})
+		end)
+		return true
+	end
+
+	local streamer = { names = {}, boards = {}, images = {}, watched = {}, conns = {} }
+	local function maskNames(hide)
+		local aliases = {}
+		if type(LocalPlayer.Name) == "string" and #LocalPlayer.Name >= 4 then
+			table.insert(aliases, LocalPlayer.Name)
+		end
+		if type(LocalPlayer.DisplayName) == "string" and #LocalPlayer.DisplayName >= 4 and LocalPlayer.DisplayName ~= LocalPlayer.Name then
+			table.insert(aliases, LocalPlayer.DisplayName)
+		end
+		local userId = tostring(LocalPlayer.UserId)
+		local function isPlayerThumb(image)
+			local at = string.find(image, userId, 1, true)
+			if not at then
+				return false
+			end
+			local after = string.sub(image, at + #userId, at + #userId)
+			return after == "" or string.match(after, "%d") == nil
+		end
+		local function hideInText(text)
+			local changed = false
+			for _, name in ipairs(aliases) do
+				if string.find(text, name, 1, true) then
+					local parts = {}
+					local startAt = 1
+					while true do
+						local found = string.find(text, name, startAt, true)
+						if not found then
+							table.insert(parts, string.sub(text, startAt))
+							break
+						end
+						table.insert(parts, string.sub(text, startAt, found - 1))
+						table.insert(parts, "Anonymous")
+						startAt = found + #name
+						changed = true
+					end
+					text = table.concat(parts)
+				end
+			end
+			return text, changed
+		end
+		local function cover(inst)
+			if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+				local text, changed = hideInText(inst.Text)
+				if changed then
+					if streamer.names[inst] == nil then
+						streamer.names[inst] = inst.Text
+					end
+					inst.Text = text
+				end
+			elseif (inst:IsA("ImageLabel") or inst:IsA("ImageButton")) and type(inst.Image) == "string" and isPlayerThumb(inst.Image) then
+				if streamer.images[inst] == nil then
+					streamer.images[inst] = inst.Image
+				end
+				inst.Image = "rbxthumb://type=AvatarHeadShot&id=1&w=420&h=420"
+			end
+		end
+		local function scan(root)
+			if typeof(root) ~= "Instance" then
+				return
+			end
+			for _, inst in root:GetDescendants() do
+				cover(inst)
+			end
+		end
+		local function scanHubs(root)
+			if typeof(root) ~= "Instance" then
+				return
+			end
+			for _, child in root:GetChildren() do
+				if child:IsA("ScreenGui") and string.sub(child.Name, 1, 6) == "Zinoos" then
+					scan(child)
+				end
+			end
+		end
+		local function watch(root)
+			if typeof(root) ~= "Instance" or streamer.watched[root] then
+				return
+			end
+			streamer.watched[root] = true
+			local conn = root.DescendantAdded:Connect(function(inst)
+				if STATE.streamerMode == true then
+					cover(inst)
+				end
+			end)
+			table.insert(streamer.conns, conn)
+		end
+		local function hold()
+			for inst in pairs(streamer.names) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.names[inst] = nil
+				else
+					local text, changed = hideInText(inst.Text)
+					if changed and inst.Text ~= text then
+						inst.Text = text
+					end
+				end
+			end
+			for inst in pairs(streamer.images) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.images[inst] = nil
+				elseif type(inst.Image) == "string" and isPlayerThumb(inst.Image) then
+					inst.Image = "rbxthumb://type=AvatarHeadShot&id=1&w=420&h=420"
+				end
+			end
+			for board in pairs(streamer.boards) do
+				if typeof(board) ~= "Instance" or board.Parent == nil then
+					streamer.boards[board] = nil
+				elseif board.Enabled then
+					board.Enabled = false
+				end
+			end
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.DisplayDistanceType ~= Enum.HumanoidDisplayDistanceType.None then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			end
+		end
+		local function bindHold()
+			if streamer.step then
+				return
+			end
+			local runService = game:GetService("RunService")
+			local stepName = "ZinoosStreamer" .. tostring(os.clock())
+			streamer.step = stepName
+			runService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function()
+				if not running() or STATE.streamerMode ~= true then
+					pcall(function()
+						runService:UnbindFromRenderStep(stepName)
+					end)
+					if streamer.step == stepName then
+						streamer.step = nil
+					end
+					return
+				end
+				hold()
+			end)
+		end
+		local function unbindHold()
+			if not streamer.step then
+				return
+			end
+			local stepName = streamer.step
+			streamer.step = nil
+			pcall(function()
+				game:GetService("RunService"):UnbindFromRenderStep(stepName)
+			end)
+		end
+		if hide then
+			for inst in pairs(streamer.names) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.names[inst] = nil
+				end
+			end
+			for inst in pairs(streamer.images) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.images[inst] = nil
+				end
+			end
+			if type(Window) == "table" and streamer.anon ~= true then
+				local user = Window.User
+				if type(user) == "table" and type(user.SetAnonymous) == "function" then
+					pcall(user.SetAnonymous, user, true)
+					streamer.anon = true
+				end
+			end
+			local core = game:GetService("CoreGui")
+			local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+			scan(playerGui)
+			scan(core:FindFirstChild("PlayerList"))
+			scan(core:FindFirstChild("ExperienceChat"))
+			local robloxGui = core:FindFirstChild("RobloxGui")
+			scan(robloxGui and robloxGui:FindFirstChild("WindUI"))
+			scanHubs(core)
+			if typeof(gethui) == "function" then
+				pcall(function()
+					scanHubs(gethui())
+				end)
+			end
+			watch(playerGui)
+			watch(core:FindFirstChild("PlayerList"))
+			watch(robloxGui and robloxGui:FindFirstChild("WindUI"))
+			watch(LocalPlayer.Character)
+			local function pin(label, original)
+				if typeof(label) ~= "Instance" or not (label:IsA("TextLabel") or label:IsA("TextButton") or label:IsA("TextBox")) then
+					return
+				end
+				if streamer.names[label] == nil then
+					streamer.names[label] = original or label.Text
+				end
+				local text, changed = hideInText(label.Text)
+				if changed then
+					label.Text = text
+				end
+			end
+			if robloxGui then
+				local wind = robloxGui:FindFirstChild("WindUI")
+				if wind then
+					pin(wind:FindFirstChild("DisplayName", true), LocalPlayer.DisplayName)
+					pin(wind:FindFirstChild("UserName", true), LocalPlayer.Name)
+				end
+			end
+			local list = core:FindFirstChild("PlayerList")
+			if list then
+				local id = tostring(LocalPlayer.UserId)
+				for _, inst in list:GetDescendants() do
+					if inst:IsA("TextLabel") and string.find(inst:GetFullName(), id, 1, true) then
+						pin(inst, LocalPlayer.DisplayName)
+					end
+				end
+			end
+			if not streamer.charHook then
+				streamer.charHook = LocalPlayer.CharacterAdded:Connect(function(character)
+					if STATE.streamerMode == true then
+						watch(character)
+					end
+				end)
+			end
+			bindHold()
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			end
+			if character then
+				for _, board in character:GetDescendants() do
+					if board:IsA("BillboardGui") and board.Enabled then
+						board.Enabled = false
+						streamer.boards[board] = true
+					end
+				end
+			end
+		else
+			unbindHold()
+			for _, conn in ipairs(streamer.conns) do
+				pcall(function()
+					conn:Disconnect()
+				end)
+			end
+			table.clear(streamer.conns)
+			table.clear(streamer.watched)
+			if streamer.charHook then
+				pcall(function()
+					streamer.charHook:Disconnect()
+				end)
+				streamer.charHook = nil
+			end
+			streamer.anon = false
+			if type(Window) == "table" then
+				local user = Window.User
+				if type(user) == "table" and type(user.SetAnonymous) == "function" then
+					pcall(user.SetAnonymous, user, false)
+				end
+			end
+			for inst, text in pairs(streamer.names) do
+				if typeof(inst) == "Instance" and inst.Parent then
+					inst.Text = text
+				end
+			end
+			table.clear(streamer.names)
+			for inst, image in pairs(streamer.images) do
+				if typeof(inst) == "Instance" and inst.Parent then
+					inst.Image = image
+				end
+			end
+			table.clear(streamer.images)
+			for board in pairs(streamer.boards) do
+				if typeof(board) == "Instance" and board.Parent then
+					board.Enabled = true
+				end
+			end
+			table.clear(streamer.boards)
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.Viewer
+			end
+		end
+	end
+	local function applyStreamer(on)
+		maskNames(on == true)
+	end
+	STATE.applyStreamer = applyStreamer
+	task.spawn(function()
+		while running() do
+			if STATE.streamerMode == true then
+				maskNames(true)
+			end
+			task.wait(1)
+		end
+	end)
+
+	local function onToggle(key, on)
+		STATE[key] = on
+		if key == "streamerMode" and STATE.applyStreamer then
+			STATE.applyStreamer(on)
+		end
+		if key == "antiAfk" and on then
+			task.defer(pulseAntiAfk)
+		elseif key == "disable3d" then
+			STATE.apply3d()
+		elseif key == "fpsBoost" then
+			STATE.applyFpsBoost()
+		elseif key == "noPausePopup" then
+			hidePausePopup()
+		elseif key == "autoClaim" and on then
+			task.spawn(STATE.claimNow)
+		elseif key == "autoTeam" and on then
+			task.spawn(STATE.setBestTeam)
+		end
+		elevate()
+		saveConfig()
+	end
+
+	local function toggle(parent, title, key, desc)
+		if type(parent) ~= "table" or type(parent.Toggle) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Toggle({
+				Title = title,
+				Desc = desc,
+				Value = STATE[key] == true,
+				Callback = function(value)
+					value = value == true
+					if (STATE[key] == true) == value then
+						return
+					end
+					elevate()
+					onToggle(key, value)
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		STATE.toggleControls[key] = element
+		return element
+	end
+
+	local function syncToggle(key)
+		local element = STATE.toggleControls[key]
+		if type(element) == "table" and element.Value ~= (STATE[key] == true) then
+			elevate()
+			pcall(element.Set, element, STATE[key] == true, false)
+		end
+	end
+
+	local function choice(parent, title, desc, options, getValue, setValue)
+		if type(parent) ~= "table" or type(parent.Dropdown) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Dropdown({
+				Title = title,
+				Desc = desc,
+				Values = options,
+				Value = getValue(),
+				Callback = function(value)
+					if type(value) == "table" then
+						value = value.Title or value.Name
+					end
+					if type(value) ~= "string" or value == getValue() then
+						return
+					end
+					elevate()
+					setValue(value)
+					saveConfig()
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		return element
+	end
+
+	local sections = {}
+	local paragraphSection = {}
+	local pendingReflow = {}
+	local function isShown(box)
+		local frame = typeof(box.ElementFrame) == "Instance" and box.ElementFrame or nil
+		if not frame or not frame.Parent then
+			return false
+		end
+		local node = frame
+		while node and not node:IsA("ScreenGui") do
+			if node:IsA("GuiObject") and not node.Visible then
+				return false
+			end
+			node = node.Parent
+		end
+		return node ~= nil and node.Enabled
+	end
+	local function reflow(box)
+		elevate()
+		if not box or windowGone or box.Opened ~= true or not isShown(box) then
+			return
+		end
+		pcall(box.Open, box, true)
+	end
+	local function reflowShown()
+		for _, box in ipairs(sections) do
+			reflow(box)
+		end
+	end
+	local function queueReflow(box)
+		if not box or pendingReflow[box] then
+			return
+		end
+		pendingReflow[box] = true
+		task.delay(0.1, function()
+			pendingReflow[box] = nil
+			reflow(box)
+		end)
+	end
+
+	local liveText = {}
+	local function info(parent, title, text)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({ Title = title, Desc = text })
+		end)
+		if not ok or type(paragraph) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(paragraph))
+			return nil
+		end
+		liveText[paragraph] = text
+		if parent.__type == "Section" then
+			paragraphSection[paragraph] = parent
+		end
+		return paragraph
+	end
+	local function setInfo(paragraph, text)
+		if paragraph and liveText[paragraph] ~= text then
+			liveText[paragraph] = text
+			elevate()
+			pcall(paragraph.SetDesc, paragraph, text)
+			queueReflow(paragraphSection[paragraph])
+		end
+	end
+
+	local function button(parent, title, desc, icon, callback)
+		if type(parent) ~= "table" or type(parent.Button) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Button({
+				Title = title,
+				Desc = desc,
+				Icon = icon,
+				Callback = function()
+					elevate()
+					local ran, err = pcall(callback)
+					if not ran then
+						notify(title .. " failed", tostring(err))
+					end
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		return element
+	end
+
+	local function section(tab, title, icon)
+		if type(tab) ~= "table" or type(tab.Section) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, box = pcall(function()
+			return tab:Section({ Title = title, Icon = icon, Box = true, Opened = true })
+		end)
+		if not ok or type(box) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(box))
+			return nil
+		end
+		table.insert(sections, box)
+		return box
+	end
+
+	local function confirm(title, content, onYes)
+		local ok = pcall(Window.Dialog, Window, {
+			Title = title,
+			Content = content,
+			Buttons = {
+				{ Title = "Cancel", Variant = "Secondary", Callback = function() end },
+				{ Title = "Confirm", Variant = "Primary", Callback = function()
+					elevate()
+					onYes()
+				end },
+			},
+		})
+		if not ok then
+			onYes()
+		end
+	end
+
+	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
+	local heroTab = Window:Tab({ Title = "Heroes", Icon = "swords" })
+	local summonTab = Window:Tab({ Title = "Summon", Icon = "sparkles" })
+	local battleTab = Window:Tab({ Title = "Battle", Icon = "zap" })
+	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
+	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
+	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
+	elevate()
+
+	-- Home dashboard: a status card on top (with Recommended Settings), then the
+	-- stats and activity as cards.
+	local function card(parent, title, text, icon, color, buttons)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({
+				Title = title,
+				Desc = text,
+				Image = icon,
+				ImageSize = 22,
+				Color = color,
+				Buttons = buttons,
+			})
+		end)
+		if not ok or type(paragraph) ~= "table" then
+			return info(parent, title, text)
+		end
+		liveText[paragraph] = text
+		return paragraph
+	end
+	local function setCardTitle(paragraph, title)
+		if paragraph and paragraph.__zTitle ~= title then
+			paragraph.__zTitle = title
+			elevate()
+			pcall(paragraph.SetTitle, paragraph, title)
+		end
+	end
+	local overview = card(homeTab, "Starting", "Loading your stats...", "activity", Color3.fromHex("#8268FF"), {
+		{
+			Title = "Recommended Settings",
+			Icon = "sparkles",
+			Callback = function()
+				elevate()
+				confirm("Use the recommended settings?", "Turns on every feature: best team, scrolls, grade ups, awakening, free + gem summons (keeps " .. tostring(STATE.keepGems) .. " gems), max speed and auto claim. Your look settings stay as they are.", function()
+					for key, value in pairs(STATE.recommended or {}) do
+						STATE[key] = value
+					end
+					saveConfig()
+					notify("Recommended settings on", "")
+					rebuildMenu()
+				end)
+			end,
+		},
+	})
+	button(homeTab, "Claim Now", "Daily gift, missions, achievements, Index rewards and offline rewards", "gift", function()
+		task.spawn(function()
+			local count = STATE.claimNow()
+			notify(count > 0 and ("Claimed " .. count) or "Nothing ready", "")
+		end)
+	end)
+	button(homeTab, "Set Best Team Now", "Picks your 4 strongest heroes (team bonuses count)", "users", function()
+		task.spawn(function()
+			notify("Best team", tostring(STATE.setBestTeam()))
+		end)
+	end)
+	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
+
+	local heroInfo
+	do
+		local teamBox = section(heroTab, "Team", "users")
+		toggle(teamBox, "Auto Best Team", "autoTeam", "Every so often puts your strongest 4 heroes in the team, using the game's own team power (team bonuses count). Only swaps when it's clearly stronger, because a swap restarts the wave")
+		heroInfo = info(teamBox, "Your Team", "Loading...")
+
+		local growBox = section(heroTab, "Level Up", "trending-up")
+		toggle(growBox, "Auto Use XP Scrolls", "autoLevel", "Uses your XP scrolls (large first) on the lowest-level hero in your team")
+		toggle(growBox, "Auto Grade Up (Dupes)", "autoGrade", "Uses duplicate heroes to grade them up (+1 to +5), like the GRADE UP button")
+		toggle(growBox, "Auto Awaken", "autoAwaken", "Awakens team heroes at level 60 when you have the gems. Summons leave those gems alone when a team hero is close")
+	end
+
+	local summonInfo
+	do
+		local summonBox = section(summonTab, "Summon", "sparkles")
+		toggle(summonBox, "Auto Free Summon", "autoFreeSummon", "Uses the free x10 summon every day")
+		toggle(summonBox, "Auto Summon With Gems", "autoSummon", "Keeps summoning on the main banner while you have more gems than the amount you keep")
+		choice(summonBox, "Summon Size", "x10 is the usual pull. x50 needs enough gems for 50", SUMMON_OPTIONS, function()
+			return STATE.summonCount
+		end, function(option)
+			STATE.summonCount = option
+		end)
+		choice(summonBox, "Keep Gems", "Gems the hub never spends on summons", KEEP_OPTIONS, function()
+			return STATE.keepGems
+		end, function(option)
+			STATE.keepGems = option
+		end)
+		button(summonBox, "Summon x10 Now", "One x10 summon with gems", "star", function()
+			task.spawn(function()
+				local ok, why = STATE.summonNow(10)
+				notify(ok and "Summoned" or "Summon failed", ok and tostring(summon.lastText) or tostring(why))
+			end)
+		end)
+		summonInfo = info(summonBox, "Summons", "Loading...")
+	end
+
+	local battleInfo
+	do
+		local battleBox = section(battleTab, "Waves", "zap")
+		toggle(battleBox, "Keep Auto On", "autoBattle", "Keeps the game's AUTO button on so your heroes use their specials by themselves")
+		toggle(battleBox, "Max Battle Speed", "maxSpeed", "Keeps battles at the fastest speed you have unlocked")
+		battleInfo = info(battleBox, "Waves", "Loading...")
+	end
+
+	do
+		local claimBox = section(rewardTab, "Free Rewards", "gift")
+		toggle(claimBox, "Auto Claim", "autoClaim", "Daily gift, missions + bonus, achievements, Index collection rewards, offline rewards and World Boss bags")
+	end
+
+	do
+		local clientBox = section(playerTab, "Performance & AFK", "cpu")
+		toggle(clientBox, "Anti AFK", "antiAfk", "Stops Roblox kicking you and stops the game moving you to a new server after ~18 min AFK")
+		toggle(clientBox, "Auto Reconnect on Kick", "autoReconnect")
+		toggle(clientBox, "Hide Roblox Pause Popup", "noPausePopup")
+		toggle(clientBox, "Potato Mode", "fpsBoost", "Lowest graphics: plain materials, no decals, flat water, no shadows, fog, glow, particles or lights. Turn off to get it all back")
+		toggle(clientBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
+
+		local serverBox = section(playerTab, "Server", "server")
+		info(serverBox, "This Server", "Job " .. string.sub(game.JobId, 1, 8) .. "... · Place " .. tostring(game.PlaceId))
+		button(serverBox, "Rejoin", nil, "rotate-ccw", function()
+			STATE.rejoin()
+		end)
+		button(serverBox, "Server Hop", nil, "shuffle", function()
+			if not STATE.hop(false) then
+				notify("No other server found", "Try again in a moment")
+			end
+		end)
+		button(serverBox, "Lowest Player Server", nil, "users", function()
+			if not STATE.hop(true) then
+				notify("No other server found", "Try again in a moment")
+			end
+		end)
+		button(serverBox, "Copy Job ID", nil, "copy", function()
+			if typeof(setclipboard) == "function" and pcall(setclipboard, game.JobId) then
+				notify("Job ID copied", game.JobId)
+			else
+				notify("Copy is not available", game.JobId)
+			end
+		end)
+	end
+
+	do
+		local lookBox = section(settingsTab, "Look", "palette")
+		local themes = { "Zinoos" }
+		local okThemes, list = pcall(WindUI.GetThemes, WindUI)
+		if okThemes and type(list) == "table" then
+			for key, value in pairs(list) do
+				local name = type(key) == "string" and key or value
+				if type(name) == "string" and name ~= "Zinoos" and not table.find(themes, name) then
+					table.insert(themes, name)
+				end
+			end
+			table.sort(themes, function(a, b)
+				if a == "Zinoos" then
+					return true
+				end
+				if b == "Zinoos" then
+					return false
+				end
+				return a < b
+			end)
+		end
+		choice(lookBox, "Theme", nil, themes, function()
+			return themeName
+		end, function(option)
+			themeName = option
+			STATE.windTheme = option
+			pcall(WindUI.SetTheme, WindUI, option)
+		end)
+		choice(lookBox, "Menu Size", nil, { "Compact", "Normal", "Large" }, function()
+			return STATE.hubSize or "Compact"
+		end, function(option)
+			STATE.hubSize = option
+			saveConfig()
+			rebuildMenu()
+		end)
+		choice(lookBox, "Open / Close Key (PC)", nil, KEY_OPTIONS, function()
+			return STATE.toggleKey
+		end, function(option)
+			STATE.toggleKey = option
+			pcall(Window.SetToggleKey, Window, Enum.KeyCode[option])
+		end)
+		toggle(lookBox, "Start Hidden", "hideOnStart", "Opens with the key or the Zinoos button")
+		toggle(lookBox, "Streamer Mode", "streamerMode", "Hides your username and display name on the hub, the player list and your nametag")
+		toggle(lookBox, "Hub Notifications", "notifications")
+
+		local configBox = section(settingsTab, "Config", "save")
+		info(configBox, "Saving", "Changes save automatically for this Roblox account.")
+		button(configBox, "Save Now", nil, "save", function()
+			saveConfig()
+			notify("Saved", "Settings saved for " .. LocalPlayer.DisplayName)
+		end)
+
+		local communityBox = section(settingsTab, "Community", "message-circle")
+		button(communityBox, "Copy Discord Invite", "discord.gg/94pC3T6NZG", "copy", function()
+			local invite = "https://discord.gg/94pC3T6NZG"
+			if typeof(setclipboard) == "function" and pcall(setclipboard, invite) then
+				notify("Invite copied", "Paste it in your browser")
+			else
+				notify("Discord invite", invite)
+			end
+		end)
+		button(communityBox, "Unload Hub", "Stops everything and removes the menu", "log-out", function()
+			confirm("Unload Zinoos Hub?", "All automation stops until you run the loader again.", function()
+				task.defer(unloadHub)
+			end)
+		end)
+	end
+
+	pcall(Window.SelectTab, Window, 1)
+	for _, delay in ipairs({ 0.2, 0.6, 1.5 }) do
+		task.delay(delay, reflowShown)
+	end
+	local tabModule = Window.TabModule
+	if type(tabModule) == "table" and type(tabModule.OnChange) == "function" then
+		local previous = tabModule.OnChangeFunc
+		pcall(tabModule.OnChange, tabModule, function(...)
+			if type(previous) == "function" then
+				pcall(previous, ...)
+			end
+			task.delay(0.15, reflowShown)
+			task.delay(0.5, reflowShown)
+		end)
+	end
+
+	local sessionStarted = os.time()
+	local function refresh()
+		local elapsed = math.max(0, os.time() - sessionStarted)
+		local clock = elapsed >= 3600
+			and string.format("%d:%02d:%02d", elapsed // 3600, elapsed % 3600 // 60, elapsed % 60)
+			or string.format("%d:%02d", elapsed // 60, elapsed % 60)
+		elevate()
+		local d = data()
+		if not d then
+			setInfo(overview, "Waiting for your save to load...\nSession " .. clock)
+			return
+		end
+		local scrolls = type(d.scrolls) == "table" and d.scrolls or {}
+		local power = teamPower(d, d.team or {})
+		local ownedCount = 0
+		for _ in pairs(d.owned) do
+			ownedCount += 1
+		end
+		setInfo(overview, string.format(
+			"%s\n%s gems  ·  Player level %s  ·  Best wave %s\nTeam power %s  ·  %d heroes  ·  Scrolls %d/%d/%d\nSession %s",
+			tostring(STATE.status or "Waiting"),
+			shortNumber(d.gems or 0),
+			tostring(d.level or "?"),
+			tostring(d.best or 0),
+			shortNumber(power),
+			ownedCount,
+			tonumber(scrolls.l) or 0,
+			tonumber(scrolls.m) or 0,
+			tonumber(scrolls.s) or 0,
+			clock
+		))
+		local lines = {
+			string.format("Summoned %d heroes (%d Legendary+, %d new)", stats.summons, stats.bigPulls, stats.newHeroes),
+			string.format("Scrolls used %d (+%d levels)  ·  Grade ups %d  ·  Awakened %d", stats.scrolls, stats.levels, stats.grades, stats.awakened),
+			string.format("Team changes %d  ·  Rewards claimed %d", stats.teamChanges, stats.claimed),
+		}
+		if STATE.antiAfk == true then
+			lines[#lines + 1] = STATE.antiAfkOperational == true and "Anti AFK active" or "Anti AFK waiting for idle"
+		end
+		for _, item in ipairs(STATE.activity) do
+			lines[#lines + 1] = tostring(item)
+		end
+		setInfo(activityInfo, table.concat(lines, "\n"))
+
+		local teamLines = {}
+		for slot, key in ipairs(d.team or {}) do
+			local lv, cap = levelOf(d, key)
+			local gradeText = (tonumber(d.owned[key]) or 0) > 0 and (" +" .. tostring(d.owned[key])) or ""
+			teamLines[#teamLines + 1] = string.format("%d. %s%s (%s) · Lv %d/%d", slot, heroName(key, d), gradeText, rarityName(rarityOf(key)), lv, cap)
+		end
+		teamLines[#teamLines + 1] = "Team power " .. shortNumber(power)
+		if team.lastText ~= "" then
+			teamLines[#teamLines + 1] = team.lastText
+		end
+		setInfo(heroInfo, table.concat(teamLines, "\n"))
+
+		local freeIn = freeReadyIn(d)
+		local freeText = freeIn <= 0 and "Free x10 ready" or ("Free x10 in " .. string.format("%d:%02d:%02d", freeIn // 3600, freeIn % 3600 // 60, freeIn % 60))
+		setInfo(summonInfo, string.format(
+			"%s gems  ·  x10 costs %s  ·  keeping %s\n%s  ·  Total summons %s\n%s",
+			shortNumber(d.gems or 0),
+			shortNumber(summonCost(d, 10)),
+			tostring(STATE.keepGems),
+			freeText,
+			tostring(d.rolls or 0),
+			summon.lastText ~= "" and ("Last: " .. summon.lastText) or "No summons this session yet"
+		))
+		local okSpeed, maxSpeed = pcall(Defs.MaxSpeed, d)
+		setInfo(battleInfo, string.format(
+			"Best wave %s  ·  Kills %s\nSpeed x%s (max x%s)  ·  Auto %s",
+			tostring(d.best or 0),
+			shortNumber(d.totalKills or 0),
+			tostring(d.speed or 1),
+			tostring(okSpeed and maxSpeed or "?"),
+			d.auto == true and "on" or "off"
+		))
+	end
+
+	task.spawn(function()
+		while running() and not windowGone do
+			pcall(refresh)
+			setCardTitle(overview, tostring(STATE.status or "Running"))
+			task.wait(1)
+		end
+	end)
+
+	if STATE.hideOnStart == true then
+		-- WindUI opens itself again just after it is made (with an animation),
+		-- so an immediate Close left the menu open. Close it once it settles,
+		-- and only while it is showing, so a close can never flip it open.
+		for _, delay in ipairs({ 0.8, 1.6, 3 }) do
+			task.delay(delay, function()
+				if windowGone or not running() then
+					return
+				end
+				elevate()
+				local frame = Window.UIElements and Window.UIElements.Main
+				if typeof(frame) == "Instance" and frame.Parent and frame:IsA("GuiObject") and frame.Visible then
+					pcall(Window.Close, Window)
+				end
+			end)
+		end
+	end
+end
+
+-- Recommended settings = this hub's own defaults, saved before your settings
+-- load. Your sell/keep, walk speed and look settings are never part of it.
+do
+	local personal = { walkSpeed = true, streamerMode = true, hideOnStart = true, notifications = true, fpsBoost = true, disable3d = true, showFps = true, admin = true }
+	local snapshot = {}
+	for key, value in pairs(STATE) do
+		if type(key) == "string" and type(value) == "boolean" and not personal[key] and string.sub(key, 1, 1) ~= "_" then
+			local lower = string.lower(key)
+			if not string.find(lower, "sell", 1, true) and not string.find(lower, "keep", 1, true) then
+				snapshot[key] = value
+			end
+		end
+	end
+	STATE.recommended = snapshot
+end
+-- New players start with everything off and turn on what they want. Only
+-- toggles you turned on yourself come back the next time you execute.
+local FRESH_KEEP_ON = { notifications = true, notifyNew = true, notifyMutations = true, notifyCatches = true, notifySales = true, notifyProgress = true, hideOnStart = true }
+local FRESH_DEFAULTS = {}
+for flag, key in pairs(FLAG_KEYS) do
+	if type(STATE[key]) == "boolean" and FRESH_DEFAULTS[key] == nil then
+		FRESH_DEFAULTS[key] = STATE[key]
+	end
+end
+local function freshOff()
+	for key in pairs(FRESH_DEFAULTS) do
+		if not FRESH_KEEP_ON[key] then
+			STATE[key] = false
+		end
+	end
+end
+freshOff()
+STATE.recommendedDefaults = FRESH_DEFAULTS
+local function freshIsFile(path)
+	if typeof(isfile) ~= "function" then
+		return false
+	end
+	local ok, exists = pcall(isfile, path)
+	return ok and exists == true
+end
+local freshPath = CONFIG_PATH
+local freshMark = CONFIG_PATH .. ".chosen"
+local freshHadMark = freshIsFile(freshMark)
+loadSaved()
+if not freshHadMark then
+	-- Settings saved before this update hold every toggle the old defaults
+	-- had on, picked or not. A file that still matches them all starts off.
+	local saved
+	if typeof(readfile) == "function" and freshIsFile(freshPath) then
+		local ok, data = pcall(function()
+			return game:GetService("HttpService"):JSONDecode(readfile(freshPath))
+		end)
+		saved = ok and type(data) == "table" and data or nil
+	end
+	local picked = false
+	if saved then
+		for flag, key in pairs(FLAG_KEYS) do
+			if type(saved[flag]) == "boolean" and FRESH_DEFAULTS[key] ~= nil and saved[flag] ~= FRESH_DEFAULTS[key] then
+				picked = true
+			end
+		end
+	end
+	if not picked then
+		freshOff()
+	end
+	pcall(saveConfig)
+	if typeof(writefile) == "function" then
+		pcall(writefile, freshMark, "1")
+	end
+end
+STATE.version = "1.0.0"
+
+if running() then
+	elevate()
+	local ok, err = xpcall(installHub, debug.traceback)
+	if not ok then
+		warn("[Zinoos hub] " .. tostring(err))
+	end
+end
+
+-- Summons, levels and the team.
+task.spawn(function()
+	elevate()
+	task.wait(2)
+	while running() do
+		for _, step in ipairs({ stepBattle, stepClaims, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam }) do
+			local ok, err = pcall(step)
+			if not ok then
+				STATE.lastError = tostring(err)
+			end
+			elevate()
+		end
+		STATE.status = (STATE.autoSummon or STATE.autoLevel or STATE.autoTeam or STATE.autoClaim or STATE.autoFreeSummon) and "Running" or "Idle (turn features on)"
+		task.wait(0.5)
+	end
+end)
+
+task.spawn(function()
+	elevate()
+	while running() do
+		pcall(hidePausePopup)
+		task.wait(1)
+	end
+end)
+
+pcall(STATE.apply3d)
+pcall(STATE.applyFpsBoost)
+
+task.spawn(function()
+	while running() do
+		task.wait(90)
+		pulseAntiAfk()
+	end
+end)
