@@ -1334,7 +1334,10 @@ local modes = {
 	since = 0,
 	nextAt = 0,
 	storyFails = {},
+	-- Every loss on a new stage, kept across pauses: [diff:stage] = { fails, power, at }
+	stageTries = {},
 	replayBlock = {},
+	raidDiffBlock = {},
 	storyPauseUntil = 0,
 	raidPauseUntil = 0,
 	rushPauseUntil = 0,
@@ -1387,11 +1390,18 @@ local function onBattleEvent(name, payload)
 		if payload.win == true then
 			modes.stories += 1
 			modes.storyFails[key] = nil
+			modes.stageTries[key] = nil
 			modes.lastText = string.format("Story stage %d won (%s stars, +%s gems)", stage, tostring(payload.stars or "?"), tostring(payload.gems or 0))
 			modes.nextAt = os.clock() + 2
 		else
 			modes.storyLosses += 1
 			modes.storyFails[key] = (modes.storyFails[key] or 0) + 1
+			local tries = modes.stageTries[key] or { fails = 0 }
+			tries.fails += 1
+			local dNow = data()
+			tries.power = dNow and (STATE.runTeamPower and STATE.runTeamPower(dNow) or teamPowerNow(dNow)) or 0
+			tries.at = os.clock()
+			modes.stageTries[key] = tries
 			modes.lastText = string.format("Story stage %d lost", stage)
 			if modes.storyFails[key] >= 2 then
 				-- Lost it twice: farm waves for a while and get stronger first.
@@ -1412,8 +1422,16 @@ local function onBattleEvent(name, payload)
 			modes.nextAt = os.clock() + 3
 		else
 			modes.raidLosses += 1
-			modes.raidPauseUntil = os.clock() + 1200
-			modes.lastText = "Raid lost, trying again in 20 min"
+			local lostIndex = modes.raidDiffIndex
+			if STATE.raidDiff == "Auto" and lostIndex and lostIndex > 1 then
+				-- Lost on a harder difficulty: keep raiding one step easier for an hour.
+				modes.raidDiffBlock[lostIndex] = os.clock() + 3600
+				local def = Raid and Raid.Diffs and Raid.Diffs[lostIndex]
+				modes.lastText = "Raid lost on " .. tostring(def and def.name or "that difficulty") .. ", playing easier raids for 1 h"
+			else
+				modes.raidPauseUntil = os.clock() + 1200
+				modes.lastText = "Raid lost, trying again in 20 min"
+			end
 			modes.nextAt = os.clock() + 4
 		end
 		noteActivity(modes.lastText)
@@ -1504,7 +1522,8 @@ local function raidBossKey()
 end
 
 -- The hardest raid difficulty your team clearly beats (1.5x its power target:
--- a team right at the target still loses).
+-- a team right at the target still loses; Nightmare at 1.25x lost too). A loss
+-- on a harder difficulty drops back to the easier raid for an hour.
 local function raidDiff(d)
 	local diffs = Raid and Raid.Diffs or {}
 	local power = STATE.runTeamPower and STATE.runTeamPower(d) or teamPowerNow(d)
@@ -1517,7 +1536,7 @@ local function raidDiff(d)
 	end
 	local pick, pickDiff
 	for index, diff in ipairs(diffs) do
-		if power >= (tonumber(diff.rec) or math.huge) * 1.5 then
+		if power >= (tonumber(diff.rec) or math.huge) * 1.5 and os.clock() >= (modes.raidDiffBlock[index] or 0) then
 			pick, pickDiff = index, diff
 		end
 	end
@@ -1659,6 +1678,7 @@ local function tryRaid(d)
 	if type(started) == "table" and started.ok then
 		local def = Raid.Bosses and Raid.Bosses[boss]
 		modes.busy, modes.since = "Raid", os.clock()
+		modes.raidDiffIndex = diffIndex
 		noteActivity("Started a raid: " .. tostring(def and def.name or boss) .. " (" .. tostring(diff.name) .. ")")
 		return true
 	end
@@ -1727,6 +1747,14 @@ local function tryStory(d)
 		if okRec and tonumber(rec) and power < tonumber(rec) and tryStarReplay(d) then
 			return true
 		end
+		-- Lost this stage 4+ times: don't keep throwing the team at it. Try
+		-- again once the team is 3% stronger than at the last loss, or after an hour.
+		local tries = modes.stageTries[tostring(diff) .. ":" .. tostring(stage)]
+		if tries and tries.fails >= 4 and power < (tries.power or 0) * 1.03 and os.clock() < (tries.at or 0) + 3600 then
+			modes.storyWait = { stage = stage, fails = tries.fails, need = (tries.power or 0) * 1.03, untilAt = (tries.at or 0) + 3600 }
+			return tryStarReplay(d)
+		end
+		modes.storyWait = nil
 	end
 	pcall(STATE.prepareRunTeam)
 	local reply = invoke("Story", "start", stage, diff)
@@ -4230,7 +4258,10 @@ local function installHub()
 			local raidIndex, raidDef = STATE.raidDiffNow()
 			local rows = {
 				modes.busy and ("Now playing: " .. modes.busy) or "Now: infinite waves",
-				string.format("Story: next stage %s%s%s", tostring(okStory and stage or "?"), diffDef and diff > 1 and (" (" .. tostring(diffDef.name) .. ")") or "", wait(modes.storyPauseUntil)),
+				string.format("Story: next stage %s%s%s", tostring(okStory and stage or "?"), diffDef and diff > 1 and (" (" .. tostring(diffDef.name) .. ")") or "",
+					modes.storyWait and modes.storyWait.stage == stage and os.clock() < modes.storyWait.untilAt
+						and string.format(" (lost %dx, waiting for %s power or %d min)", modes.storyWait.fails, shortNumber(modes.storyWait.need), math.max(1, math.ceil((modes.storyWait.untilAt - os.clock()) / 60)))
+						or wait(modes.storyPauseUntil)),
 				raidIndex and ("Raids: " .. tostring(raidDef.name) .. " is beatable" .. wait(modes.raidPauseUntil))
 					or string.format("Raids: team needs %s power for Normal (has %s)", shortNumber((tonumber(Raid and Raid.Diffs and Raid.Diffs[1] and Raid.Diffs[1].rec) or 0) * 1.5), shortNumber(power)),
 				STATE.rushRec() < math.huge and power < STATE.rushRec()
@@ -4377,7 +4408,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.0"
+STATE.version = "1.6.1"
 
 if running() then
 	elevate()
