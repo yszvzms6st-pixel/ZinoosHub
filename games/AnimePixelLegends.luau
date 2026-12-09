@@ -418,8 +418,18 @@ local function teamPower(d, team)
 	return ok and tonumber(power) or 0
 end
 
+-- Gear stays on a hero when it leaves the team and Auto Equip moves it to
+-- whoever needs it, so picking heroes compares them WITHOUT gear. Otherwise a
+-- benched hero (say a new Mythic) never looks better than a team hero that
+-- is wearing all the +10 gear.
+local function rankPower(d, team)
+	local proxy = setmetatable({ team = team, equip = {} }, { __index = d })
+	local ok, power = pcall(Meta.TeamPower, proxy)
+	return ok and tonumber(power) or 0
+end
+
 local function soloPower(d, key)
-	return teamPower(d, { key })
+	return rankPower(d, { key })
 end
 
 local function teamSize()
@@ -451,7 +461,7 @@ local function heroPotential(d, key)
 	lv[key] = maxLevelOf(d, key)
 	evo[key] = true
 	owned[key] = tonumber(owned[key]) or 0
-	local proxy = setmetatable({ team = { key }, lv = lv, evo = evo, owned = owned }, { __index = d })
+	local proxy = setmetatable({ team = { key }, lv = lv, evo = evo, owned = owned, equip = {} }, { __index = d })
 	local ok, power = pcall(Meta.TeamPower, proxy)
 	return ok and tonumber(power) or 0
 end
@@ -512,11 +522,30 @@ local function pickTrainee(d)
 	end
 	if best then
 		train.key, train.potential = best, bestPotential
-		train.text = string.format("Training %s: %s power when maxed (beats %s at %s)", heroName(best, d), shortNumber(bestPotential), heroName(weakest, d), shortNumber(weakPower))
+		train.text = string.format("Training %s: %s power when maxed (beats %s at %s, both without gear)", heroName(best, d), shortNumber(bestPotential), heroName(weakest, d), shortNumber(weakPower))
 	else
 		train.text = "No benched hero can beat your weakest team hero yet"
 	end
 	return best
+end
+-- Ore the hub should keep for a medal the trainee/team still needs (Reforge
+-- spends ore only above this).
+STATE.medalOreNeeded = function(d)
+	local keys = table.clone(d.team or {})
+	if STATE.autoAwaken == true and STATE.autoTrain == true and train.key then
+		table.insert(keys, train.key)
+	end
+	local need = 0
+	for _, key in ipairs(keys) do
+		local okCost, cost = pcall(Defs.MedalCraftCost, key)
+		cost = okCost and tonumber(cost) or nil
+		local awakened = type(d.evo) == "table" and d.evo[key] == true
+		local hasMedal = type(d.medals) == "table" and (tonumber(d.medals[key]) or 0) > 0
+		if STATE.autoAwaken == true and cost and d.owned[key] ~= nil and not awakened and not hasMedal then
+			need += cost
+		end
+	end
+	return need
 end
 STATE.pickTrainee = function()
 	local d = data()
@@ -895,6 +924,23 @@ local function stepAwaken()
 		if type(d.evo) == "table" and d.evo[key] == true then
 			ok = false
 		end
+		-- Mythics awaken with their own medal. Standard-banner ones craft it
+		-- with ore (650), so that comes first once the ore is there.
+		local okCost, medalCost = pcall(Defs.MedalCraftCost, key)
+		medalCost = okCost and tonumber(medalCost) or nil
+		if ok and medalCost and not (type(d.medals) == "table" and (tonumber(d.medals[key]) or 0) > 0) and (tonumber(d.ore) or 0) >= medalCost then
+			local reply = invoke("Evolve", key, "craftmedal")
+			if type(reply) == "table" and reply.ok then
+				d.medals = type(d.medals) == "table" and d.medals or {}
+				d.medals[key] = (tonumber(d.medals[key]) or 0) + 1
+				d.ore = (tonumber(d.ore) or 0) - medalCost
+				noteActivity("Crafted " .. heroName(key, d) .. "'s awakening medal (" .. medalCost .. " ore)")
+			else
+				awaken.nextAt = os.clock() + 60
+				noteActivity("Medal craft refused: " .. tostring(type(reply) == "table" and reply.msg or reply))
+			end
+			return
+		end
 		if ok and type(needs) == "table" and #needs > 0 then
 			local ready = true
 			for _, need in ipairs(needs) do
@@ -936,7 +982,7 @@ local function bestTeam(d)
 	for index = 1, size do
 		pick[index] = owned[index].key
 	end
-	local best = teamPower(d, pick)
+	local best = rankPower(d, pick)
 	local pool = math.min(#owned, size + 10)
 	for _ = 1, 3 do
 		local improved = false
@@ -946,7 +992,7 @@ local function bestTeam(d)
 				if not table.find(pick, key) then
 					local try = table.clone(pick)
 					try[slot] = key
-					local power = teamPower(d, try)
+					local power = rankPower(d, try)
 					if power > best then
 						best, pick, improved = power, try, true
 					end
@@ -1052,7 +1098,7 @@ local function roleTeam(d, forRun)
 		end
 		return team
 	end
-	local best = teamPower(d, compose(damage))
+	local best = rankPower(d, compose(damage))
 	local poolSize = math.min(#pool, need + 8)
 	for _ = 1, 2 do
 		local improved = false
@@ -1062,7 +1108,7 @@ local function roleTeam(d, forRun)
 				if not table.find(damage, key) then
 					local try = table.clone(damage)
 					try[slot] = key
-					local power = teamPower(d, compose(try))
+					local power = rankPower(d, compose(try))
 					if power > best then
 						best, damage, improved = power, try, true
 					end
@@ -1083,7 +1129,7 @@ local function roleTeam(d, forRun)
 	end)
 	local team = compose(damage)
 	if forRun then
-		return team, teamPower(d, team)
+		return team, rankPower(d, team)
 	end
 	local notes = {}
 	if healer then
@@ -1098,7 +1144,7 @@ local function roleTeam(d, forRun)
 		table.insert(notes, "story, raids and boss rush use your ready heroes instead")
 	end
 	roleCache.text = table.concat(notes, " · ")
-	return team, teamPower(d, team)
+	return team, rankPower(d, team)
 end
 STATE.roleState = roleCache
 
@@ -1144,6 +1190,9 @@ STATE.prepareRunTeam = function()
 	if fire("SetTeam", pick) then
 		d.team = table.clone(pick)
 		task.wait(0.6)
+		if STATE.equipBestGear then
+			pcall(STATE.equipBestGear)
+		end
 	end
 end
 
@@ -1188,7 +1237,8 @@ local function stepTeam(force)
 		return
 	end
 	local current = d.team or {}
-	local now = teamPower(d, current)
+	local now = rankPower(d, current)
+	local shown = teamPower(d, current)
 	local roleMode = STATE.teamStyle ~= "Max Power"
 	local pick, power = pickTeam(d)
 	local same = sameTeam(pick, current)
@@ -1202,8 +1252,8 @@ local function stepTeam(force)
 		end
 	end
 	if #pick == 0 or same then
-		team.lastText = roleMode and ("Team is set: tank front, damage, healer back (" .. shortNumber(now) .. " power)")
-			or ("Your team is already the strongest (" .. shortNumber(now) .. " power)")
+		team.lastText = roleMode and ("Team is set: tank front, damage, healer back (" .. shortNumber(shown) .. " power)")
+			or ("Your team is already the strongest (" .. shortNumber(shown) .. " power)")
 		return
 	end
 	if not force and roleMode and power < now * 1.03 then
@@ -1217,7 +1267,7 @@ local function stepTeam(force)
 			end
 		end
 		if rolesMatch then
-			team.lastText = "Team is set: tank front, damage, healer back (" .. shortNumber(now) .. " power)"
+			team.lastText = "Team is set: tank front, damage, healer back (" .. shortNumber(shown) .. " power)"
 			return
 		end
 	end
@@ -1232,11 +1282,11 @@ local function stepTeam(force)
 		for _, key in ipairs(pick) do
 			table.insert(names, heroName(key, d))
 		end
-		team.lastText = "Team set: " .. table.concat(names, ", ") .. " (" .. shortNumber(now) .. " → " .. shortNumber(power) .. ")"
-		if roleMode then
-			notify("Team set", table.concat(names, ", "))
-		else
-			notify("Stronger team set", shortNumber(now) .. " → " .. shortNumber(power) .. " power")
+		team.lastText = "Team set: " .. table.concat(names, ", ") .. " (gear moves over next)"
+		notify(roleMode and "Team set" or "Stronger team set", table.concat(names, ", "))
+		if STATE.equipBestGear then
+			task.wait(0.6)
+			pcall(STATE.equipBestGear)
 		end
 		noteActivity(team.lastText)
 	end
@@ -2521,6 +2571,37 @@ local function bestGear(d)
 	return moves
 end
 
+-- Puts the best gear on the current team right away (used after a team
+-- change, so a hero that just joined doesn't play a run without gear).
+STATE.equipBestGear = function()
+	local d = data()
+	if not d or STATE.autoGear ~= true or type(d.gear) ~= "table" then
+		return 0
+	end
+	local count = 0
+	for _, move in ipairs(bestGear(d)) do
+		local reply = invoke("Gear", "equip", move.hero, move.slot, move.id)
+		if type(reply) == "table" and reply.ok then
+			for _, slots in pairs(d.equip or {}) do
+				for slot, id in pairs(slots) do
+					if id == move.id then
+						slots[slot] = ""
+					end
+				end
+			end
+			d.equip = d.equip or {}
+			d.equip[move.hero] = d.equip[move.hero] or {}
+			d.equip[move.hero][move.slot] = move.id
+			gear.equipped += 1
+			count += 1
+		else
+			break
+		end
+		task.wait(0.3)
+	end
+	return count
+end
+
 local function stepGear()
 	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoCraft ~= true and STATE.autoCraftMythic ~= true and STATE.autoLimitBreak ~= true and STATE.autoReforge ~= true and STATE.autoSalvageLegendary ~= true then
 		return
@@ -2635,13 +2716,13 @@ local function stepGear()
 		cost = okCost and type(cost) == "table" and tonumber(cost.ore) or math.huge
 		if not pick or pickGain < 40 then
 			gear.reforgeAt = os.clock() + 600
-		elseif (tonumber(d.ore) or 0) < cost then
+		elseif (tonumber(d.ore) or 0) - (STATE.medalOreNeeded and STATE.medalOreNeeded(d) or 0) < cost then
 			gear.reforgeAt = os.clock() + 300
 		else
 			local piece = d.gear[pick]
 			local before = powerWith(nil)
 			for _ = 1, 6 do
-				if (tonumber(d.ore) or 0) < cost or not running() then
+				if (tonumber(d.ore) or 0) - (STATE.medalOreNeeded and STATE.medalOreNeeded(d) or 0) < cost or not running() then
 					break
 				end
 				local reply = invoke("Gear", "reforge", pick)
@@ -2770,7 +2851,11 @@ local function stepGear()
 		-- still need for Limit Break to +10, and takes from the biggest piles
 		-- first until the bag is back to 75.
 		count = gearCount(d)
-		if STATE.autoSalvageLegendary == true and count >= cap - 10 then
+		-- Also when a Mythic's awakening medal is short on ore: just enough
+		-- spares to cover it.
+		local orePer = tonumber(type(Meta.OrePerSalvage) == "table" and Meta.OrePerSalvage[4]) or 25
+		local medalShort = (STATE.medalOreNeeded and STATE.medalOreNeeded(d) or 0) - (tonumber(d.ore) or 0)
+		if STATE.autoSalvageLegendary == true and (count >= cap - 10 or medalShort > 0) then
 			local worn = wornSet(d)
 			local breakMax = tonumber(Meta.GearBreakMax) or 10
 			local keep, spare = {}, {}
@@ -2789,12 +2874,12 @@ local function stepGear()
 			local piles = {}
 			for kind, ids in pairs(spare) do
 				table.sort(ids)
-				local extra = #ids - 2 - (keep[kind] or 0)
+				local extra = #ids - ((medalShort > 0 and count < cap - 10) and 1 or 2) - (keep[kind] or 0)
 				if extra > 0 then
 					table.insert(piles, { ids = ids, extra = extra })
 				end
 			end
-			local need = count - (cap - 25)
+			local need = math.max(count - (cap - 25), medalShort > 0 and math.ceil(medalShort / orePer) or 0)
 			local list = {}
 			while #list < need do
 				table.sort(piles, function(a, b)
@@ -2814,7 +2899,8 @@ local function stepGear()
 						d.gear[id] = nil
 					end
 					gear.salvaged += #list
-					noteActivity("Bag was full: salvaged " .. #list .. " spare Legendary gear for ore")
+					d.ore = (tonumber(d.ore) or 0) + #list * orePer
+					noteActivity((medalShort > 0 and count < cap - 10 and "Salvaged " .. #list .. " spare Legendary gear for a Mythic's awakening medal" or "Bag was full: salvaged " .. #list .. " spare Legendary gear for ore"))
 				else
 					noteActivity("Legendary salvage refused: " .. replyText(reply))
 				end
@@ -4261,7 +4347,7 @@ local function installHub()
 		toggle(gearBox, "Salvage Epics When Bag Is Full", "autoSalvageEpic", "When the bag hits 90/100, turns Epic gear you don't wear into ore (spare copies first) until it's back to 75, so Legendary drops and crafts aren't lost. Worn, locked and upgraded gear and Legendary and up are never touched")
 		toggle(gearBox, "Auto Craft Legendary Gear", "autoCraft", "Crafts a Legendary as soon as a story map has 150 fragments (fragments are all it costs). Picks the one you own the fewest of")
 		toggle(gearBox, "Auto Craft Mythic Hero", "autoCraftMythic", "With 10 Mythic tokens (from extra copies of a +5 Mythic, or trades) crafts the Mythic that's strongest when maxed at the Blacksmith")
-		toggle(gearBox, "Salvage Spare Legendaries When Bag Is Full", "autoSalvageLegendary", "Still full after the Epics? Turns Legendaries you have piles of into ore (25 each) until the bag is back to 75. Always keeps 2 of every piece plus the copies your worn gear still needs for Limit Break. Worn, locked and upgraded gear is never touched")
+		toggle(gearBox, "Salvage Spare Legendaries When Bag Is Full", "autoSalvageLegendary", "Still full after the Epics? Turns Legendaries you have piles of into ore (25 each) until the bag is back to 75, and when a Mythic you're training needs ore for its awakening medal, just enough of them to pay for it (keeping 1 of each then). Always keeps 2 of every piece plus the copies your worn gear still needs for Limit Break. Worn, locked and upgraded gear is never touched")
 		toggle(gearBox, "Auto Limit Break Worn Gear", "autoLimitBreak", "Takes gear your team wears past +5 (up to +10) by using up a spare copy of the same piece, the game's Limit Break. Costs no gems or ore. Only copies nobody wears and that aren't locked are used, weakest copy first")
 		toggle(gearBox, "Auto Reforge Worn Gear", "autoReforge", "Uses ORE to reroll the stats on gear your team wears (the Blacksmith's Reforge). A new roll is only taken if it raises team power, otherwise the old one stays. Works on the piece with the most to gain first. Costs no gems")
 		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades the gear your team wears (lowest first). This costs GEMS and keeps the Keep Gems amount from the Summon tab")
@@ -4673,7 +4759,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.8.1"
+STATE.version = "1.9.0"
 
 if running() then
 	elevate()
