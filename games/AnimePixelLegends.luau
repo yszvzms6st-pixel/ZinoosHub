@@ -80,6 +80,8 @@ local STATE = {
 	autoCraftMythic = true,
 	autoSalvage = true,
 	autoSalvageEpic = true,
+	autoSalvageLegendary = true,
+	autoReforge = true,
 	autoLimitBreak = true,
 	autoUpgradeGear = false,
 	antiAfk = true,
@@ -169,6 +171,8 @@ local FLAG_KEYS = {
 	AutoCraftMythic = "autoCraftMythic",
 	AutoSalvage = "autoSalvage",
 	AutoSalvageEpic = "autoSalvageEpic",
+	AutoSalvageLegendary = "autoSalvageLegendary",
+	AutoReforge = "autoReforge",
 	AutoLimitBreak = "autoLimitBreak",
 	AutoUpgradeGear = "autoUpgradeGear",
 	AntiAfk = "antiAfk",
@@ -2460,7 +2464,7 @@ local function bestGear(d)
 end
 
 local function stepGear()
-	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoCraft ~= true and STATE.autoCraftMythic ~= true and STATE.autoLimitBreak ~= true then
+	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoCraft ~= true and STATE.autoCraftMythic ~= true and STATE.autoLimitBreak ~= true and STATE.autoReforge ~= true and STATE.autoSalvageLegendary ~= true then
 		return
 	end
 	local d = data()
@@ -2502,6 +2506,111 @@ local function stepGear()
 			else
 				gear.breakAt = os.clock() + 120
 				noteActivity("Limit Break refused: " .. replyText(reply))
+			end
+		end
+	end
+	-- Reforge: rerolls a worn piece's stats for ore (Legendary 50, Epic 15).
+	-- Each new roll is only taken if it raises team power, otherwise the old
+	-- roll is kept. It works on the worn piece with the most power to gain
+	-- from a tier S roll, and stops when no piece has much left to gain.
+	if STATE.autoReforge == true and os.clock() >= (gear.reforgeAt or 0) then
+		gear.reforgeAt = os.clock() + 3
+		local Equip = gameModule(Shared, "Equip")
+		local function powerWith(id, stats)
+			local copy = {}
+			for key, piece in pairs(d.gear) do
+				copy[key] = piece
+			end
+			if id and copy[id] then
+				local piece = table.clone(copy[id])
+				piece.s = stats
+				copy[id] = piece
+			end
+			local ok, power = pcall(Meta.TeamPower, setmetatable({ gear = copy }, { __index = d }))
+			return ok and tonumber(power) or 0
+		end
+		local function rollAt(piece, quality)
+			local stats = {}
+			for stat, value in pairs(piece.s or {}) do
+				local okRange, low, high = pcall(Equip.Range, piece.t, stat)
+				if okRange and type(low) == "number" and type(high) == "number" then
+					stats[stat] = low + quality * (high - low)
+				else
+					stats[stat] = value
+				end
+			end
+			return stats
+		end
+		local function settle(id, stats)
+			local piece = d.gear[id]
+			if not piece then
+				return invoke("Gear", "keep"), false
+			end
+			if powerWith(id, stats) > powerWith(nil) + 0.5 then
+				local reply = invoke("Gear", "take")
+				if type(reply) == "table" and reply.ok then
+					piece.s = stats
+					return reply, true
+				end
+				return reply, false
+			end
+			return invoke("Gear", "keep"), false
+		end
+		if Equip and type(d.smithPending) == "table" and type(d.smithPending.s) == "table" then
+			settle(d.smithPending.id, d.smithPending.s)
+			d.smithPending = nil
+		end
+		local base = Equip and powerWith(nil) or 0
+		local pick, pickGain = nil, 0
+		for _, key in ipairs(Equip and d.team or {}) do
+			for _, id in pairs(type(d.equip) == "table" and d.equip[key] or {}) do
+				local piece = d.gear[id]
+				if piece and type(piece.s) == "table" then
+					local gain = powerWith(id, rollAt(piece, 0.9)) - base
+					if gain > pickGain then
+						pick, pickGain = id, gain
+					end
+				end
+			end
+		end
+		local okCost, cost = pcall(Meta.ReforgeCostOf, pick and d.gear[pick])
+		cost = okCost and type(cost) == "table" and tonumber(cost.ore) or math.huge
+		if not pick or pickGain < 40 then
+			gear.reforgeAt = os.clock() + 600
+		elseif (tonumber(d.ore) or 0) < cost then
+			gear.reforgeAt = os.clock() + 300
+		else
+			local piece = d.gear[pick]
+			local before = powerWith(nil)
+			for _ = 1, 6 do
+				if (tonumber(d.ore) or 0) < cost or not running() then
+					break
+				end
+				local reply = invoke("Gear", "reforge", pick)
+				local stats = type(reply) == "table" and reply.ok and type(reply.extra) == "table" and reply.extra.s
+				if type(stats) ~= "table" then
+					gear.reforgeAt = os.clock() + 120
+					noteActivity("Reforge refused: " .. replyText(reply))
+					break
+				end
+				d.ore = (tonumber(d.ore) or 0) - cost
+				gear.reforges = (gear.reforges or 0) + 1
+				local settled, took = settle(pick, stats)
+				if type(settled) ~= "table" or not settled.ok then
+					gear.reforgeAt = os.clock() + 120
+					noteActivity("Reforge keep/take refused: " .. replyText(settled))
+					break
+				end
+				if took then
+					gear.reforgeKept = (gear.reforgeKept or 0) + 1
+				end
+				task.wait(0.25)
+			end
+			local gained = powerWith(nil) - before
+			if gained >= 1 then
+				local def = Equip.Defs and Equip.Defs[piece.t]
+				local okGrade, grade = pcall(Equip.Grade, piece)
+				noteActivity("Reforged " .. tostring(def and def.name or "gear") .. ": +" .. shortNumber(gained) .. " power" .. (okGrade and type(grade) == "table" and (" (tier " .. tostring(grade.id) .. ")") or ""))
 			end
 		end
 	end
@@ -2595,6 +2704,61 @@ local function stepGear()
 					noteActivity("Bag was full: salvaged " .. #list .. " unworn Epic gear for ore")
 				else
 					noteActivity("Epic salvage refused: " .. replyText(reply))
+				end
+			end
+		end
+		-- Still full after that: Legendaries you have piles of go to ore (25
+		-- each). Per piece it keeps 2 copies plus whatever the worn copies
+		-- still need for Limit Break to +10, and takes from the biggest piles
+		-- first until the bag is back to 75.
+		count = gearCount(d)
+		if STATE.autoSalvageLegendary == true and count >= cap - 10 then
+			local worn = wornSet(d)
+			local breakMax = tonumber(Meta.GearBreakMax) or 10
+			local keep, spare = {}, {}
+			for id in pairs(worn) do
+				local piece = d.gear[id]
+				if piece then
+					keep[piece.t] = (keep[piece.t] or 0) + math.max(0, breakMax - math.max(tonumber(piece.l) or 0, tonumber(Meta.GearMaxLevel) or 5))
+				end
+			end
+			for id, piece in pairs(d.gear) do
+				if tonumber(piece.r) == 4 and not worn[id] and not piece.lk and (tonumber(piece.l) or 0) == 0 and not (type(d.smithPending) == "table" and d.smithPending.id == id) then
+					spare[piece.t] = spare[piece.t] or {}
+					table.insert(spare[piece.t], id)
+				end
+			end
+			local piles = {}
+			for kind, ids in pairs(spare) do
+				table.sort(ids)
+				local extra = #ids - 2 - (keep[kind] or 0)
+				if extra > 0 then
+					table.insert(piles, { ids = ids, extra = extra })
+				end
+			end
+			local need = count - (cap - 25)
+			local list = {}
+			while #list < need do
+				table.sort(piles, function(a, b)
+					return a.extra > b.extra
+				end)
+				local top = piles[1]
+				if not top or top.extra <= 0 then
+					break
+				end
+				table.insert(list, table.remove(top.ids))
+				top.extra -= 1
+			end
+			if #list > 0 then
+				local reply = invoke("Gear", "salvagemany", list)
+				if type(reply) == "table" and reply.ok then
+					for _, id in ipairs(list) do
+						d.gear[id] = nil
+					end
+					gear.salvaged += #list
+					noteActivity("Bag was full: salvaged " .. #list .. " spare Legendary gear for ore")
+				else
+					noteActivity("Legendary salvage refused: " .. replyText(reply))
 				end
 			end
 		end
@@ -4039,7 +4203,9 @@ local function installHub()
 		toggle(gearBox, "Salvage Epics When Bag Is Full", "autoSalvageEpic", "When the bag hits 90/100, turns Epic gear you don't wear into ore (spare copies first) until it's back to 75, so Legendary drops and crafts aren't lost. Worn, locked and upgraded gear and Legendary and up are never touched")
 		toggle(gearBox, "Auto Craft Legendary Gear", "autoCraft", "Crafts a Legendary as soon as a story map has 150 fragments (fragments are all it costs). Picks the one you own the fewest of")
 		toggle(gearBox, "Auto Craft Mythic Hero", "autoCraftMythic", "With 10 Mythic tokens (from extra copies of a +5 Mythic, or trades) crafts the Mythic that's strongest when maxed at the Blacksmith")
+		toggle(gearBox, "Salvage Spare Legendaries When Bag Is Full", "autoSalvageLegendary", "Still full after the Epics? Turns Legendaries you have piles of into ore (25 each) until the bag is back to 75. Always keeps 2 of every piece plus the copies your worn gear still needs for Limit Break. Worn, locked and upgraded gear is never touched")
 		toggle(gearBox, "Auto Limit Break Worn Gear", "autoLimitBreak", "Takes gear your team wears past +5 (up to +10) by using up a spare copy of the same piece, the game's Limit Break. Costs no gems or ore. Only copies nobody wears and that aren't locked are used, weakest copy first")
+		toggle(gearBox, "Auto Reforge Worn Gear", "autoReforge", "Uses ORE to reroll the stats on gear your team wears (the Blacksmith's Reforge). A new roll is only taken if it raises team power, otherwise the old one stays. Works on the piece with the most to gain first. Costs no gems")
 		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades the gear your team wears (lowest first). This costs GEMS and keeps the Keep Gems amount from the Summon tab")
 
 		local crestBox = section(extrasTab, "Crests", "shield")
@@ -4334,7 +4500,7 @@ local function installHub()
 					local sk = STATE.skinState or { opened = 0, worn = 0 }
 					return string.format("Pet skin: %s · %s capsule tokens · opened %d", def and (def.name .. " (+" .. math.floor((Pets.SkinBoostOf(skinKey) or 0) * 100 + 0.5) .. "% HP/ATK)") or "none on your active pet", shortNumber(d.capSpins or 0), sk.opened)
 				end)(),
-				string.format("Gear: %d/%s in bag · put on %d, crafted %d, salvaged %d, upgraded %d, limit broke %d", STATE.gearCount(), tostring(Meta.GearCap or 100), gear.equipped, gear.crafted or 0, gear.salvaged, gear.upgrades, gear.breaks or 0),
+				string.format("Gear: %d/%s in bag · put on %d, crafted %d, salvaged %d, upgraded %d, limit broke %d, reforged %d (better %d)", STATE.gearCount(), tostring(Meta.GearCap or 100), gear.equipped, gear.crafted or 0, gear.salvaged, gear.upgrades, gear.breaks or 0, gear.reforges or 0, gear.reforgeKept or 0),
 				string.format("Crests: %s tokens · %d/%d team heroes have one · rolled %d, upgraded %d", shortNumber(d.crestTokens or 0), crestsDone, #(d.team or {}), crest.rolls, crest.upgrades),
 				mealId and string.format("Ramen: %s for %d:%02d more · ate %d", mealName(mealId), mealLeftSec // 60, mealLeftSec % 60, ramen.eaten) or ("Ramen: no meal buff · ate " .. ramen.eaten),
 				"Tavern: " .. ((d.guild or "") == "" and "join a guild to use the tavern board" or (tavern.lastText ~= "" and tavern.lastText or ("sent " .. tavern.sent .. ", collected " .. tavern.collected))),
@@ -4449,7 +4615,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.7.0"
+STATE.version = "1.8.0"
 
 if running() then
 	elevate()
