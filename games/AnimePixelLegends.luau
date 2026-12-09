@@ -80,6 +80,7 @@ local STATE = {
 	autoCraftMythic = true,
 	autoSalvage = true,
 	autoSalvageEpic = true,
+	autoLimitBreak = true,
 	autoUpgradeGear = false,
 	antiAfk = true,
 	autoReconnect = false,
@@ -168,6 +169,7 @@ local FLAG_KEYS = {
 	AutoCraftMythic = "autoCraftMythic",
 	AutoSalvage = "autoSalvage",
 	AutoSalvageEpic = "autoSalvageEpic",
+	AutoLimitBreak = "autoLimitBreak",
 	AutoUpgradeGear = "autoUpgradeGear",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
@@ -2458,12 +2460,50 @@ local function bestGear(d)
 end
 
 local function stepGear()
-	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoCraft ~= true and STATE.autoCraftMythic ~= true then
+	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoCraft ~= true and STATE.autoCraftMythic ~= true and STATE.autoLimitBreak ~= true then
 		return
 	end
 	local d = data()
 	if not d or type(d.gear) ~= "table" then
 		return
+	end
+	-- Limit Break: a worn piece at +5..+9 goes up one level for a spare copy of
+	-- the same piece (no gems or ore). Meta.BreakDupes lists copies nobody wears
+	-- and that aren't locked, weakest first. Lowest worn piece goes first.
+	if STATE.autoLimitBreak == true and os.clock() >= (gear.breakAt or 0) then
+		gear.breakAt = os.clock() + 30
+		local pick, pickPiece, pickCopies
+		for _, key in ipairs(d.team or {}) do
+			for _, id in pairs(type(d.equip) == "table" and d.equip[key] or {}) do
+				local piece = d.gear[id]
+				local okNeed, need = pcall(Meta.BreakNeed, piece)
+				need = okNeed and tonumber(need) or nil
+				if piece and need and (not pickPiece or (tonumber(piece.l) or 0) < (tonumber(pickPiece.l) or 0)) then
+					local okCost, cost = pcall(Meta.BreakCost, piece)
+					local okDupes, dupes = pcall(Meta.BreakDupes, d, id)
+					if okCost and (tonumber(cost) or 0) == 0 and okDupes and type(dupes) == "table" and #dupes >= need then
+						pick, pickPiece, pickCopies = id, piece, table.move(dupes, 1, need, 1, {})
+					end
+				end
+			end
+		end
+		if pick then
+			local reply = invoke("Gear", "limit", pick, pickCopies)
+			if type(reply) == "table" and reply.ok then
+				for _, id in ipairs(pickCopies) do
+					d.gear[id] = nil
+				end
+				pickPiece.l = type(reply.extra) == "table" and tonumber(reply.extra.l) or (tonumber(pickPiece.l) or 0) + 1
+				gear.breaks = (gear.breaks or 0) + 1
+				local Equip = gameModule(Shared, "Equip")
+				local def = Equip and Equip.Defs and Equip.Defs[pickPiece.t]
+				noteActivity("Limit Break: " .. tostring(def and def.name or "gear") .. " is now +" .. tostring(pickPiece.l))
+				gear.breakAt = os.clock() + 1.5
+			else
+				gear.breakAt = os.clock() + 120
+				noteActivity("Limit Break refused: " .. replyText(reply))
+			end
+		end
 	end
 	if os.clock() >= gear.nextAt then
 		gear.nextAt = os.clock() + 60
@@ -3999,6 +4039,7 @@ local function installHub()
 		toggle(gearBox, "Salvage Epics When Bag Is Full", "autoSalvageEpic", "When the bag hits 90/100, turns Epic gear you don't wear into ore (spare copies first) until it's back to 75, so Legendary drops and crafts aren't lost. Worn, locked and upgraded gear and Legendary and up are never touched")
 		toggle(gearBox, "Auto Craft Legendary Gear", "autoCraft", "Crafts a Legendary as soon as a story map has 150 fragments (fragments are all it costs). Picks the one you own the fewest of")
 		toggle(gearBox, "Auto Craft Mythic Hero", "autoCraftMythic", "With 10 Mythic tokens (from extra copies of a +5 Mythic, or trades) crafts the Mythic that's strongest when maxed at the Blacksmith")
+		toggle(gearBox, "Auto Limit Break Worn Gear", "autoLimitBreak", "Takes gear your team wears past +5 (up to +10) by using up a spare copy of the same piece, the game's Limit Break. Costs no gems or ore. Only copies nobody wears and that aren't locked are used, weakest copy first")
 		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades the gear your team wears (lowest first). This costs GEMS and keeps the Keep Gems amount from the Summon tab")
 
 		local crestBox = section(extrasTab, "Crests", "shield")
@@ -4293,7 +4334,7 @@ local function installHub()
 					local sk = STATE.skinState or { opened = 0, worn = 0 }
 					return string.format("Pet skin: %s · %s capsule tokens · opened %d", def and (def.name .. " (+" .. math.floor((Pets.SkinBoostOf(skinKey) or 0) * 100 + 0.5) .. "% HP/ATK)") or "none on your active pet", shortNumber(d.capSpins or 0), sk.opened)
 				end)(),
-				string.format("Gear: %d/%s in bag · put on %d, crafted %d, salvaged %d, upgraded %d", STATE.gearCount(), tostring(Meta.GearCap or 100), gear.equipped, gear.crafted or 0, gear.salvaged, gear.upgrades),
+				string.format("Gear: %d/%s in bag · put on %d, crafted %d, salvaged %d, upgraded %d, limit broke %d", STATE.gearCount(), tostring(Meta.GearCap or 100), gear.equipped, gear.crafted or 0, gear.salvaged, gear.upgrades, gear.breaks or 0),
 				string.format("Crests: %s tokens · %d/%d team heroes have one · rolled %d, upgraded %d", shortNumber(d.crestTokens or 0), crestsDone, #(d.team or {}), crest.rolls, crest.upgrades),
 				mealId and string.format("Ramen: %s for %d:%02d more · ate %d", mealName(mealId), mealLeftSec // 60, mealLeftSec % 60, ramen.eaten) or ("Ramen: no meal buff · ate " .. ramen.eaten),
 				"Tavern: " .. ((d.guild or "") == "" and "join a guild to use the tavern board" or (tavern.lastText ~= "" and tavern.lastText or ("sent " .. tavern.sent .. ", collected " .. tavern.collected))),
@@ -4408,7 +4449,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.1"
+STATE.version = "1.7.0"
 
 if running() then
 	elevate()
