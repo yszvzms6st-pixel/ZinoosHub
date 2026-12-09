@@ -1344,6 +1344,7 @@ local modes = {
 	stageTries = {},
 	replayBlock = {},
 	raidDiffBlock = {},
+	raidLost = {},
 	storyPauseUntil = 0,
 	raidPauseUntil = 0,
 	rushPauseUntil = 0,
@@ -1422,18 +1423,26 @@ local function onBattleEvent(name, payload)
 		modes.busy = nil
 		modes.lastEndAt = os.clock()
 		task.spawn(invoke, "Raid", "leave")
+		local raidKey = tostring(modes.raidDiffIndex) .. ":" .. tostring(modes.raidBossNow)
 		if payload.result == "win" then
 			modes.raids += 1
+			modes.raidLost[raidKey] = nil
 			modes.lastText = "Raid won (" .. tostring(payload.time or "?") .. "s)"
 			modes.nextAt = os.clock() + 3
 		else
 			modes.raidLosses += 1
 			local lostIndex = modes.raidDiffIndex
 			if STATE.raidDiff == "Auto" and lostIndex and lostIndex > 1 then
-				-- Lost on a harder difficulty: keep raiding one step easier for an hour.
-				modes.raidDiffBlock[lostIndex] = os.clock() + 3600
+				-- Lost on a harder difficulty: that boss on that difficulty waits
+				-- until the team is 5% stronger than when it lost (and 1 h has
+				-- passed). Other bosses / easier raids are played meanwhile.
+				local dNow = data()
+				local lostPower = dNow and (STATE.runTeamPower and STATE.runTeamPower(dNow) or teamPowerNow(dNow)) or 0
+				local before = modes.raidLost[raidKey]
+				modes.raidLost[raidKey] = { power = math.max(lostPower, before and before.power or 0), at = os.clock() }
 				local def = Raid and Raid.Diffs and Raid.Diffs[lostIndex]
-				modes.lastText = "Raid lost on " .. tostring(def and def.name or "that difficulty") .. ", playing easier raids for 1 h"
+				local boss = Raid and Raid.Bosses and Raid.Bosses[modes.raidBossNow]
+				modes.lastText = "Raid lost on " .. tostring(def and def.name or "that difficulty") .. " (" .. tostring(boss and boss.name or "boss") .. "), retrying it at " .. shortNumber(modes.raidLost[raidKey].power * 1.05) .. " power"
 			else
 				modes.raidPauseUntil = os.clock() + 1200
 				modes.lastText = "Raid lost, trying again in 20 min"
@@ -1512,6 +1521,50 @@ do
 	end
 end
 
+local function raidBossWeight(key)
+	local boss = Raid and Raid.Bosses and Raid.Bosses[key] or {}
+	return (tonumber(boss.hpW) or 5) * (tonumber(boss.atkMul) or 1)
+end
+
+-- A boss lost on a harder difficulty is skipped there (and so is every
+-- tougher boss) until the team is 5% stronger than when it lost and an hour
+-- has passed.
+local function raidLostBlocks(index, key, power)
+	local prefix = tostring(index) .. ":"
+	for lostKey, lost in pairs(modes.raidLost) do
+		if string.sub(lostKey, 1, #prefix) == prefix and raidBossWeight(string.sub(lostKey, #prefix + 1)) <= raidBossWeight(key) + 1e-9 then
+			if os.clock() < (lost.at or 0) + 3600 or power < (lost.power or 0) * 1.05 then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- Harder raids on Rotate try the easiest boss first (least HP, softest hits).
+local function raidBossFor(index, power)
+	local list = Raid and Raid.List or {}
+	if STATE.raidBoss ~= "Rotate" then
+		for _, key in ipairs(list) do
+			local boss = Raid.Bosses and Raid.Bosses[key]
+			if boss and boss.name == STATE.raidBoss then
+				return not raidLostBlocks(index, key, power) and key or nil
+			end
+		end
+		return nil
+	end
+	local sorted = table.clone(list)
+	table.sort(sorted, function(a, b)
+		return raidBossWeight(a) < raidBossWeight(b)
+	end)
+	for _, key in ipairs(sorted) do
+		if not raidLostBlocks(index, key, power) then
+			return key
+		end
+	end
+	return nil
+end
+
 local function raidBossKey()
 	local list = Raid and Raid.List or {}
 	if STATE.raidBoss == "Rotate" then
@@ -1529,7 +1582,7 @@ end
 
 -- The hardest raid difficulty your team clearly beats (1.5x its power target:
 -- a team right at the target still loses; Nightmare at 1.25x lost too). A loss
--- on a harder difficulty drops back to the easier raid for an hour.
+-- on a harder difficulty blocks only that boss there (see raidLostBlocks).
 local function raidDiff(d)
 	local diffs = Raid and Raid.Diffs or {}
 	local power = STATE.runTeamPower and STATE.runTeamPower(d) or teamPowerNow(d)
@@ -1542,7 +1595,7 @@ local function raidDiff(d)
 	end
 	local pick, pickDiff
 	for index, diff in ipairs(diffs) do
-		if power >= (tonumber(diff.rec) or math.huge) * 1.5 and os.clock() >= (modes.raidDiffBlock[index] or 0) then
+		if power >= (tonumber(diff.rec) or math.huge) * 1.5 and (index == 1 or raidBossFor(index, power)) then
 			pick, pickDiff = index, diff
 		end
 	end
@@ -1668,6 +1721,10 @@ local function tryRaid(d)
 		return false
 	end
 	local boss = raidBossKey()
+	if diffIndex > 1 and STATE.raidDiff == "Auto" then
+		local power = STATE.runTeamPower and STATE.runTeamPower(d) or teamPowerNow(d)
+		boss = raidBossFor(diffIndex, power) or boss
+	end
 	closeStoryResults()
 	pcall(STATE.prepareRunTeam)
 	local reply = invoke("Raid", "create", diffIndex, boss)
@@ -1685,6 +1742,7 @@ local function tryRaid(d)
 		local def = Raid.Bosses and Raid.Bosses[boss]
 		modes.busy, modes.since = "Raid", os.clock()
 		modes.raidDiffIndex = diffIndex
+		modes.raidBossNow = boss
 		noteActivity("Started a raid: " .. tostring(def and def.name or boss) .. " (" .. tostring(diff.name) .. ")")
 		return true
 	end
@@ -4615,7 +4673,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.8.0"
+STATE.version = "1.8.1"
 
 if running() then
 	elevate()
