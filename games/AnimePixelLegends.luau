@@ -66,6 +66,8 @@ local STATE = {
 	raidBoss = "Rotate",
 	raidDiff = "Auto",
 	autoRush = true,
+	autoElemRush = true,
+	elemUseKeys = true,
 	autoHatch = true,
 	autoFusePets = true,
 	autoPetSkins = true,
@@ -157,6 +159,8 @@ local FLAG_KEYS = {
 	AutoStars = "autoStars",
 	AutoRaid = "autoRaid",
 	AutoRush = "autoRush",
+	AutoElemRush = "autoElemRush",
+	ElemUseKeys = "elemUseKeys",
 	AutoHatch = "autoHatch",
 	AutoFusePets = "autoFusePets",
 	AutoPetSkins = "autoPetSkins",
@@ -1366,6 +1370,8 @@ local Tavern = gameModule(Shared, "Tavern")
 local Story = gameModule(Shared, "Story")
 local Raid = gameModule(Shared, "Raid")
 local BossRush = gameModule(Shared, "BossRush")
+local ElemRush = gameModule(Shared, "ElemRush")
+local Elements = gameModule(Shared, "Elements")
 elevate()
 
 local function replyText(reply)
@@ -1398,6 +1404,11 @@ local modes = {
 	storyPauseUntil = 0,
 	raidPauseUntil = 0,
 	rushPauseUntil = 0,
+	erPauseUntil = 0,
+	erLost = {},
+	erWins = 0,
+	erLosses = 0,
+	erText = "",
 	raidTurn = 0,
 	lastText = "",
 	stories = 0,
@@ -1412,6 +1423,19 @@ STATE.modes = modes
 local function teamPowerNow(d)
 	local ok, power = pcall(Meta.TeamPower, d)
 	return ok and tonumber(power) or 0
+end
+
+-- Element Rush only lets one element in, so its fights swap the team; this
+-- puts the team from before the fight back.
+local function restoreMainTeam()
+	local prev = modes.erPrevTeam
+	modes.erPrevTeam = nil
+	if type(prev) == "table" and #prev > 0 and fire("SetTeam", prev) then
+		local d = data()
+		if d then
+			d.team = table.clone(prev)
+		end
+	end
 end
 
 local function onBattleEvent(name, payload)
@@ -1510,6 +1534,33 @@ local function onBattleEvent(name, payload)
 		modes.nextAt = os.clock() + 6
 		-- Leave the results screen so the next raid/story is allowed.
 		task.spawn(invoke, "Rush", "leave")
+		noteActivity(modes.lastText)
+	elseif name == "erushend" then
+		if modes.busy == "Element Rush" then
+			modes.busy = nil
+		end
+		modes.lastEndAt = os.clock()
+		task.spawn(function()
+			invoke("Elem", "leave")
+			task.wait(1)
+			restoreMainTeam()
+		end)
+		local bossKey = tostring(payload.key or modes.erBoss or "")
+		local boss = ElemRush and ElemRush.Bosses and ElemRush.Bosses[bossKey]
+		local bossName = boss and boss.name or "the boss"
+		if payload.result == "win" then
+			modes.erWins += 1
+			modes.erLost[bossKey] = nil
+			modes.lastText = "Element Rush: beat " .. bossName .. (type(payload.item) == "table" and ", got gear!" or "")
+			modes.erPauseUntil = os.clock() + 5
+		else
+			modes.erLosses += 1
+			local lostPower = modes.erPower or 0
+			modes.erLost[bossKey] = { power = lostPower, at = os.clock() }
+			local left = math.clamp((tonumber(payload.hp) or 0) / math.max(1, tonumber(payload.maxHp) or 1), 0, 1)
+			modes.lastText = string.format("Element Rush: lost to %s (%d%% HP left), retrying at %s power", bossName, math.max(1, math.ceil(left * 100)), shortNumber(lostPower * 1.05))
+		end
+		modes.nextAt = os.clock() + 4
 		noteActivity(modes.lastText)
 	elseif name == "secret" and payload.op == "offer" then
 		-- A Secret Boss shows up now and then during waves or story: gems,
@@ -1677,6 +1728,7 @@ local RUN_CHECKS = {
 	Story = { "StoryUI", "InStory" },
 	["Boss Rush"] = { "BossRushUI", "InRush" },
 	Raid = { "RaidUI", "InRaid" },
+	["Element Rush"] = { "ElemRushUI", "InFight" },
 }
 
 local function handleBusyRefusal(reply)
@@ -1690,8 +1742,8 @@ local function handleBusyRefusal(reply)
 		modes.nextAt = os.clock() + 4
 		return true
 	end
-	local checks = { StoryUI = "InStory", BossRushUI = "InRush", RaidUI = "InRaid" }
-	local labels = { StoryUI = "Story", BossRushUI = "Boss Rush", RaidUI = "Raid" }
+	local checks = { StoryUI = "InStory", BossRushUI = "InRush", RaidUI = "InRaid", ElemRushUI = "InFight" }
+	local labels = { StoryUI = "Story", BossRushUI = "Boss Rush", RaidUI = "Raid", ElemRushUI = "Element Rush" }
 	for moduleName, fnName in pairs(checks) do
 		local module = gameModule(ClientFolder, moduleName)
 		local check = module and module[fnName]
@@ -1759,6 +1811,134 @@ local function tryRush(d)
 	modes.rushPauseUntil = os.clock() + 600
 	noteActivity("Boss Rush refused: " .. replyText(reply))
 	return false
+end
+
+-- Element Rush ----------------------------------------------------------------------
+-- Five element bosses, 3 wins each per day; an Elemental Key buys one more
+-- fight once those are used. Only heroes of the boss's weak element may
+-- enter, so it builds the strongest 4 of that element, fights, then puts the
+-- main team back. The game calls it extremely hard: it only fights once that
+-- team reaches the boss's power target (1.1x for a key fight), and a loss
+-- waits for 5% more power and an hour.
+local function elemTeam(d, bossKey)
+	local solo = {}
+	for key in pairs(d.owned or {}) do
+		local okAllowed, allowed = pcall(ElemRush.Allowed, bossKey, key, Elements)
+		if okAllowed and allowed then
+			solo[#solo + 1] = { key = key, power = teamPowerNow(setmetatable({ team = { key } }, { __index = d })) }
+		end
+	end
+	table.sort(solo, function(a, b)
+		return a.power > b.power
+	end)
+	local pick = {}
+	for index = 1, math.min(tonumber(ElemRush.TeamSize) or 4, #solo) do
+		pick[index] = solo[index].key
+	end
+	return pick, teamPowerNow(setmetatable({ team = pick }, { __index = d }))
+end
+
+local function elemNeed(bossKey)
+	local boss = ElemRush.Bosses and ElemRush.Bosses[bossKey] or {}
+	local weight = math.max(tonumber(boss.hpW) or 1, tonumber(boss.atkW) or 1)
+	return (tonumber(ElemRush.Rec) or math.huge) * weight
+end
+
+local function elemKeysLeft(d)
+	local ok, count = pcall(Pets.Eggs, d, "ekey")
+	return ok and tonumber(count) or tonumber(d.elemKeys) or 0
+end
+
+-- Picks the boss to fight (free wins before keys, biggest power edge first)
+-- and keeps a status line about the closest one.
+local function elemPick(d)
+	local keys = elemKeysLeft(d)
+	local best, closest
+	local freeLeft = 0
+	for _, bossKey in ipairs(ElemRush.List or {}) do
+		local okLeft, left = pcall(ElemRush.WinsLeft, d, bossKey, d.day)
+		left = okLeft and tonumber(left) or 0
+		freeLeft += left
+		if left > 0 or (STATE.elemUseKeys == true and keys > 0) then
+			local pick, power = elemTeam(d, bossKey)
+			local useKey = left <= 0
+			local need = elemNeed(bossKey) * (useKey and 1.1 or 1)
+			local lost = modes.erLost[bossKey]
+			local blocked = lost and (os.clock() < lost.at + 3600 or power < lost.power * 1.05)
+			local entry = { boss = bossKey, team = pick, power = power, need = need, key = useKey, ratio = power / need }
+			if #pick > 0 and not blocked and power >= need then
+				if not best or (best.key and not useKey) or (best.key == useKey and entry.ratio > best.ratio) then
+					best = entry
+				end
+			end
+			if #pick > 0 and (not closest or entry.ratio > closest.ratio) then
+				closest = entry
+			end
+		end
+	end
+	local keyText = keys > 0 and (" · " .. keys .. " key" .. (keys == 1 and "" or "s")) or ""
+	if best then
+		modes.erText = "Element Rush: ready" .. keyText
+	elseif closest then
+		local boss = ElemRush.Bosses[closest.boss]
+		local names = {}
+		for _, key in ipairs(closest.team) do
+			local def = Defs and Defs.Chars and Defs.Chars[key]
+			names[#names + 1] = def and def.name or key
+		end
+		modes.erText = string.format("Element Rush: best is %s vs %s (%s power, needs %s)%s", table.concat(names, ", "), boss and boss.name or closest.boss, shortNumber(closest.power), shortNumber(closest.need), keyText)
+	elseif freeLeft <= 0 then
+		modes.erText = "Element Rush: all bosses beaten 3x today" .. keyText
+	else
+		modes.erText = "Element Rush: no heroes of the right element"
+	end
+	return best
+end
+
+local function tryElemRush(d)
+	if STATE.autoElemRush ~= true or not ElemRush or not Elements or os.clock() < modes.erPauseUntil then
+		return false
+	end
+	-- Rating every hero is heavy: look again in 2 minutes.
+	modes.erPauseUntil = os.clock() + 120
+	local pick = elemPick(d)
+	if not pick then
+		return false
+	end
+	closeStoryResults()
+	modes.busy, modes.since = "Element Rush", os.clock()
+	-- The boss fights with the team slot picked for it; point it at the one in use.
+	local slot = tonumber(d.teamSlot) or 1
+	if type(d.erTeams) == "table" and d.erTeams[pick.boss] ~= nil and tonumber(d.erTeams[pick.boss]) ~= slot then
+		invoke("Elem", "slot", pick.boss, slot)
+		d.erTeams[pick.boss] = slot
+	end
+	modes.erPrevTeam = table.clone(d.team or {})
+	if not fire("SetTeam", pick.team) then
+		modes.busy, modes.erPrevTeam = nil, nil
+		return false
+	end
+	d.team = table.clone(pick.team)
+	task.wait(1)
+	local reply = invoke("Elem", "start", pick.boss)
+	if type(reply) == "table" and reply.ok then
+		modes.since = os.clock()
+		modes.erBoss, modes.erPower = pick.boss, pick.power
+		local boss = ElemRush.Bosses[pick.boss]
+		noteActivity(string.format("Element Rush: fighting %s (%s power vs %s)%s", boss and boss.name or pick.boss, shortNumber(pick.power), shortNumber(pick.need), pick.key and " with a key" or ""))
+		return true
+	end
+	modes.busy = nil
+	restoreMainTeam()
+	if handleBusyRefusal(reply) then
+		return true
+	end
+	modes.erPauseUntil = os.clock() + 600
+	noteActivity("Element Rush refused: " .. replyText(reply))
+	return false
+end
+STATE.elemRushText = function()
+	return modes.erText
 end
 
 local function tryRaid(d)
@@ -1921,7 +2101,7 @@ local function tryWorldBoss()
 end
 
 local function stepModes()
-	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true then
+	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true and STATE.autoElemRush ~= true then
 		return
 	end
 	if modes.busy then
@@ -1969,7 +2149,7 @@ local function stepModes()
 	end
 	-- World Boss while it's up, then Boss Rush (once an hour), then raids and
 	-- story take turns (raids that always win would otherwise starve story).
-	if tryWorldBoss() or tryRush(d) then
+	if tryWorldBoss() or tryRush(d) or tryElemRush(d) then
 		return
 	end
 	-- A turn only counts once a run really started: a start refused while the
@@ -4325,6 +4505,10 @@ local function installHub()
 		local rushBox = section(modesTab, "Boss Rush", "flame")
 		toggle(rushBox, "Auto Boss Rush", "autoRush", "Runs the Tailed Beast Rush once an hour when your team has 1.3x its power target (right at the target it loses to boss 1). You keep rewards for every boss you beat")
 
+		local elemBox = section(modesTab, "Element Rush", "zap")
+		toggle(elemBox, "Auto Element Rush", "autoElemRush", "Fights the 5 element bosses (3 wins each a day, gear drops). Only one element may enter, so it builds your strongest 4 of that element, fights, then puts your team back. It's extremely hard: it only fights once that team reaches the boss's power target, and a loss waits for 5% more power")
+		toggle(elemBox, "Use Elemental Keys", "elemUseKeys", "After a boss's 3 daily wins, spends an Elemental Key for one more fight, only when the team has 1.1x the power target")
+
 		local wbBox = section(modesTab, "World Boss", "crown")
 		toggle(wbBox, "Auto World Boss", "autoWorldBoss", "Joins the World Boss fight every time it shows up (every 6 hours, for an hour). Your loot bags depend on your damage and Auto Claim opens them")
 
@@ -4618,8 +4802,9 @@ local function installHub()
 				STATE.rushRec() < math.huge and power < STATE.rushRec()
 					and string.format("Boss Rush: team needs %s power (has %s)", shortNumber(STATE.rushRec()), shortNumber(power))
 					or ("Boss Rush: ready once an hour" .. wait(modes.rushPauseUntil)),
+				STATE.autoElemRush == true and (STATE.elemRushText and STATE.elemRushText() ~= "" and STATE.elemRushText() or "Element Rush: checking...") or "Element Rush: off",
 				"World Boss: " .. tostring(modes.wbText or "checking...") .. " · joined " .. tostring(modes.wbFights or 0) .. "x",
-				string.format("Won %d stories (%d lost) · %d star replays · %d raids (%d lost) · %d boss rushes · %d secret bosses · +%s gems", modes.stories, modes.storyLosses, modes.starReplays or 0, modes.raids, modes.raidLosses, modes.rushes, modes.secrets or 0, shortNumber(modes.gems)),
+				string.format("Won %d stories (%d lost) · %d star replays · %d raids (%d lost) · %d boss rushes · %d element bosses (%d lost) · %d secret bosses · +%s gems", modes.stories, modes.storyLosses, modes.starReplays or 0, modes.raids, modes.raidLosses, modes.rushes, modes.erWins or 0, modes.erLosses or 0, modes.secrets or 0, shortNumber(modes.gems)),
 			}
 			if modes.lastText ~= "" then
 				rows[#rows + 1] = "Last: " .. modes.lastText
@@ -4759,7 +4944,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.9.0"
+STATE.version = "1.10.0"
 
 if running() then
 	elevate()
