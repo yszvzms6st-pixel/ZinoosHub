@@ -1133,13 +1133,27 @@ local function floorSpots(lot, anchor, size, alsoNear, reach, ignore, rMin, rMax
 	return spots
 end
 -- A clear bit of floor near you for something you're holding.
-local function floorSpot(model)
+local function floorSpot(model, wantInside)
 	local root = rootPart()
 	local lot = myLot()
 	if not root or not lot then
 		return nil
 	end
-	local spots = floorSpots(lot, root.Position, model:GetExtentsSize(), nil, nil, model, 2, 8, false)
+	local size = model:GetExtentsSize()
+	local spots = floorSpots(lot, root.Position, size, nil, nil, model, 2, 8, false)
+	if not spots[1] or wantInside then
+		-- Out on the delivery pad (not the flat's floor) or the spot by you
+		-- wouldn't take it: set it down inside, by the router.
+		local inside
+		for _, item in ipairs(lot:GetDescendants()) do
+			if item:GetAttribute("HostKind") == "Router" then
+				inside = item:GetPivot().Position
+				break
+			end
+		end
+		inside = inside or lot.Building:GetPivot().Position
+		spots = floorSpots(lot, inside, size, nil, nil, model, 3, 16, true)
+	end
 	return spots[1] and spots[1].cf
 end
 local function findPart(lot, uid)
@@ -1183,9 +1197,20 @@ local function emptyHands(lot)
 					task.wait(0.3)
 				end
 			elseif spot then
-				walkNear(spot.Position, 0.5)
-				invoke("PartIntent", "PutDown", uid, spot)
-				task.wait(0.5)
+				-- The game can still say "Not steady there": try the next spot,
+				-- then spots further inside.
+				local tries = 0
+				for _, inside in ipairs({ false, true }) do
+					local options = inside and { floorSpot(item, true) } or { spot }
+					for _, cf in ipairs(options) do
+						if cf and item:GetAttribute("State") == "Held" and tries < 4 then
+							tries += 1
+							walkNear(cf.Position, 0.5)
+							invoke("PartIntent", "PutDown", uid, cf)
+							task.wait(0.5)
+						end
+					end
+				end
 			end
 		end
 	end
@@ -1336,6 +1361,8 @@ end
 -- Waits for the van, then opens as many boxes as each part is needed. A box
 -- with something stacked on it gets that moved off first.
 local function unpackParts(lot, wanted, counter)
+	-- A box in your hands can't be opened: set it down first.
+	emptyHands(lot)
 	local started = os.clock()
 	while os.clock() - started < 150 and running() do
 		local waiting = false
@@ -3984,7 +4011,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.1"
+STATE.version = "1.2.2"
 
 if running() then
 	elevate()
