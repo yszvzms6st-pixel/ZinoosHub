@@ -109,7 +109,7 @@ local CASH_RESERVE_VALUES = {
 
 local STATE = {
 	_gen = token,
-	version = "3.9.2",
+	version = "3.10.0",
 	animalsCache = nil,
 	trainOnBoost = true,
 	autoRingRush = true,
@@ -6545,6 +6545,114 @@ local function installHub()
 		warn("[Zinoos hub] Menu window could not be created.")
 		return
 	end
+
+	-- Recording mode (shared by every Zinoos game hub): one key hides the whole
+	-- hub (menu, Zinoos button, notifications, dropdowns) and brings it back.
+	-- Phones: tap the top-right corner 3 times fast. The setting is shared by
+	-- every game (ZinoosHub/recording.json).
+	if not STATE.recording then
+		local recording = { hidden = false, taps = {}, file = "ZinoosHub/recording.json", key = "End", startHidden = false }
+		STATE.recording = recording
+		do
+			local okRead, raw = pcall(function()
+				return isfile(recording.file) and readfile(recording.file) or nil
+			end)
+			local okJson, saved = pcall(function()
+				return raw and HttpService:JSONDecode(raw) or nil
+			end)
+			if okRead and okJson and type(saved) == "table" then
+				if type(saved.key) == "string" and pcall(function()
+					return Enum.KeyCode[saved.key]
+				end) then
+					recording.key = saved.key
+				end
+				recording.startHidden = saved.startHidden == true
+			end
+		end
+		function recording.save()
+			pcall(function()
+				if not isfolder("ZinoosHub") then
+					makefolder("ZinoosHub")
+				end
+				writefile(recording.file, HttpService:JSONEncode({ key = recording.key, startHidden = recording.startHidden }))
+			end)
+		end
+		function recording.apply()
+			elevate()
+			for _, name in ipairs({ "ScreenGui", "NotificationGui", "DropdownGui", "TooltipGui" }) do
+				local layer = WindUI[name]
+				if typeof(layer) == "Instance" and layer:IsA("ScreenGui") and layer.Enabled == recording.hidden then
+					pcall(function()
+						layer.Enabled = not recording.hidden
+					end)
+				end
+			end
+		end
+		function recording.set(hidden)
+			recording.hidden = hidden == true
+			recording.apply()
+		end
+		trackConnection(UserInputService.InputBegan:Connect(function(input, processed)
+			if processed or not running() then
+				return
+			end
+			local okKey, keyCode = pcall(function()
+				return Enum.KeyCode[recording.key]
+			end)
+			if okKey and input.KeyCode == keyCode then
+				recording.set(not recording.hidden)
+			end
+		end))
+		if UserInputService.TouchEnabled then
+			local okTap, tapGui = pcall(function()
+				local gui = Instance.new("ScreenGui")
+				gui.Name = "ZinoosHideTap"
+				gui.ResetOnSpawn = false
+				gui.DisplayOrder = 2147483000
+				local zone = Instance.new("TextButton")
+				zone.Name = "Zone"
+				zone.BackgroundTransparency = 1
+				zone.Text = ""
+				zone.AutoButtonColor = false
+				zone.AnchorPoint = Vector2.new(1, 0)
+				zone.Position = UDim2.new(1, 0, 0, 0)
+				zone.Size = UDim2.fromOffset(56, 56)
+				zone.Parent = gui
+				zone.Activated:Connect(function()
+					local now = os.clock()
+					table.insert(recording.taps, now)
+					while #recording.taps > 0 and now - recording.taps[1] > 1.2 do
+						table.remove(recording.taps, 1)
+					end
+					if #recording.taps >= 3 then
+						table.clear(recording.taps)
+						recording.set(not recording.hidden)
+					end
+				end)
+				gui.Parent = typeof(WindUI.ScreenGui) == "Instance" and WindUI.ScreenGui.Parent or game:GetService("CoreGui")
+				return gui
+			end)
+			if okTap and tapGui then
+				hubCleanup(function()
+					pcall(tapGui.Destroy, tapGui)
+				end)
+			end
+		end
+		-- Layers made later (the first notification) are caught here too.
+		task.spawn(function()
+			while running() do
+				task.wait(0.5)
+				if recording.hidden then
+					pcall(recording.apply)
+				end
+			end
+		end)
+		if recording.startHidden then
+			recording.set(true)
+		end
+	else
+		pcall(STATE.recording.apply)
+	end
 	STATE.windWindow = Window
 
 	-- WindUI shrinks the window once so it fits the screen. Menu Size scales
@@ -7703,6 +7811,42 @@ local function installHub()
 		end)
 		toggle(lookBox, "Start Hidden", "hideOnStart", "Opens with the key or the Zinoos button")
 		toggle(lookBox, "Streamer Mode", "streamerMode", "Hides your username and display name on the hub, the player list and your nametag")
+		do
+			local recording = STATE.recording
+			if recording and type(lookBox) == "table" then
+				local keyOptions = { "End", "Home", "Insert", "Delete", "PageDown", "F8", "F9" }
+				elevate()
+				pcall(function()
+					lookBox:Dropdown({
+						Title = "Hide Everything Key (PC)",
+						Desc = "For recording: hides the whole hub (menu, Zinoos button, notifications). Press again to bring it back. Phone: tap the top-right corner 3 times fast",
+						Values = keyOptions,
+						Value = recording.key,
+						Callback = function(value)
+							if type(value) == "table" then
+								value = value.Title or value.Name
+							end
+							if type(value) == "string" and table.find(keyOptions, value) then
+								recording.key = value
+								recording.save()
+							end
+						end,
+					})
+				end)
+				elevate()
+				pcall(function()
+					lookBox:Toggle({
+						Title = "Start Fully Hidden",
+						Desc = "For recording: every Zinoos hub loads with nothing on screen until you press the Hide Everything key (or tap the corner 3 times). Applies to all games",
+						Value = recording.startHidden == true,
+						Callback = function(value)
+							recording.startHidden = value == true
+							recording.save()
+						end,
+					})
+				end)
+			end
+		end
 
 		local configBox = section(settingsTab, "Config", "save", false)
 		info(configBox, "Saving", "Changes save automatically for this Roblox account.")

@@ -5380,6 +5380,147 @@ local function installHub()
 	makeSwitch(hubCard, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
 	makeSwitch(hubCard, "Potato Mode", "fpsBoost", "Lowest graphics: plain materials, no decals, flat water, no shadows, fog, glow, particles or lights. Turn off to get it all back")
 	makeSwitch(hubCard, "Streamer Mode", "streamerMode", "Hides your username and display name on the hub, the player list and your nametag")
+	-- Recording mode (shared by every Zinoos game hub): one key hides every
+	-- Zinoos menu, button, popup and label, and brings it back. Phones: tap the
+	-- top-right corner 3 times fast. Shared by every game (ZinoosHub/recording.json).
+	do
+		local Http = game:GetService("HttpService")
+		local Input = game:GetService("UserInputService")
+		if not STATE.recording then
+			local recording = { hidden = false, taps = {}, file = "ZinoosHub/recording.json", key = "End", startHidden = false, off = setmetatable({}, { __mode = "k" }) }
+			STATE.recording = recording
+			pcall(function()
+				if isfile(recording.file) then
+					local saved = Http:JSONDecode(readfile(recording.file))
+					if type(saved) == "table" then
+						if type(saved.key) == "string" and pcall(function()
+							return Enum.KeyCode[saved.key]
+						end) then
+							recording.key = saved.key
+						end
+						recording.startHidden = saved.startHidden == true
+					end
+				end
+			end)
+			STATE.recordingStartHidden = recording.startHidden
+			function recording.save()
+				pcall(function()
+					if not isfolder("ZinoosHub") then
+						makefolder("ZinoosHub")
+					end
+					writefile(recording.file, Http:JSONEncode({ key = recording.key, startHidden = recording.startHidden }))
+				end)
+			end
+			local function roots()
+				local list = { game:GetService("CoreGui") }
+				pcall(function()
+					if gethui then
+						table.insert(list, gethui())
+					end
+				end)
+				pcall(function()
+					local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+					if pg then
+						table.insert(list, pg)
+					end
+				end)
+				return list
+			end
+			local function ours(inst)
+				return (inst:IsA("ScreenGui") or inst:IsA("BillboardGui")) and string.sub(inst.Name, 1, 6) == "Zinoos" and inst.Name ~= "ZinoosAfkScreen" and inst.Name ~= "ZinoosHideTap"
+			end
+			function recording.apply()
+				if recording.hidden then
+					for _, root in ipairs(roots()) do
+						pcall(function()
+							for _, inst in ipairs(root:GetDescendants()) do
+								if ours(inst) and inst.Enabled then
+									inst.Enabled = false
+									recording.off[inst] = true
+								end
+							end
+						end)
+					end
+				else
+					for inst in pairs(recording.off) do
+						pcall(function()
+							inst.Enabled = true
+						end)
+					end
+					table.clear(recording.off)
+				end
+			end
+			function recording.set(hidden)
+				recording.hidden = hidden == true
+				recording.apply()
+			end
+			trackConnection(Input.InputBegan:Connect(function(input, processed)
+				if processed or not running() then
+					return
+				end
+				local okKey, keyCode = pcall(function()
+					return Enum.KeyCode[recording.key]
+				end)
+				if okKey and input.KeyCode == keyCode then
+					recording.set(not recording.hidden)
+				end
+			end))
+			if Input.TouchEnabled then
+				pcall(function()
+					local gui = Instance.new("ScreenGui")
+					gui.Name = "ZinoosHideTap"
+					gui.ResetOnSpawn = false
+					gui.DisplayOrder = 2147483000
+					local zone = Instance.new("TextButton")
+					zone.BackgroundTransparency = 1
+					zone.Text = ""
+					zone.AutoButtonColor = false
+					zone.AnchorPoint = Vector2.new(1, 0)
+					zone.Position = UDim2.new(1, 0, 0, 0)
+					zone.Size = UDim2.fromOffset(56, 56)
+					zone.Parent = gui
+					zone.Activated:Connect(function()
+						local now = os.clock()
+						table.insert(recording.taps, now)
+						while #recording.taps > 0 and now - recording.taps[1] > 1.2 do
+							table.remove(recording.taps, 1)
+						end
+						if #recording.taps >= 3 then
+							table.clear(recording.taps)
+							recording.set(not recording.hidden)
+						end
+					end)
+					gui.Parent = game:GetService("CoreGui")
+					task.spawn(function()
+						while running() do
+							task.wait(1)
+						end
+						pcall(gui.Destroy, gui)
+					end)
+				end)
+			end
+			task.spawn(function()
+				while running() do
+					task.wait(0.5)
+					if (STATE.recordingStartHidden == true) ~= recording.startHidden then
+						recording.startHidden = STATE.recordingStartHidden == true
+						recording.save()
+					end
+					if recording.hidden then
+						pcall(recording.apply)
+					end
+				end
+				recording.set(false)
+			end)
+			if recording.startHidden then
+				task.delay(0.5, function()
+					recording.set(true)
+				end)
+			end
+		end
+	end
+
+	makeSwitch(hubCard, "Start Fully Hidden", "recordingStartHidden", "For recording: press End (PC) or tap the top-right corner 3 times (phone) to hide everything Zinoos. On = every Zinoos hub loads fully hidden")
 	makeSwitch(hubCard, "Auto-load on Rejoin", "autoReload", "Loads the newest hub again by itself after a rejoin or server hop")
 	actionButton(hubCard, "Unload", 10, true, function()
 		task.defer(unloadHub)
