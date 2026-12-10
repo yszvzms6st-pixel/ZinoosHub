@@ -858,7 +858,7 @@ local function planFor(machine, d, cash, have, maxExtra)
 		end
 	end
 	for _, card in pairs(partById) do
-		if card.Kind == "Gpu" and (tonumber(card.Compute) or 0) > oldTF and canUse(card, d) and (canBuy(card, d) or (have[card.Id] or 0) > 0) then
+		if card.Kind == "Gpu" and card.Form == nil and (tonumber(card.Compute) or 0) > oldTF and canUse(card, d) and (canBuy(card, d) or (have[card.Id] or 0) > 0) then
 			local cost = price(card.Id)
 			local newWatts = watts - (target.def and tonumber(target.def.Watts) or 0) + (tonumber(card.Watts) or 0)
 			local need = otherNeed + (tonumber(card.RamNeedGB) or 0)
@@ -871,7 +871,7 @@ local function planFor(machine, d, cash, have, maxExtra)
 			if current < need then
 				local found
 				for _, stick in pairs(partById) do
-					if stick.Kind == "Ram" and canUse(stick, d) and (canBuy(stick, d) or (have[stick.Id] or 0) > 0) then
+					if stick.Kind == "Ram" and stick.Form == nil and canUse(stick, d) and (canBuy(stick, d) or (have[stick.Id] or 0) > 0) then
 						local total = current
 						local list, cost2, wattDelta = {}, 0, 0
 						for _, slot in ipairs(ramSlots) do
@@ -903,7 +903,7 @@ local function planFor(machine, d, cash, have, maxExtra)
 				if newWatts > (tonumber(psu.CapacityWatts) or 0) then
 					local cheapest
 					for _, supply in pairs(partById) do
-						if supply.Kind == "Psu" and (tonumber(supply.CapacityWatts) or 0) >= newWatts and canUse(supply, d) and (canBuy(supply, d) or (have[supply.Id] or 0) > 0) then
+						if supply.Kind == "Psu" and supply.Form == nil and (tonumber(supply.CapacityWatts) or 0) >= newWatts and canUse(supply, d) and (canBuy(supply, d) or (have[supply.Id] or 0) > 0) then
 							if not cheapest or price(supply.Id) < price(cheapest.Id) then
 								cheapest = supply
 							end
@@ -1656,13 +1656,38 @@ local function routerOf(lot, d)
 	return nil
 end
 
+-- Which circuit each socket is on. A drop splitter plugged into a rack drop
+-- counts as that drop's circuit.
+local function outletCircuitMap(lot)
+	local map = {}
+	for _, outlet in ipairs(outletsOf(lot)) do
+		map[outlet.Name] = tonumber(outlet:GetAttribute("Circuit"))
+	end
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		if cable:GetAttribute("HostKind") == "DropSplitter" then
+			local plug = cable:FindFirstChild("EndA", true)
+			local port = plug and plug:GetAttribute("State") == "Plugged" and plug:GetAttribute("Port")
+			local host = type(port) == "string" and string.match(port, "^([^/]+)/")
+			if host and map[host] then
+				map[cable.Name] = map[host]
+			end
+		end
+	end
+	return map
+end
+
+-- What plug a socket takes: "Power" for a normal wall socket.
+local function outletType(lot, name)
+	local tiers = Core.Premises and type(Core.Premises.Tiers) == "table" and Core.Premises.Tiers or {}
+	local def = tiers[lot:GetAttribute("Premises") or ""]
+	local entry = def and type(def.OutletTypes) == "table" and def.OutletTypes[name]
+	return type(entry) == "table" and entry.Type or "Power"
+end
+
 -- Watts on each circuit: the panel's own reading, or the PCs plugged into it
 -- (on or off), whichever is more.
 local function circuitLoads(lot)
-	local outletCircuit = {}
-	for _, outlet in ipairs(outletsOf(lot)) do
-		outletCircuit[outlet.Name] = tonumber(outlet:GetAttribute("Circuit"))
-	end
+	local outletCircuit = outletCircuitMap(lot)
 	local byUid = {}
 	for _, machine in ipairs(machines(lot)) do
 		byUid[machine.model:GetAttribute("Uid")] = machineWatts(machine.tree)
@@ -1703,10 +1728,7 @@ end
 
 -- The circuit a PC's power lead goes to, or nil.
 local function circuitOf(lot, uid)
-	local outletCircuit = {}
-	for _, outlet in ipairs(outletsOf(lot)) do
-		outletCircuit[outlet.Name] = tonumber(outlet:GetAttribute("Circuit"))
-	end
+	local outletCircuit = outletCircuitMap(lot)
 	for _, cable in ipairs(lot.Cables:GetChildren()) do
 		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
 		local pa, pb = a and a:GetAttribute("Port"), b and b:GetAttribute("Port")
@@ -1736,7 +1758,7 @@ local function freeOutlet(lot, d, watts, near, avoidCircuit)
 	for _, outlet in ipairs(outletsOf(lot)) do
 		local circuit = tonumber(outlet:GetAttribute("Circuit"))
 		local title = tostring(outlet:GetAttribute("Title") or "") .. outlet.Name
-		if circuit and circuit ~= avoidCircuit and circuitType[circuit] ~= "Dryer" and not string.find(title, "Dryer", 1, true) and panel and panel:GetAttribute("Breaker" .. circuit .. "On") ~= false then
+		if circuit and circuit ~= avoidCircuit and circuitType[circuit] ~= "Dryer" and not string.find(title, "Dryer", 1, true) and outletType(lot, outlet.Name) == "Power" and panel and panel:GetAttribute("Breaker" .. circuit .. "On") ~= false then
 			local left = breakerCapacity(lot, circuit) - (loads[circuit] or 0)
 			if left >= watts then
 				for port = 1, tonumber(def.OutletPorts) or 2 do
@@ -2638,22 +2660,29 @@ local function stepRig()
 			end
 		end
 
-		-- 4. Move up once the garage is full (or the next gen needs the room).
+		-- 4. Move up a place once this one is full (or the next gen needs it):
+		-- garage, apartment, small warehouse, big warehouse.
 		if STATE.autoMove == true then
+			local order = { "Garage", "Apartment", "SmallWarehouse", "BigWarehouse" }
+			local names = { Garage = "garage", Apartment = "apartment", SmallWarehouse = "small warehouse", BigWarehouse = "big warehouse" }
 			local tier = tierName(d, lot)
+			local rank = table.find(order, tier) or 1
+			local target = order[rank + 1]
 			local nextDef = genDef((tonumber(d.Training and d.Training.Gen) or -1) + 1)
-			local needed = nextDef and nextDef.NeedsPremises == "Apartment"
-			local price = type(Core.Moving.Prices) == "table" and tonumber(Core.Moving.Prices.Apartment) or 25000
-			if tier ~= "Garage" then
-				move.planText = move.moved and "Moved to the " .. tier or "You live in the " .. tier
+			local needRank = nextDef and table.find(order, tostring(nextDef.NeedsPremises)) or nil
+			local needed = needRank ~= nil and needRank > rank
+			local price = target and type(Core.Moving.Prices) == "table" and tonumber(Core.Moving.Prices[target]) or nil
+			local here, there = names[tier] or tier, target and (names[target] or target) or ""
+			if not target or not price then
+				move.planText = move.moved and "Moved to the " .. here or "You live in the " .. here
 			elseif not needed and (anyUpgrade or (STATE.autoBuild == true and not build.full)) then
-				move.planText = "Moving once the garage is full"
+				move.planText = string.format("Moving to the %s once the %s is full", there, here)
 			elseif cash < price then
-				move.planText = string.format("Garage is full: saving for the apartment ($%s of $%s)", shortNumber(cash), shortNumber(price))
+				move.planText = string.format("The %s is full: saving for the %s ($%s of $%s)", here, there, shortNumber(cash), shortNumber(price))
 			else
-				move.planText = "Now: moving to the apartment"
-				local done, why = doMove(lot, d, "Apartment")
-				move.lastText = done and "Moved to the apartment" or tostring(why)
+				move.planText = "Now: moving to the " .. there
+				local done, why = doMove(lot, d, target)
+				move.lastText = done and "Moved to the " .. there or tostring(why)
 				if not done then
 					rig.nextAt = os.clock() + 60
 				end
@@ -3965,7 +3994,7 @@ local function installHub()
 			Icon = "sparkles",
 			Callback = function()
 				elevate()
-				confirm("Use the recommended settings?", "Turns on auto training, glitch fixing, PC upgrades, building PCs, moving to the apartment, the free daily crate and codes. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on auto training, glitch fixing, PC upgrades, building PCs, moving up to bigger places, teleporting and no clip while it works, the free daily crate and codes. Your look settings stay as they are.", function()
 					for key, value in pairs(STATE.recommended or {}) do
 						STATE[key] = value
 					end
@@ -3997,7 +4026,7 @@ local function installHub()
 		local rigBox = section(aiTab, "PC Upgrades", "cpu")
 		toggle(rigBox, "Auto Upgrade Rig", "autoRig", "Buys the biggest compute jump your cash allows: a better graphics card plus the RAM and power supply it needs. Walks over, opens the boxes, swaps the parts in, sells the old ones back for half, switches your PC on and recycles the boxes. Parts you already own are used first. Only if the room can stay cool and the breaker can take it. Never during the last 10% of a run")
 		toggle(rigBox, "Auto Build PCs", "autoBuild", "Builds another PC with the best card you can use (each one adds its compute to your pay): buys the parts, sets the case down by a free wall socket, fits everything, plugs it into the wall and the router and switches it on. Only when the room can stay cool, a breaker has the watts to spare and the router has a port. Opens the garage door for cooling when it's needed")
-		toggle(rigBox, "Auto Move to Apartment", "autoMove", "Once the garage can't fit another PC or part, saves up and moves to the apartment ($25K): it cools 2.5x more and unlocks the Workstation card (110 TF on 300 W). Every PC moves in still built, and the hub plugs them all back in. Never during the last 10% of a run")
+		toggle(rigBox, "Auto Move to a Bigger Place", "autoMove", "Once your place can't fit another PC or part, saves up and moves to the next one: garage, apartment ($25K, unlocks the 110 TF Workstation card), small warehouse ($750K, 9 breakers and more cooling), big warehouse. Every PC moves in still built, and the hub plugs them all back in. Never during the last 10% of a run")
 		toggle(rigBox, "No Clip While Working", "noclipWork", "While the hub builds, upgrades or plugs in your PCs you pass through desks, PCs, boxes and walls instead of getting stuck on them. You still stand on the floor, and if you ever drop below it you're put straight back")
 		toggle(rigBox, "Teleport Instead of Walking", "fastMoves", "Jumps you straight to each box, part, socket and the recycle bin instead of walking there, so builds and upgrades take seconds. Only to a clear spot on the same side of the wall. Turn it off to walk (it walks round through the doorway)")
 		button(rigBox, "Plug In My PCs", "Plugs every PC with a free lead into a free socket and the router", "plug", function()
@@ -4387,7 +4416,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.3"
+STATE.version = "1.2.4"
 
 if running() then
 	elevate()
