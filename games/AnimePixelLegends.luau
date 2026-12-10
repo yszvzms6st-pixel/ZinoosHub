@@ -502,33 +502,56 @@ local function pickTrainee(d)
 		train.text = ""
 		return nil
 	end
-	local best, bestPotential = nil, weakPower * 1.1
-	local previousPotential = 0
+	-- Rated by the whole team's power with the hero trained and swapped in
+	-- (team-up bonuses count), not by the hero alone.
+	local team = d.team or {}
+	local base = rankPower(d, team)
+	local function trainedSwap(key)
+		local lv = type(d.lv) == "table" and table.clone(d.lv) or {}
+		local evo = type(d.evo) == "table" and table.clone(d.evo) or {}
+		lv[key] = maxLevelOf(d, key)
+		evo[key] = true
+		local proxy = setmetatable({ lv = lv, evo = evo }, { __index = d })
+		local bestPower, replaces = 0, nil
+		for index, member in ipairs(team) do
+			if not (roleMode and isRoleHero(member)) then
+				local try = table.clone(team)
+				try[index] = key
+				local power = rankPower(proxy, try)
+				if power > bestPower then
+					bestPower, replaces = power, member
+				end
+			end
+		end
+		return bestPower, replaces
+	end
+	local best, bestPower, bestReplaces = nil, base * 1.03, nil
+	local previousPower, previousReplaces = 0, nil
 	for key in pairs(d.owned) do
-		if not table.find(d.team, key) and not (roleMode and isRoleHero(key)) then
+		if not table.find(team, key) and not (roleMode and isRoleHero(key)) then
 			local lv = levelOf(d, key)
 			local fullyTrained = lv >= maxLevelOf(d, key) and type(d.evo) == "table" and d.evo[key] == true
 			if not fullyTrained then
-				local potential = heroPotential(d, key)
+				local power, replaces = trainedSwap(key)
 				if key == previous then
-					previousPotential = potential
+					previousPower, previousReplaces = power, replaces
 				end
-				if potential > bestPotential then
-					best, bestPotential = key, potential
+				if power > bestPower then
+					best, bestPower, bestReplaces = key, power, replaces
 				end
 			end
 		end
 	end
 	-- Stick with the hero already being trained unless the new one is clearly
 	-- better, so scrolls already spent aren't wasted.
-	if best and best ~= previous and previousPotential > weakPower * 1.1 and bestPotential < previousPotential * 1.15 then
-		best, bestPotential = previous, previousPotential
+	if best and best ~= previous and previousPower > base * 1.03 and bestPower < previousPower * 1.05 then
+		best, bestPower, bestReplaces = previous, previousPower, previousReplaces
 	end
 	if best then
-		train.key, train.potential = best, bestPotential
-		train.text = string.format("Training %s: %s power when maxed (beats %s at %s, both without gear)", heroName(best, d), shortNumber(bestPotential), heroName(weakest, d), shortNumber(weakPower))
+		train.key, train.potential, train.weakest, train.weakPower = best, bestPower, bestReplaces, base
+		train.text = string.format("Training %s: team goes %s -> %s when it's maxed (replaces %s, without gear)", heroName(best, d), shortNumber(base), shortNumber(bestPower), heroName(bestReplaces or "", d))
 	else
-		train.text = "No benched hero can beat your weakest team hero yet"
+		train.text = "No benched hero would make the team stronger yet"
 	end
 	return best
 end
@@ -622,7 +645,8 @@ local function wantsGemsForAwaken(d)
 	end
 	for _, key in ipairs(keys) do
 		local level, cap = levelOf(d, key)
-		if cap - level <= 5 then
+		local awakened = type(d.evo) == "table" and d.evo[key] == true
+		if not awakened and cap - level <= 5 then
 			local ok, req = pcall(Defs.AwakenReq, key, d)
 			if not ok or type(req) ~= "table" then
 				ok, req = pcall(Defs.AwakenReq, d, key)
@@ -710,6 +734,83 @@ local function featuredScore(d, keys)
 	end
 	return count > 0 and total / count or 0
 end
+-- Mythic plan. Mythics come almost only from pity (5000), and the one you
+-- get is fixed by the banner: on Standard it's the hero featured right then
+-- (the server changes it every 20 min), on a limited banner one of its
+-- featured heroes. So the pity pull is saved for the Mythic that adds the most
+-- to the team: a copy of a team Mythic grades it up (+1 star), a new one only
+-- counts if it would make the team once trained.
+local function mythicGain(d, key)
+	if not (Defs.Chars and Defs.Chars[key]) or type(d.owned) ~= "table" then
+		return 0
+	end
+	local grade = tonumber(d.owned[key])
+	if grade and grade >= (tonumber(Defs.MaxStars) or 5) then
+		return 0
+	end
+	local owned = table.clone(d.owned)
+	owned[key] = grade and grade + 1 or 0
+	local lv = type(d.lv) == "table" and table.clone(d.lv) or {}
+	local evo = type(d.evo) == "table" and table.clone(d.evo) or {}
+	lv[key] = math.max(tonumber(lv[key]) or 1, maxLevelOf(d, key))
+	evo[key] = true
+	local proxy = setmetatable({ owned = owned, lv = lv, evo = evo }, { __index = d })
+	local team = d.team or {}
+	local base = rankPower(d, team)
+	if table.find(team, key) then
+		return math.max(0, rankPower(proxy, team) - base)
+	end
+	local function group(class)
+		return (class == "tank" or class == "healer") and class or "damage"
+	end
+	local best = base
+	for index, member in ipairs(team) do
+		if group(classOf(member)) == group(classOf(key)) then
+			local try = table.clone(team)
+			try[index] = key
+			best = math.max(best, rankPower(proxy, try))
+		end
+	end
+	return math.max(0, best - base)
+end
+local mythicPlanCache = { at = -math.huge }
+local function mythicPlan(d)
+	if os.clock() - mythicPlanCache.at < 300 and mythicPlanCache.owned == d.owned and mythicPlanCache.team == d.team then
+		return mythicPlanCache.plan
+	end
+	local gains = {}
+	local function gainOf(key)
+		if gains[key] == nil then
+			gains[key] = mythicGain(d, key)
+		end
+		return gains[key]
+	end
+	local plan
+	local pool = type(Defs.FeaturedPool) == "table" and Defs.FeaturedPool.keys or {}
+	for _, key in ipairs(pool) do
+		local gain = gainOf(key)
+		if gain > 0 and (not plan or gain > plan.gain) then
+			plan = { key = key, gain = gain }
+		end
+	end
+	for _, banner in ipairs(liveBanners()) do
+		local keys = type(banner.featured) == "table" and banner.featured or {}
+		local total = 0
+		for _, key in ipairs(keys) do
+			total += gainOf(key)
+		end
+		local value = #keys > 0 and total / #keys or 0
+		if banner.themed then
+			value *= tonumber(Defs.MythicShare) or 0.5
+		end
+		if value > 0 and (not plan or value > plan.gain * 1.02) then
+			plan = { bannerId = banner.id, banner = banner, gain = value }
+		end
+	end
+	mythicPlanCache.at, mythicPlanCache.owned, mythicPlanCache.team, mythicPlanCache.plan = os.clock(), d.owned, d.team, plan
+	return plan
+end
+
 local function chooseBanner(d)
 	local mode = STATE.summonBanner or "Auto"
 	if mode == "Standard" then
@@ -728,6 +829,21 @@ local function chooseBanner(d)
 		bannerPick.text = banner and tostring(banner.name) or "Standard (no limited banner is up)"
 		return bannerPick.id
 	end
+	local plan = mythicPlan(d)
+	if plan then
+		bannerPick.id, bannerPick.target = plan.bannerId, plan.key
+		if plan.key then
+			bannerPick.text = string.format("Standard · saving the pity Mythic for %s (+%s team power)", heroName(plan.key, d), shortNumber(plan.gain))
+		else
+			local names = {}
+			for _, key in ipairs(plan.banner.featured or {}) do
+				table.insert(names, heroName(key, d))
+			end
+			bannerPick.text = string.format("%s (featured %s) · best Mythics for your team", tostring(plan.banner.name), table.concat(names, ", "))
+		end
+		return plan.bannerId
+	end
+	bannerPick.target = nil
 	local featured = featuredNow()
 	local bestId, bestScore = nil, featured and featuredScore(d, { featured }) or 0
 	local bestName = "Standard" .. (featured and (" (featured " .. heroName(featured) .. ")") or "")
@@ -770,6 +886,38 @@ local function doSummon(count, mode)
 	return true
 end
 
+-- Holds a pull that would reach the Mythic pity while the wrong hero is
+-- featured on Standard; the featured hero changes every 20 minutes.
+local function pityHold(d, count, mode)
+	if (STATE.summonBanner or "Auto") ~= "Auto" or chooseBanner(d) ~= nil then
+		return nil
+	end
+	local target = bannerPick.target
+	if not target then
+		return nil
+	end
+	local okPity, pity = pcall(Defs.PityOf, d)
+	pity = okPity and tonumber(pity) or 0
+	local perPull = 1
+	if mode ~= "free" and BannerUI and type(BannerUI.TierId) == "function" then
+		local okTier, tierId = pcall(BannerUI.TierId)
+		local tier = okTier and type(Defs.TierById) == "table" and Defs.TierById[tierId]
+		perPull = tier and tonumber(tier.pity) or 1
+	end
+	if pity + count * perPull < (tonumber(Defs.StandardPity) or 5000) then
+		return nil
+	end
+	if featuredNow() == target then
+		return nil
+	end
+	return target
+end
+
+STATE.pityHold = function(count)
+	local d = data()
+	return d and pityHold(d, count or 10, nil) or nil
+end
+
 local function stepSummon()
 	if STATE.autoFreeSummon ~= true and STATE.autoSummon ~= true then
 		return
@@ -795,6 +943,20 @@ local function stepSummon()
 	else
 		return
 	end
+	local hold = pityHold(d, count, mode)
+	if hold then
+		summon.nextAt = os.clock() + 15
+		if summon.holding ~= hold then
+			summon.holding = hold
+			noteActivity("Mythic pity is next: holding summons until " .. heroName(hold, d) .. " is featured on Standard")
+		end
+		summon.holdText = "Holding: the next pull hits pity, waiting for " .. heroName(hold, d) .. " to be featured (now " .. heroName(featuredNow() or "", d) .. ", changes every 20 min)"
+		return
+	end
+	if summon.holding then
+		noteActivity(heroName(summon.holding, d) .. " is featured: pulling for the pity Mythic")
+	end
+	summon.holding, summon.holdText = nil, nil
 	local okWait, wait = pcall(Defs.SummonWait, count)
 	summon.nextAt = os.clock() + math.max(1.2, (okWait and tonumber(wait) or 1) + 0.4)
 	STATE.status = mode == "free" and "Free summon" or ("Summoning " .. tostring(STATE.summonCount))
@@ -987,7 +1149,8 @@ local function bestTeam(d)
 		pick[index] = owned[index].key
 	end
 	local best = rankPower(d, pick)
-	local pool = math.min(#owned, size + 10)
+	-- Every hero is tried: some only shine next to a team-up partner.
+	local pool = #owned
 	for _ = 1, 3 do
 		local improved = false
 		for slot = 1, size do
@@ -1103,7 +1266,7 @@ local function roleTeam(d, forRun)
 		return team
 	end
 	local best = rankPower(d, compose(damage))
-	local poolSize = math.min(#pool, need + 8)
+	local poolSize = #pool
 	for _ = 1, 2 do
 		local improved = false
 		for slot = 1, #damage do
@@ -4755,7 +4918,7 @@ local function installHub()
 			local trainee = train.key
 			if trainee and d.owned[trainee] ~= nil then
 				local lv, cap = levelOf(d, trainee)
-				teamLines[#teamLines + 1] = string.format("Training %s · Lv %d/%d%s · %s power when maxed (beats %s at %s)", heroName(trainee, d), lv, cap, type(d.evo) == "table" and d.evo[trainee] == true and " awakened" or "", shortNumber(train.potential), heroName(train.weakest or "", d), shortNumber(train.weakPower))
+				teamLines[#teamLines + 1] = string.format("Training %s · Lv %d/%d%s · team %s -> %s when maxed (replaces %s)", heroName(trainee, d), lv, cap, type(d.evo) == "table" and d.evo[trainee] == true and " awakened" or "", shortNumber(train.weakPower), shortNumber(train.potential), heroName(train.weakest or "", d))
 			elseif train.text ~= "" then
 				teamLines[#teamLines + 1] = train.text
 			end
@@ -4780,7 +4943,7 @@ local function installHub()
 			shortNumber(pityMax),
 			shortNumber(pityMax),
 			bannerPick.text ~= "" and bannerPick.text or "Standard",
-			summon.lastText ~= "" and ("Last: " .. summon.lastText) or "No summons this session yet"
+			(summon.holdText and (summon.holdText .. string.char(10)) or "") .. (summon.lastText ~= "" and ("Last: " .. summon.lastText) or "No summons this session yet")
 		))
 		do
 			local function wait(untilClock)
@@ -4944,7 +5107,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.10.0"
+STATE.version = "1.11.0"
 
 if running() then
 	elevate()
