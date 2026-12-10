@@ -1,7 +1,8 @@
 -- Zinoos hub for Build an AI.
 -- Same WindUI window as the other Zinoos games. It starts your next training
 -- run as soon as the last one ships, fixes the glitches near the end of a run
--- (plugs loose cords back in, flips tripped breakers on), opens the free
+-- (plugs loose cords back in, flips tripped breakers on), upgrades your PC
+-- (better card, RAM, power supply), opens the free
 -- daily crate and redeems codes.
 
 local Players = game:GetService("Players")
@@ -47,6 +48,7 @@ local STATE = {
 	autoFixGlitches = true,
 	autoDaily = true,
 	autoCodes = true,
+	autoRig = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -109,6 +111,7 @@ local FLAG_KEYS = {
 	AutoFixGlitches = "autoFixGlitches",
 	AutoDaily = "autoDaily",
 	AutoCodes = "autoCodes",
+	AutoRig = "autoRig",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
@@ -590,6 +593,535 @@ local function stepCodes()
 			end
 		end
 	end
+end
+
+-- Rig upgrades ----------------------------------------------------------------
+-- Your compute (TF) is what trains the next gen and what you get paid for. The
+-- hub works out the biggest compute jump your cash can buy for each PC: a
+-- better graphics card plus the RAM it needs and a power supply big enough for
+-- it. It buys them, walks over, opens the boxes, swaps the parts in (old ones
+-- are set down and sold back for half), switches the PC on and recycles the
+-- empty boxes. Parts you already own (crates, codes) are used for free.
+-- Robux-only (Halo) parts are never picked.
+local Hardware = {}
+do
+	local ok, mod = pcall(function()
+		return require(ReplicatedStorage.Balancing.Core.Hardware)
+	end)
+	elevate()
+	Hardware = ok and type(mod) == "table" and mod or {}
+end
+local partById = {}
+for _, part in ipairs(type(Hardware.Parts) == "table" and Hardware.Parts or {}) do
+	if type(part) == "table" and part.Id then
+		partById[part.Id] = part
+	end
+end
+local PREMISES_RANK = { Garage = 1, Apartment = 2, SmallWarehouse = 3, BigWarehouse = 4 }
+local rig = { busy = false, nextAt = 0, upgrades = 0, spent = 0, sold = 0, lastText = "", planText = "" }
+
+local function premisesRank(d)
+	return PREMISES_RANK[type(d.Premises) == "table" and d.Premises.Tier or "Garage"] or 1
+end
+local function canUse(part, d)
+	if type(part) ~= "table" or part.Exclusive or string.find(tostring(part.Id), "Halo", 1, true) then
+		return false
+	end
+	local unlock = type(part.Unlock) == "table" and part.Unlock or {}
+	if unlock.Gen and (tonumber(d.Training and d.Training.Gen) or -1) < unlock.Gen then
+		return false
+	end
+	if unlock.Premises and (PREMISES_RANK[unlock.Premises] or 99) > premisesRank(d) then
+		return false
+	end
+	if unlock.HandBuilt then
+		return false
+	end
+	return true
+end
+local function canBuy(part, d)
+	return canUse(part, d) and (tonumber(part.Price) or 0) > 0 and part.Sold ~= false
+end
+
+-- Loose parts and unopened boxes you own, by part id.
+local function inventory(lot)
+	local have = {}
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		local id
+		if item:GetAttribute("Kind") == "Box" then
+			if item:GetAttribute("Open") ~= true then
+				id = item:GetAttribute("Contains")
+			end
+		elseif item:GetAttribute("State") == "Loose" and item:GetAttribute("HostKind") ~= "Machine" then
+			id = item:GetAttribute("PartId")
+		end
+		if type(id) == "string" then
+			have[id] = (have[id] or 0) + 1
+		end
+	end
+	return have
+end
+
+local function machines(lot)
+	local list = {}
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		local raw = item:GetAttribute("MachineJson")
+		if item:GetAttribute("HostKind") == "Machine" and type(raw) == "string" then
+			local ok, tree = pcall(HttpService.JSONDecode, HttpService, raw)
+			if ok and type(tree) == "table" and type(tree.Case) == "table" then
+				table.insert(list, { model = item, tree = tree })
+			end
+		end
+	end
+	return list
+end
+
+-- Every part in a machine: { path = "Board/Gpu1", id, uid }.
+local function machineParts(tree)
+	local parts = {}
+	local function walk(node, prefix)
+		for socket, child in pairs(type(node.Sockets) == "table" and node.Sockets or {}) do
+			if type(child) == "table" and child.Id then
+				local path = prefix and (prefix .. "/" .. socket) or socket
+				table.insert(parts, { path = path, id = child.Id, uid = child.Uid })
+				walk(child, path)
+			end
+		end
+	end
+	walk(tree.Case, nil)
+	return parts
+end
+
+local function machineTF(tree)
+	local total = 0
+	for _, slot in ipairs(machineParts(tree)) do
+		local def = partById[slot.id]
+		if def and def.Kind == "Gpu" then
+			total += tonumber(def.Compute) or 0
+		end
+	end
+	return total
+end
+
+-- The best affordable upgrade for one machine, or nil.
+local function planFor(machine, d, cash, have)
+	local parts = machineParts(machine.tree)
+	local bySlot = {}
+	local watts = 0
+	for _, slot in ipairs(parts) do
+		bySlot[slot.path] = slot
+		watts += tonumber(partById[slot.id] and partById[slot.id].Watts) or 0
+	end
+	local board = bySlot.Board and partById[bySlot.Board.id]
+	local psu = bySlot.Psu and partById[bySlot.Psu.id]
+	if not board or type(board.Sockets) ~= "table" or not psu then
+		return nil
+	end
+	local gpuSlots, ramSlots = {}, {}
+	for _, socket in ipairs(board.Sockets) do
+		local path = "Board/" .. socket.Id
+		local current = bySlot[path] and partById[bySlot[path].id]
+		if socket.Kind == "Gpu" then
+			table.insert(gpuSlots, { path = path, def = current })
+		elseif socket.Kind == "Ram" then
+			table.insert(ramSlots, { path = path, def = current })
+		end
+	end
+	if #gpuSlots == 0 then
+		return nil
+	end
+	-- The weakest card (an empty socket first) is the one to replace.
+	table.sort(gpuSlots, function(a, b)
+		return (a.def and tonumber(a.def.Compute) or 0) < (b.def and tonumber(b.def.Compute) or 0)
+	end)
+	local target = gpuSlots[1]
+	local oldTF = target.def and tonumber(target.def.Compute) or 0
+	local otherNeed = 0
+	for index = 2, #gpuSlots do
+		otherNeed += gpuSlots[index].def and tonumber(gpuSlots[index].def.RamNeedGB) or 0
+	end
+	table.sort(ramSlots, function(a, b)
+		return (a.def and tonumber(a.def.RamGB) or 0) < (b.def and tonumber(b.def.RamGB) or 0)
+	end)
+
+	local function price(id)
+		if (have[id] or 0) > 0 then
+			return 0
+		end
+		return tonumber(partById[id] and partById[id].Price) or math.huge
+	end
+
+	local best
+	for _, card in pairs(partById) do
+		if card.Kind == "Gpu" and (tonumber(card.Compute) or 0) > oldTF and canUse(card, d) and (canBuy(card, d) or (have[card.Id] or 0) > 0) then
+			local cost = price(card.Id)
+			local newWatts = watts - (target.def and tonumber(target.def.Watts) or 0) + (tonumber(card.Watts) or 0)
+			local need = otherNeed + (tonumber(card.RamNeedGB) or 0)
+			-- RAM: swap the smallest sticks for one stick type until there is enough.
+			local ramPlan, ramCost, ramWatts = {}, 0, 0
+			local current = 0
+			for _, slot in ipairs(ramSlots) do
+				current += slot.def and tonumber(slot.def.RamGB) or 0
+			end
+			if current < need then
+				local found
+				for _, stick in pairs(partById) do
+					if stick.Kind == "Ram" and canUse(stick, d) and (canBuy(stick, d) or (have[stick.Id] or 0) > 0) then
+						local total = current
+						local list, cost2, wattDelta = {}, 0, 0
+						for _, slot in ipairs(ramSlots) do
+							if total >= need then
+								break
+							end
+							local old = slot.def and tonumber(slot.def.RamGB) or 0
+							if (tonumber(stick.RamGB) or 0) > old then
+								total += (tonumber(stick.RamGB) or 0) - old
+								cost2 += price(stick.Id)
+								wattDelta += (tonumber(stick.Watts) or 0) - (slot.def and tonumber(slot.def.Watts) or 0)
+								table.insert(list, { path = slot.path, id = stick.Id, old = slot.def and slot.def.Id })
+							end
+						end
+						if total >= need and (not found or cost2 < found.cost) then
+							found = { list = list, cost = cost2, watts = wattDelta }
+						end
+					end
+				end
+				if not found then
+					ramPlan = nil
+				else
+					ramPlan, ramCost, ramWatts = found.list, found.cost, found.watts
+				end
+			end
+			if ramPlan then
+				newWatts += ramWatts
+				local psuPlan
+				if newWatts > (tonumber(psu.CapacityWatts) or 0) then
+					local cheapest
+					for _, supply in pairs(partById) do
+						if supply.Kind == "Psu" and (tonumber(supply.CapacityWatts) or 0) >= newWatts and canUse(supply, d) and (canBuy(supply, d) or (have[supply.Id] or 0) > 0) then
+							if not cheapest or price(supply.Id) < price(cheapest.Id) then
+								cheapest = supply
+							end
+						end
+					end
+					psuPlan = cheapest and { path = "Psu", id = cheapest.Id, old = psu.Id } or false
+				end
+				if psuPlan ~= false then
+					local total = cost + ramCost + (psuPlan and price(psuPlan.id) or 0)
+					local gain = (tonumber(card.Compute) or 0) - oldTF
+					if total <= cash and (not best or gain > best.gain or (gain == best.gain and total < best.cost)) then
+						local steps = {}
+						if psuPlan then
+							table.insert(steps, psuPlan)
+						end
+						for _, step in ipairs(ramPlan) do
+							table.insert(steps, step)
+						end
+						table.insert(steps, { path = target.path, id = card.Id, old = target.def and target.def.Id })
+						best = { machine = machine, steps = steps, cost = total, gain = gain, card = card, newWatts = newWatts }
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function partName(id)
+	return partById[id] and partById[id].Name or tostring(id)
+end
+
+local function describePlan(plan)
+	local names = {}
+	for _, step in ipairs(plan.steps) do
+		table.insert(names, partName(step.id))
+	end
+	return string.format("%s for $%s: +%d TF", table.concat(names, " + "), shortNumber(plan.cost), plan.gain)
+end
+
+-- Moving and hands ----------------------------------------------------------
+local function rootPart()
+	local character = LocalPlayer.Character
+	return character and character:FindFirstChild("HumanoidRootPart"), character and character:FindFirstChildOfClass("Humanoid"), character
+end
+-- Walks up to stand `gap` studs from a model (a normal walk, never a teleport).
+local function walkNear(model, gap)
+	local root, humanoid = rootPart()
+	if not root or not humanoid then
+		return false
+	end
+	local started = os.clock()
+	while os.clock() - started < 15 and running() do
+		if not model.Parent then
+			return false
+		end
+		local target = model:GetPivot().Position
+		local me = Vector3.new(root.Position.X, 0, root.Position.Z)
+		local there = Vector3.new(target.X, 0, target.Z)
+		if (there - me).Magnitude <= gap + 1 then
+			humanoid:MoveTo(root.Position)
+			return true
+		end
+		local stop = there + (me - there).Unit * gap
+		humanoid:MoveTo(Vector3.new(stop.X, root.Position.Y, stop.Z))
+		task.wait(0.2)
+	end
+	return false
+end
+local function floorSpot(model)
+	local root, _, character = rootPart()
+	if not root then
+		return nil
+	end
+	local params = RaycastParams.new()
+	params.FilterDescendantsInstances = { character, model }
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local hit = Workspace:Raycast((root.CFrame * CFrame.new(0, 0, -1.5)).Position, Vector3.new(0, -20, 0), params)
+	return hit and CFrame.new(hit.Position + Vector3.new(0, model:GetExtentsSize().Y / 2, 0))
+end
+local function findPart(lot, uid)
+	for _, item in ipairs(lot:GetDescendants()) do
+		if item:GetAttribute("Uid") == uid then
+			return item
+		end
+	end
+	return nil
+end
+local function loosePart(lot, id)
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		if item:GetAttribute("PartId") == id and item:GetAttribute("State") == "Loose" and item:GetAttribute("Kind") ~= "Box" and item:GetAttribute("HostKind") ~= "Machine" then
+			return item
+		end
+	end
+	return nil
+end
+local function closedBox(lot, id)
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Contains") == id and item:GetAttribute("Open") ~= true then
+			return item
+		end
+	end
+	return nil
+end
+-- Anything still in your hands goes down on the floor.
+local function emptyHands(lot)
+	for _, item in ipairs(lot:GetDescendants()) do
+		if item:GetAttribute("State") == "Held" and type(item:GetAttribute("Uid")) == "string" then
+			local spot = floorSpot(item)
+			if spot then
+				invoke("PartIntent", "PutDown", item:GetAttribute("Uid"), spot)
+				task.wait(0.4)
+			end
+		end
+	end
+end
+
+-- Takes the old part out (and sells it) and seats the new one.
+local function installStep(lot, machine, step)
+	local case = machine.model
+	local caseUid = case:GetAttribute("Uid")
+	local ok, tree = pcall(HttpService.JSONDecode, HttpService, case:GetAttribute("MachineJson") or "")
+	local current
+	if ok and type(tree) == "table" then
+		for _, slot in ipairs(machineParts(tree)) do
+			if slot.path == step.path then
+				current = slot
+			end
+		end
+	end
+	if current and current.id == step.id then
+		return true
+	end
+	local new = loosePart(lot, step.id)
+	if not new then
+		return false, "No " .. partName(step.id) .. " to fit"
+	end
+	if current and current.uid then
+		walkNear(case, 4)
+		local old = findPart(lot, current.uid)
+		local took = invoke("PartIntent", "Take", current.uid)
+		task.wait(0.4)
+		if not took or not old or old:GetAttribute("State") ~= "Held" then
+			return false, "Couldn't take the old " .. partName(current.id) .. " out"
+		end
+		local spot = floorSpot(old)
+		invoke("PartIntent", "PutDown", current.uid, spot)
+		task.wait(0.5)
+		local sold, value = invoke("ShopIntent", "Sell", current.uid)
+		if sold and value ~= false then
+			rig.sold += tonumber(value) or 0
+		end
+		task.wait(0.3)
+	end
+	local uid = new:GetAttribute("Uid")
+	walkNear(new, 3)
+	invoke("PartIntent", "Take", uid)
+	task.wait(0.4)
+	walkNear(case, 4)
+	local seated, code, why = invoke("PartIntent", "Seat", uid, caseUid, step.path)
+	task.wait(0.8)
+	if new:GetAttribute("State") ~= "Seated" then
+		emptyHands(lot)
+		return false, "Couldn't fit the " .. partName(step.id) .. ": " .. tostring(why or code or seated)
+	end
+	return true
+end
+
+local function recycleBoxes(lot)
+	local bin = lot:FindFirstChild("Building") and lot.Building:FindFirstChild("RecycleBin")
+	if not bin then
+		return
+	end
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") == true then
+			local uid = item:GetAttribute("Uid")
+			walkNear(item, 3)
+			invoke("PartIntent", "Take", uid)
+			task.wait(0.4)
+			walkNear(bin, 3)
+			invoke("PartIntent", "Recycle", uid)
+			task.wait(0.5)
+			if item.Parent then
+				emptyHands(lot)
+			end
+		end
+	end
+end
+
+local function powerOn(machine)
+	local case = machine.model
+	if case:GetAttribute("Running") ~= true then
+		invoke("PartIntent", "Power", case:GetAttribute("Uid"))
+		task.wait(1)
+	end
+end
+
+local function doUpgrade(plan)
+	local lot = myLot()
+	local have = inventory(lot)
+	-- 1. Buy what you don't own yet.
+	for _, step in ipairs(plan.steps) do
+		if (have[step.id] or 0) > 0 then
+			have[step.id] -= 1
+		else
+			local ok, reply = invoke("ShopIntent", "Buy", step.id, 1, LocalPlayer.UserId)
+			if not ok or reply == false then
+				return false, "Couldn't buy the " .. partName(step.id)
+			end
+			rig.spent += tonumber(partById[step.id] and partById[step.id].Price) or 0
+		end
+	end
+	-- 2. Wait for the van, then open as many boxes as each part is needed.
+	local wanted = {}
+	for _, step in ipairs(plan.steps) do
+		wanted[step.id] = (wanted[step.id] or 0) + 1
+	end
+	local function count(id)
+		local loose, boxed = 0, {}
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			if item:GetAttribute("Kind") == "Box" then
+				if item:GetAttribute("Contains") == id and item:GetAttribute("Open") ~= true then
+					table.insert(boxed, item)
+				end
+			elseif item:GetAttribute("PartId") == id and item:GetAttribute("State") == "Loose" and item:GetAttribute("HostKind") ~= "Machine" then
+				loose += 1
+			end
+		end
+		return loose, boxed
+	end
+	local started = os.clock()
+	while os.clock() - started < 150 and running() do
+		local waiting = false
+		for id, need in pairs(wanted) do
+			local loose, boxed = count(id)
+			if loose + #boxed < need then
+				waiting = true
+			end
+		end
+		if not waiting then
+			break
+		end
+		rig.lastText = "Waiting for the delivery"
+		task.wait(1)
+	end
+	for id, need in pairs(wanted) do
+		local loose, boxed = count(id)
+		for index = 1, math.max(0, need - loose) do
+			local box = boxed[index]
+			if box then
+				walkNear(box, 3)
+				invoke("PartIntent", "OpenBox", box:GetAttribute("Uid"))
+				task.wait(0.8)
+			end
+		end
+	end
+	-- 3. Swap the parts in: power supply first, then RAM, then the card.
+	for _, step in ipairs(plan.steps) do
+		rig.lastText = "Fitting the " .. partName(step.id)
+		local ok, why = installStep(lot, plan.machine, step)
+		if not ok then
+			powerOn(plan.machine)
+			return false, why
+		end
+		task.wait(0.5)
+	end
+	powerOn(plan.machine)
+	recycleBoxes(lot)
+	return true
+end
+
+local function stepRig()
+	if STATE.autoRig ~= true or rig.busy or os.clock() < rig.nextAt then
+		return
+	end
+	rig.nextAt = os.clock() + 20
+	local d = data()
+	local lot = myLot()
+	if not d or not lot or not rootPart() then
+		return
+	end
+	-- Never in the last stretch of a run, when the glitches come.
+	local run = type(d.Training) == "table" and type(d.Training.Run) == "table" and d.Training.Run or {}
+	if run.Active == true and (tonumber(run.Done) or 0) >= (tonumber(run.Size) or math.huge) * 0.9 then
+		rig.planText = "Waiting for the end of this run"
+		return
+	end
+	local have = inventory(lot)
+	local cash = tonumber(d.Economy and d.Economy.Cash) or 0
+	local best
+	for _, machine in ipairs(machines(lot)) do
+		local plan = planFor(machine, d, cash, have)
+		if plan and (not best or plan.gain > best.gain) then
+			best = plan
+		end
+	end
+	if not best then
+		-- Show what the next upgrade needs.
+		local cheapest
+		for _, machine in ipairs(machines(lot)) do
+			local plan = planFor(machine, d, math.huge, have)
+			if plan and (not cheapest or plan.cost < cheapest.cost) then
+				cheapest = plan
+			end
+		end
+		rig.planText = cheapest and ("Next: " .. describePlan(cheapest)) or "Your PC has the best parts you can use here"
+		return
+	end
+	rig.busy = true
+	rig.planText = "Now: " .. describePlan(best)
+	local ok, why = doUpgrade(best)
+	rig.busy = false
+	if ok then
+		rig.upgrades += 1
+		rig.lastText = "Upgraded: " .. describePlan(best)
+		notify("PC upgraded", partName(best.card.Id) .. " (+" .. best.gain .. " TF)")
+	else
+		rig.lastText = "Upgrade stopped: " .. tostring(why)
+		rig.nextAt = os.clock() + 60
+	end
+end
+STATE.rigPlan = function()
+	return rig.planText
 end
 
 -- Player helpers.
@@ -1878,7 +2410,7 @@ local function installHub()
 			Icon = "sparkles",
 			Callback = function()
 				elevate()
-				confirm("Use the recommended settings?", "Turns on auto training, glitch fixing, the free daily crate and codes. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on auto training, glitch fixing, PC upgrades, the free daily crate and codes. Your look settings stay as they are.", function()
 					for key, value in pairs(STATE.recommended or {}) do
 						STATE[key] = value
 					end
@@ -1903,6 +2435,13 @@ local function installHub()
 			end)
 		end)
 		trainInfo = info(trainBox, "Your AI", "Loading...")
+	end
+
+	local rigInfo
+	do
+		local rigBox = section(aiTab, "PC Upgrades", "cpu")
+		toggle(rigBox, "Auto Upgrade Rig", "autoRig", "Buys the biggest compute jump your cash allows: a better graphics card plus the RAM and power supply it needs. Walks over, opens the boxes, swaps the parts in, sells the old ones back for half, switches your PC on and recycles the boxes. Parts you already own are used first. Never during the last 10% of a run")
+		rigInfo = info(rigBox, "Your PC", "Loading...")
 	end
 
 	do
@@ -2127,7 +2666,7 @@ local function installHub()
 			clock
 		))
 		local lines = {
-			string.format("Runs started %d  ·  Glitches fixed %d cords, %d breakers  ·  Daily crates %d  ·  Codes %d", train.started, glitch.fixed, glitch.breakers, daily.claimed, codes.redeemed),
+			string.format("Runs started %d  ·  Glitches fixed %d cords, %d breakers  ·  Daily crates %d  ·  Codes %d  ·  PC upgrades %d", train.started, glitch.fixed, glitch.breakers, daily.claimed, codes.redeemed, rig.upgrades),
 		}
 		if STATE.antiAfk == true then
 			lines[#lines + 1] = STATE.antiAfkOperational == true and "Anti AFK active" or "Anti AFK waiting for idle"
@@ -2159,6 +2698,27 @@ local function installHub()
 			rows[#rows + 1] = codes.lastText
 		end
 		setInfo(trainInfo, table.concat(rows, "\n"))
+
+		local pcRows = {}
+		local lot = myLot()
+		for index, machine in ipairs(lot and machines(lot) or {}) do
+			local gpus = {}
+			for _, slot in ipairs(machineParts(machine.tree)) do
+				local def = partById[slot.id]
+				if def and (def.Kind == "Gpu" or def.Kind == "Psu") then
+					table.insert(gpus, def.Name)
+				end
+			end
+			pcRows[#pcRows + 1] = string.format("PC %d: %d TF (%s)%s", index, machineTF(machine.tree), table.concat(gpus, ", "), machine.model:GetAttribute("Running") == true and "" or " · OFF")
+		end
+		if rig.planText ~= "" then
+			pcRows[#pcRows + 1] = rig.planText
+		end
+		if rig.lastText ~= "" then
+			pcRows[#pcRows + 1] = rig.lastText
+		end
+		pcRows[#pcRows + 1] = string.format("Upgrades %d · spent $%s · sold old parts for $%s", rig.upgrades, shortNumber(rig.spent), shortNumber(rig.sold))
+		setInfo(rigInfo, table.concat(pcRows, "\n"))
 	end
 
 	task.spawn(function()
@@ -2258,7 +2818,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.0.0"
+STATE.version = "1.1.0"
 
 if running() then
 	elevate()
@@ -2281,9 +2841,24 @@ task.spawn(function()
 			end
 			elevate()
 		end
-		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true
+		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoRig == true
 		STATE.status = anyOn and "Running" or "Idle (turn features on)"
 		task.wait(0.5)
+	end
+end)
+
+-- PC upgrades walk and wait for deliveries, so they get their own loop.
+task.spawn(function()
+	elevate()
+	task.wait(5)
+	while running() do
+		local ok, err = pcall(stepRig)
+		if not ok then
+			rig.busy = false
+			STATE.lastError = tostring(err)
+		end
+		elevate()
+		task.wait(2)
 	end
 end)
 
