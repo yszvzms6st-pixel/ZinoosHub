@@ -1,0 +1,2306 @@
+-- Zinoos hub for Build an AI.
+-- Same WindUI window as the other Zinoos games. It starts your next training
+-- run as soon as the last one ships, fixes the glitches near the end of a run
+-- (plugs loose cords back in, flips tripped breakers on), opens the free
+-- daily crate and redeems codes.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+if game.GameId ~= 10776505075 then
+	warn("[Zinoos hub] This only runs in Build an AI")
+	return
+end
+
+local function elevate()
+	if typeof(setthreadidentity) == "function" then
+		pcall(setthreadidentity, 8)
+	end
+end
+elevate()
+
+local LocalPlayer = Players.LocalPlayer
+local genv = getgenv()
+
+-- One copy at a time: a new run stops the old one first.
+if typeof(genv.ZinoosAIStop) == "function" then
+	pcall(genv.ZinoosAIStop)
+	elevate()
+end
+genv.ZinoosAIGen = (typeof(genv.ZinoosAIGen) == "number" and genv.ZinoosAIGen or 0) + 1
+local token = genv.ZinoosAIGen
+local function running()
+	return genv.ZinoosAIGen == token
+end
+
+local STATE = {
+	_gen = token,
+	autoTrain = true,
+	autoFixGlitches = true,
+	autoDaily = true,
+	autoCodes = true,
+	antiAfk = true,
+	autoReconnect = false,
+	noPausePopup = true,
+	fpsBoost = false,
+	disable3d = false,
+	hideOnStart = true,
+	streamerMode = false,
+	notifications = true,
+	toggleKey = "RightControl",
+	hubSize = "Compact",
+	windTheme = "Zinoos",
+	toggleControls = {},
+	status = "Starting",
+	detail = "",
+}
+genv.ZinoosAIState = STATE
+
+-- This account is the hub owner; the menu shows an Admin tag only for them.
+STATE.adminIds = {
+	[9346336323] = true,
+}
+STATE.admin = STATE.adminIds[LocalPlayer.UserId] == true
+
+local runtime = { connections = {}, cleanups = {} }
+local function trackConnection(connection)
+	table.insert(runtime.connections, connection)
+	return connection
+end
+local function hubCleanup(fn)
+	table.insert(runtime.cleanups, fn)
+end
+
+local function shutdownHub()
+	if genv.ZinoosAIGen == token then
+		genv.ZinoosAIGen = token + 1
+	end
+	STATE._unloaded = true
+	STATE.walkSpeed = false
+	STATE.noPausePopup = false
+	for _, connection in ipairs(runtime.connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(runtime.connections)
+	for index = #runtime.cleanups, 1, -1 do
+		pcall(runtime.cleanups[index])
+		runtime.cleanups[index] = nil
+	end
+end
+genv.ZinoosAIStop = shutdownHub
+local function unloadHub()
+	shutdownHub()
+end
+
+local CONFIG_PATH = "Rayfield/Configurations/ZinoosHub/BuildAnAI_" .. tostring(LocalPlayer.UserId) .. ".rfld"
+
+local FLAG_KEYS = {
+	AutoTrain = "autoTrain",
+	AutoFixGlitches = "autoFixGlitches",
+	AutoDaily = "autoDaily",
+	AutoCodes = "autoCodes",
+	AntiAfk = "antiAfk",
+	AutoReconnect = "autoReconnect",
+	NoPausePopup = "noPausePopup",
+	FpsBoost = "fpsBoost",
+	Disable3d = "disable3d",
+	HideOnStart = "hideOnStart",
+	StreamerMode = "streamerMode",
+	Notifications = "notifications",
+}
+
+local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
+local CHOICES = {
+	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
+	WindTheme = { key = "windTheme" },
+	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
+}
+
+local function loadSaved()
+	if typeof(readfile) ~= "function" or typeof(isfile) ~= "function" or not isfile(CONFIG_PATH) then
+		return
+	end
+	local ok, saved = pcall(function()
+		return HttpService:JSONDecode(readfile(CONFIG_PATH))
+	end)
+	if not ok or type(saved) ~= "table" then
+		return
+	end
+	for flag, key in pairs(FLAG_KEYS) do
+		if type(saved[flag]) == "boolean" then
+			STATE[key] = saved[flag]
+		end
+	end
+	for flag, choice in pairs(CHOICES) do
+		local value = saved[flag]
+		if type(value) == "string" and (not choice.options or table.find(choice.options, value)) then
+			STATE[choice.key] = value
+		end
+	end
+end
+
+local function saveConfig()
+	if typeof(writefile) ~= "function" then
+		return
+	end
+	if typeof(makefolder) == "function" then
+		pcall(makefolder, "Rayfield")
+		pcall(makefolder, "Rayfield/Configurations")
+		pcall(makefolder, "Rayfield/Configurations/ZinoosHub")
+	end
+	local payload = {}
+	for flag, key in pairs(FLAG_KEYS) do
+		payload[flag] = STATE[key] == true
+	end
+	for flag, choice in pairs(CHOICES) do
+		payload[flag] = STATE[choice.key]
+	end
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode(payload)
+	end)
+	if ok then
+		pcall(writefile, CONFIG_PATH, encoded)
+	end
+end
+STATE.writeConfig = saveConfig
+
+local stats = {}
+STATE.stats = stats
+STATE.activity = {}
+local function noteActivity(text)
+	if STATE.activity[#STATE.activity] == text then
+		return
+	end
+	table.insert(STATE.activity, text)
+	while #STATE.activity > 8 do
+		table.remove(STATE.activity, 1)
+	end
+end
+
+local function notify(title, message)
+	noteActivity(tostring(title) .. (message and message ~= "" and (" · " .. tostring(message)) or ""))
+	if STATE.notifications == false then
+		return
+	end
+	if typeof(STATE.toast) == "function" then
+		pcall(STATE.toast, { title = tostring(title), message = tostring(message or "") })
+	end
+end
+
+local SUFFIXES = { "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
+local function shortNumber(value)
+	value = tonumber(value) or 0
+	local sign = value < 0 and "-" or ""
+	value = math.abs(value)
+	if value < 1000 then
+		return sign .. tostring(math.floor(value))
+	end
+	local index = 0
+	while value >= 1000 and index < #SUFFIXES do
+		value /= 1000
+		index += 1
+	end
+	return sign .. string.format(value >= 100 and "%.0f%s" or "%.2f%s", value, SUFFIXES[index])
+end
+STATE.shortNumber = shortNumber
+
+local function attr(name)
+	return LocalPlayer:GetAttribute(name)
+end
+
+-- Several of the game's player attributes are JSON strings.
+local function jsonAttr(name)
+	local raw = attr(name)
+	if type(raw) ~= "string" or raw == "" then
+		return {}
+	end
+	local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+	return ok and type(decoded) == "table" and decoded or {}
+end
+
+-- Game data and remotes.
+-- Your save is the game's own replica (DataController.GetLocalData().Data):
+-- Training (gen, run, grade), Economy (cash), Lot (parts, cords), Shop (daily).
+local Net = ReplicatedStorage:WaitForChild("Shared", 30) and ReplicatedStorage.Shared:WaitForChild("RBXUtil", 30) and ReplicatedStorage.Shared.RBXUtil:WaitForChild("Net", 30)
+
+local DataController = nil
+local function dataController()
+	if DataController then
+		return DataController
+	end
+	local ok, mod = pcall(function()
+		local scripts = LocalPlayer:WaitForChild("PlayerScripts", 10)
+		return require(scripts.Client.Init.Data.DataController)
+	end)
+	elevate()
+	if ok and type(mod) == "table" and type(mod.GetLocalData) == "function" then
+		DataController = mod
+	end
+	return DataController
+end
+
+local function data()
+	local controller = dataController()
+	if not controller then
+		return nil
+	end
+	local ok, replica = pcall(controller.GetLocalData, controller)
+	elevate()
+	if ok and type(replica) == "table" and type(replica.Data) == "table" then
+		return replica.Data
+	end
+	return nil
+end
+STATE.data = data
+
+local function invoke(name, ...)
+	local remote = Net and Net:FindFirstChild("RF/" .. name)
+	if not remote then
+		return false, "NoRemote"
+	end
+	local result = table.pack(pcall(remote.InvokeServer, remote, ...))
+	elevate()
+	if not result[1] then
+		return false, tostring(result[2])
+	end
+	return result[2], result[3], result[4]
+end
+
+local Balancing = {}
+do
+	local ok, training = pcall(function()
+		return require(ReplicatedStorage.Balancing.Core.Training)
+	end)
+	elevate()
+	Balancing.Training = ok and type(training) == "table" and training or nil
+end
+
+local function genDef(gen)
+	local defs = Balancing.Training and Balancing.Training.Generations
+	if type(defs) ~= "table" then
+		return nil
+	end
+	for _, def in ipairs(defs) do
+		if def.Gen == gen then
+			return def
+		end
+	end
+	return nil
+end
+
+local function genName(gen)
+	local def = genDef(gen)
+	return def and def.Name or ("Gen " .. tostring(gen))
+end
+
+local function myLot()
+	local lots = Workspace:FindFirstChild("Street") and Workspace.Street:FindFirstChild("Lots")
+	if not lots then
+		return nil
+	end
+	for _, lot in ipairs(lots:GetChildren()) do
+		if lot:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+			return lot
+		end
+	end
+	return nil
+end
+STATE.myLot = myLot
+
+local function cash()
+	local d = data()
+	return d and type(d.Economy) == "table" and tonumber(d.Economy.Cash) or 0
+end
+
+-- Training --------------------------------------------------------------------
+-- A run trains the next generation of your AI. It finishes with a test and
+-- "ships", which raises your pay per TF of compute. With no run going your
+-- compute only serves the model you have. The hub starts the next run as soon
+-- as the last one is done, and resumes a paused one.
+local train = { started = 0, nextAt = 0, lastText = "", shipped = 0 }
+local function stepTrain()
+	if STATE.autoTrain ~= true or os.clock() < train.nextAt then
+		return
+	end
+	local d = data()
+	local t = d and d.Training
+	if type(t) ~= "table" or type(t.Run) ~= "table" then
+		return
+	end
+	local run = t.Run
+	if run.Active == true then
+		if run.Paused == true then
+			train.nextAt = os.clock() + 10
+			local ok, reply, why = invoke("TrainingIntent", "PauseRun", false)
+			train.lastText = ok and reply ~= false and "Resumed the paused run" or ("Resume failed: " .. tostring(why or reply))
+			noteActivity(train.lastText)
+		end
+		return
+	end
+	local nextGen = (tonumber(t.Gen) or -1) + 1
+	local def = genDef(nextGen)
+	if not def then
+		train.lastText = "Every generation is trained"
+		train.nextAt = os.clock() + 60
+		return
+	end
+	train.nextAt = os.clock() + 15
+	local ok, reply, why = invoke("TrainingIntent", "StartRun")
+	if ok and reply ~= false then
+		train.started += 1
+		train.lastText = string.format("Started training Gen %d: %s", nextGen, def.Name)
+		notify("Training started", string.format("Gen %d: %s", nextGen, def.Name))
+	else
+		local text = type(why) == "string" and why or tostring(reply)
+		train.lastText = "Can't start Gen " .. nextGen .. ": " .. text
+		-- "That model needs a bigger building": no point asking every 15 s.
+		if def.NeedsPremises then
+			train.nextAt = os.clock() + 120
+		end
+	end
+end
+
+-- Glitches --------------------------------------------------------------------
+-- Near the end of a run the game throws a glitch at you: a network cord pops
+-- out (LOOSE CORD) or a breaker flips off (POWER BLIP). Training stops until
+-- it's fixed, and a fix within 25 s keeps the grade (an A or S pays more). The
+-- hub remembers where every cord was plugged in, picks the loose end up and
+-- plugs it back, and flips tripped breakers back on (only when the circuit
+-- isn't overloaded, or it would trip again straight away).
+local glitch = { ports = {}, fixed = 0, breakers = 0, lastText = "", busy = false, flipAt = {} }
+local function cordEnds(lot)
+	local list = {}
+	local cables = lot and lot:FindFirstChild("Cables")
+	if not cables then
+		return list
+	end
+	for _, cable in ipairs(cables:GetChildren()) do
+		for _, item in ipairs(cable:GetChildren()) do
+			if item:IsA("Model") and item:GetAttribute("Kind") == "Plug" and type(item:GetAttribute("Uid")) == "string" then
+				table.insert(list, item)
+			end
+		end
+	end
+	return list
+end
+
+local function rememberPorts()
+	for _, plug in ipairs(cordEnds(myLot())) do
+		local port = plug:GetAttribute("Port")
+		if plug:GetAttribute("State") == "Plugged" and type(port) == "string" and port ~= "" then
+			glitch.ports[plug:GetAttribute("Uid")] = port
+		end
+	end
+end
+
+-- A port is "host/port": the host is a machine in Objects (its Uid) or a
+-- fixture in the building (Router, Outlet1). The game wants the host itself.
+local function hostOf(lot, name)
+	local objects = lot:FindFirstChild("Objects")
+	local found = objects and objects:FindFirstChild(name)
+	if found then
+		return found
+	end
+	local building = lot:FindFirstChild("Building")
+	found = building and building:FindFirstChild(name, true)
+	if found then
+		return found
+	end
+	for _, item in ipairs(lot:GetDescendants()) do
+		if item:GetAttribute("Uid") == name then
+			return item
+		end
+	end
+	return nil
+end
+
+local function fixCords()
+	local fixedAny = false
+	local lot = myLot()
+	for _, plug in ipairs(cordEnds(lot)) do
+		local uid = plug:GetAttribute("Uid")
+		local port = glitch.ports[uid]
+		if plug:GetAttribute("State") == "Loose" and plug:GetAttribute("Glitch") == true and port then
+			local hostName, name = string.match(port, "^([^/]+)/(.+)$")
+			local host = hostName and hostOf(lot, hostName)
+			if host and name then
+				local intent = plug:GetAttribute("Intent")
+				intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent"
+				invoke(intent, "Take", uid)
+				task.wait(0.25)
+				local ok, reply, why = invoke(intent, "Plug", uid, host, name)
+				task.wait(0.3)
+				if plug:GetAttribute("State") == "Plugged" then
+					glitch.fixed += 1
+					fixedAny = true
+					glitch.lastText = "Plugged the " .. tostring(plug:GetAttribute("Title") or "cord") .. " back in"
+					notify("Glitch fixed", glitch.lastText)
+				else
+					glitch.lastText = "Couldn't replug the cord: " .. tostring(why or reply or ok)
+					-- Don't leave it in your hands.
+					invoke(intent, "PutBack", uid)
+				end
+			end
+		end
+	end
+	return fixedAny
+end
+
+local function fixBreakers()
+	local lot = myLot()
+	local building = lot and lot:FindFirstChild("Building")
+	local panel = building and building:FindFirstChild("Panel")
+	if not panel then
+		return false
+	end
+	local circuits = tonumber(panel:GetAttribute("Circuits")) or 0
+	local fixedAny = false
+	for i = 1, math.max(circuits, 8) do
+		local on = panel:GetAttribute("Breaker" .. i .. "On")
+		if on == false and os.clock() >= (glitch.flipAt[i] or 0) then
+			local watts = tonumber(panel:GetAttribute("Breaker" .. i .. "Watts")) or 0
+			local capacity = tonumber(panel:GetAttribute("Breaker" .. i .. "Capacity")) or math.huge
+			glitch.flipAt[i] = os.clock() + 20
+			if watts <= capacity then
+				local ok, reply, why = invoke("BreakerIntent", i, true)
+				task.wait(0.4)
+				if panel:GetAttribute("Breaker" .. i .. "On") == true then
+					glitch.breakers += 1
+					fixedAny = true
+					glitch.lastText = "Flipped breaker " .. i .. " back on"
+					notify("Glitch fixed", glitch.lastText)
+				else
+					glitch.lastText = "Breaker " .. i .. " didn't flip: " .. tostring(why or reply or ok)
+				end
+			else
+				glitch.lastText = string.format("Breaker %d is overloaded (%dW of %dW): unplug something from it", i, watts, capacity)
+			end
+		end
+	end
+	return fixedAny
+end
+
+local function stepGlitches()
+	rememberPorts()
+	if STATE.autoFixGlitches ~= true or glitch.busy then
+		return
+	end
+	glitch.busy = true
+	pcall(fixCords)
+	pcall(fixBreakers)
+	glitch.busy = false
+end
+STATE.fixNow = function()
+	glitch.flipAt = {}
+	local was = STATE.autoFixGlitches
+	STATE.autoFixGlitches = true
+	glitch.busy = false
+	local cords = select(2, pcall(fixCords))
+	local breakers = select(2, pcall(fixBreakers))
+	STATE.autoFixGlitches = was
+	return cords == true or breakers == true
+end
+
+-- Daily crate -----------------------------------------------------------------
+local daily = { nextAt = 0, claimed = 0, lastText = "" }
+local function stepDaily()
+	if STATE.autoDaily ~= true or os.clock() < daily.nextAt then
+		return
+	end
+	daily.nextAt = os.clock() + 300
+	local ok, reply = invoke("CrateIntent", "Daily", "Daily")
+	if ok and type(reply) == "table" and reply.Ok == true then
+		daily.claimed += 1
+		daily.lastText = "Claimed the free daily crate"
+		notify("Daily crate", "Claimed")
+	elseif type(reply) == "table" and reply.Code then
+		daily.lastText = "Daily crate: " .. tostring(reply.Code)
+	end
+end
+
+-- Codes -----------------------------------------------------------------------
+-- The game ships its code list (Balancing.Core.Codes): 10-minute income and
+-- training boosts, and crates. The hub redeems every enabled code you haven't
+-- used. A training boost is only used while a run is going, so it isn't wasted.
+local codes = { nextAt = 0, redeemed = 0, lastText = "" }
+local function codeList()
+	local ok, mod = pcall(function()
+		return require(ReplicatedStorage.Balancing.Core.Codes)
+	end)
+	elevate()
+	return ok and type(mod) == "table" and type(mod.Definitions) == "table" and mod.Definitions or {}
+end
+local function redeemCode(code)
+	local remote = Net and Net:FindFirstChild("RF/RedeemCodeRF")
+	if not remote then
+		return false, "Not loaded yet"
+	end
+	local ok, reply = pcall(remote.InvokeServer, remote, code)
+	elevate()
+	if not ok then
+		return false, tostring(reply)
+	end
+	if type(reply) == "table" then
+		return reply.Success == true, tostring(reply.Message or "")
+	end
+	return reply == true, tostring(reply)
+end
+STATE.redeemCode = redeemCode
+local function stepCodes()
+	if STATE.autoCodes ~= true or os.clock() < codes.nextAt then
+		return
+	end
+	codes.nextAt = os.clock() + 30
+	local d = data()
+	if not d then
+		return
+	end
+	local used = type(d.RedeemedCodes) == "table" and d.RedeemedCodes or {}
+	local training = type(d.Training) == "table" and type(d.Training.Run) == "table" and d.Training.Run.Active == true
+	for code, def in pairs(codeList()) do
+		if type(def) == "table" and def.Enabled ~= false and not used[code] then
+			local trainOnly = false
+			for _, reward in ipairs(type(def.Rewards) == "table" and def.Rewards or {}) do
+				if type(reward) == "table" and reward.Type == "Boost" and reward.Boost == "Train" then
+					trainOnly = true
+				end
+			end
+			if not trainOnly or training then
+				local ok, message = redeemCode(code)
+				if ok then
+					codes.redeemed += 1
+					codes.lastText = "Redeemed " .. code .. (message ~= "" and (": " .. message) or "")
+					notify("Code redeemed", code)
+				else
+					codes.lastText = "Code " .. code .. ": " .. message
+				end
+				task.wait(1)
+			elseif codes.lastText == "" then
+				codes.lastText = "Saving " .. code .. " (training boost) for the next run"
+			end
+		end
+	end
+end
+
+-- Player helpers.
+-- Roblox kicks you after 20 minutes with no input. Anti AFK clicks off-screen
+-- when that timer fires and nudges the mouse by a pixel or two every 90 s, which
+-- counts as input.
+local virtualInput = nil
+pcall(function()
+	virtualInput = game:GetService("VirtualInputManager")
+end)
+local pulseAntiAfk = function()
+	if not running() or STATE.antiAfk ~= true then
+		return false
+	end
+	local ok = pcall(function()
+		local virtual = game:GetService("VirtualUser") :: any
+		virtual:CaptureController()
+		virtual:ClickButton2(Vector2.new(-1, -1))
+	end)
+	if virtualInput then
+		local moved = pcall(function()
+			local camera = Workspace.CurrentCamera
+			local size = camera and camera.ViewportSize or Vector2.new(800, 600)
+			virtualInput:SendMouseMoveEvent(size.X * 0.5 + math.random(-3, 3), size.Y * 0.62 + math.random(-3, 3), game)
+		end)
+		ok = ok or moved
+	end
+	STATE.antiAfkOperational = ok
+	return ok
+end
+trackConnection(LocalPlayer.Idled:Connect(function()
+	pulseAntiAfk()
+end))
+local pauseGuisBefore = setmetatable({}, { __mode = "k" })
+local function restorePausePopup()
+	elevate()
+	for gui, enabled in pairs(pauseGuisBefore) do
+		if gui.Parent then
+			gui.Enabled = enabled
+		end
+	end
+	table.clear(pauseGuisBefore)
+end
+hubCleanup(restorePausePopup)
+local function hidePausePopup()
+	if STATE.noPausePopup ~= true then
+		restorePausePopup()
+		return
+	end
+	elevate()
+	local pause = CoreGui:FindFirstChild("RobloxNetworkPauseNotification")
+	if pause and pause:IsA("ScreenGui") then
+		if pauseGuisBefore[pause] == nil then
+			pauseGuisBefore[pause] = pause.Enabled
+		end
+		pause.Enabled = false
+	end
+end
+
+local reconnectPending = false
+pcall(function()
+	trackConnection(GuiService.ErrorMessageChanged:Connect(function(message)
+		if STATE.autoReconnect == true and reconnectPending ~= true and type(message) == "string" and message ~= "" then
+			reconnectPending = true
+			task.delay(2, function()
+				if not running() or STATE.autoReconnect ~= true then
+					reconnectPending = false
+					return
+				end
+				local ok = pcall(function()
+					TeleportService:Teleport(game.PlaceId, LocalPlayer)
+				end)
+				task.delay(ok and 15 or 0, function()
+					reconnectPending = false
+				end)
+			end)
+		end
+	end))
+end)
+
+-- AFK Black Screen + Potato Mode (shared Zinoos version).
+-- Black screen: stops drawing the world (GPU rests, PC runs cool) and covers
+-- the game with black and a live summary. It sits just under the hub menu, so
+-- the menu still opens on top. Potato: lowest graphics, plain materials, no
+-- decals, flat water, no shadows, fog, glow, particles or lights; all of it is
+-- remembered and put back when turned off.
+do
+	local perfRun = game:GetService("RunService")
+	local perfLighting = game:GetService("Lighting")
+	local perfWorkspace = game:GetService("Workspace")
+	local perfPlayers = game:GetService("Players")
+	local perfCore = game:GetService("CoreGui")
+	local perfStarted = os.clock()
+	local afkScreen = nil
+
+	local function perfShort(value)
+		if type(value) ~= "number" then
+			return tostring(value)
+		end
+		local suffixes = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td" }
+		local index = 1
+		local number = math.abs(value)
+		while number >= 1000 and index < #suffixes do
+			number /= 1000
+			index += 1
+		end
+		if index == #suffixes and number >= 1000 then
+			return string.format("%.2e", value)
+		end
+		local text = number >= 100 and string.format("%.0f", number) or string.format("%.2f", number):gsub("%.?0+$", "")
+		return (value < 0 and "-" or "") .. text .. suffixes[index]
+	end
+
+	local function perfLines()
+		local status = tostring(STATE.status or "Running")
+		if STATE.detail and tostring(STATE.detail) ~= "" then
+			status ..= "  ·  " .. tostring(STATE.detail)
+		end
+		local stats = {}
+		local board = perfPlayers.LocalPlayer and perfPlayers.LocalPlayer:FindFirstChild("leaderstats")
+		if board then
+			for _, value in ipairs(board:GetChildren()) do
+				if value:IsA("ValueBase") and #stats < 3 then
+					local ok, raw = pcall(function()
+						return value.Value
+					end)
+					if ok then
+						table.insert(stats, value.Name .. " " .. perfShort(tonumber(raw) or raw))
+					end
+				end
+			end
+		end
+		local seconds = math.floor(os.clock() - perfStarted)
+		local uptime = string.format("Running %d:%02d:%02d", seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+		return { status, table.concat(stats, "   ·   "), uptime }
+	end
+
+	local function perfParent()
+		local ok, hidden = pcall(function()
+			return typeof(gethui) == "function" and gethui() or nil
+		end)
+		return ok and hidden or perfCore
+	end
+
+	-- Just under the hub's menu (WindUI), wherever it lives.
+	local function perfOrder(parent)
+		local wind = parent:FindFirstChild("WindUI") or perfCore:FindFirstChild("WindUI", true)
+		if wind and wind:IsA("ScreenGui") then
+			return wind.DisplayOrder - 1
+		end
+		return 0
+	end
+
+	local function destroyScreen()
+		if afkScreen then
+			local gui = afkScreen
+			afkScreen = nil
+			pcall(function()
+				gui:Destroy()
+			end)
+		end
+	end
+
+	local function buildScreen()
+		local parent = perfParent()
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosAfkScreen"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		gui.DisplayOrder = perfOrder(parent)
+		local back = Instance.new("Frame")
+		back.Size = UDim2.fromScale(1, 1)
+		back.BackgroundColor3 = Color3.new(0, 0, 0)
+		back.BorderSizePixel = 0
+		back.Active = true
+		back.Parent = gui
+		local function label(y, size, color, bold)
+			local text = Instance.new("TextLabel")
+			text.BackgroundTransparency = 1
+			text.AnchorPoint = Vector2.new(0.5, 0.5)
+			text.Position = UDim2.fromScale(0.5, y)
+			text.Size = UDim2.new(0.9, 0, 0, size + 8)
+			text.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+			text.TextSize = size
+			text.TextColor3 = color
+			text.TextWrapped = true
+			text.Text = ""
+			text.Parent = back
+			return text
+		end
+		label(0.38, 30, Color3.fromRGB(162, 75, 255), true).Text = "ZINOOS HUB"
+		label(0.43, 13, Color3.fromRGB(150, 150, 160), true).Text = "AFK MODE  ·  THE HUB IS STILL RUNNING"
+		local rows = {
+			label(0.50, 18, Color3.fromRGB(235, 235, 245)),
+			label(0.55, 17, Color3.fromRGB(195, 195, 210)),
+			label(0.60, 15, Color3.fromRGB(150, 150, 165)),
+		}
+		label(0.68, 13, Color3.fromRGB(115, 115, 130)).Text = "Open the hub to turn off AFK Black Screen."
+		gui.Parent = parent
+		afkScreen = gui
+		task.spawn(function()
+			while afkScreen == gui and gui.Parent and running() do
+				local ok, lines = pcall(perfLines)
+				if ok then
+					for index, row in ipairs(rows) do
+						row.Text = lines[index] or ""
+					end
+				end
+				-- The menu may be built after the black screen: stay under it.
+				pcall(function()
+					local order = perfOrder(gui.Parent)
+					if gui.DisplayOrder ~= order then
+						gui.DisplayOrder = order
+					end
+				end)
+				task.wait(1)
+			end
+		end)
+	end
+
+	function STATE.apply3d()
+		local on = STATE.disable3d == true and running()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(not on)
+		end)
+		if on and not (afkScreen and afkScreen.Parent) then
+			pcall(buildScreen)
+		elseif not on then
+			destroyScreen()
+		end
+	end
+
+	local POTATO_EFFECTS = {
+		ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true, Sparkles = true,
+		PointLight = true, SpotLight = true, SurfaceLight = true,
+		BloomEffect = true, BlurEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true, ColorCorrectionEffect = true,
+	}
+	local potato = nil
+
+	local function potatoOne(profile, instance)
+		if potato ~= profile then
+			return
+		end
+		local class = instance.ClassName
+		if POTATO_EFFECTS[class] then
+			local ok, enabled = pcall(function()
+				return instance.Enabled
+			end)
+			if ok and enabled then
+				profile.enabled[instance] = true
+				pcall(function()
+					instance.Enabled = false
+				end)
+			end
+		elseif instance:IsA("BasePart") then
+			if profile.parts[instance] == nil then
+				local ok, saved = pcall(function()
+					return { instance.Material, instance.Reflectance, instance.CastShadow }
+				end)
+				if ok then
+					profile.parts[instance] = saved
+					pcall(function()
+						instance.Material = Enum.Material.SmoothPlastic
+						instance.Reflectance = 0
+						instance.CastShadow = false
+					end)
+				end
+			end
+		elseif class == "Decal" or class == "Texture" then
+			if profile.decals[instance] == nil then
+				profile.decals[instance] = instance.Transparency
+				pcall(function()
+					instance.Transparency = 1
+				end)
+			end
+		elseif class == "Atmosphere" then
+			if profile.atmosphere[instance] == nil then
+				profile.atmosphere[instance] = { instance.Density, instance.Haze, instance.Glare }
+				pcall(function()
+					instance.Density = 0
+					instance.Haze = 0
+					instance.Glare = 0
+				end)
+			end
+		end
+	end
+
+	function STATE.applyFpsBoost()
+		if STATE.fpsBoost == true and running() then
+			if potato then
+				return
+			end
+			local weak = { __mode = "k" }
+			local profile = {
+				enabled = setmetatable({}, weak),
+				parts = setmetatable({}, weak),
+				decals = setmetatable({}, weak),
+				atmosphere = setmetatable({}, weak),
+				connections = {},
+			}
+			potato = profile
+			pcall(function()
+				profile.quality = settings().Rendering.QualityLevel
+				settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+			end)
+			pcall(function()
+				profile.shadows = perfLighting.GlobalShadows
+				perfLighting.GlobalShadows = false
+			end)
+			pcall(function()
+				local terrain = perfWorkspace.Terrain
+				profile.water = { terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance }
+				terrain.WaterWaveSize = 0
+				terrain.WaterWaveSpeed = 0
+				terrain.WaterReflectance = 0
+			end)
+			for _, root in ipairs({ perfWorkspace, perfLighting }) do
+				table.insert(profile.connections, root.DescendantAdded:Connect(function(instance)
+					task.defer(potatoOne, profile, instance)
+				end))
+			end
+			task.spawn(function()
+				local stack = { perfWorkspace, perfLighting }
+				local done = 0
+				while #stack > 0 and potato == profile do
+					local current = table.remove(stack)
+					local ok, children = pcall(current.GetChildren, current)
+					if ok then
+						for _, child in ipairs(children) do
+							stack[#stack + 1] = child
+							potatoOne(profile, child)
+							done += 1
+							if done % 400 == 0 then
+								perfRun.Heartbeat:Wait()
+							end
+						end
+					end
+				end
+			end)
+		elseif potato then
+			local profile = potato
+			potato = nil
+			for _, connection in ipairs(profile.connections) do
+				pcall(function()
+					connection:Disconnect()
+				end)
+			end
+			pcall(function()
+				if profile.quality then
+					settings().Rendering.QualityLevel = profile.quality
+				end
+				if profile.shadows ~= nil then
+					perfLighting.GlobalShadows = profile.shadows
+				end
+				if profile.water then
+					local terrain = perfWorkspace.Terrain
+					terrain.WaterWaveSize = profile.water[1]
+					terrain.WaterWaveSpeed = profile.water[2]
+					terrain.WaterReflectance = profile.water[3]
+				end
+			end)
+			task.spawn(function()
+				local done = 0
+				local function step()
+					done += 1
+					if done % 400 == 0 then
+						perfRun.Heartbeat:Wait()
+					end
+				end
+				for instance in pairs(profile.enabled) do
+					pcall(function()
+						instance.Enabled = true
+					end)
+					step()
+				end
+				for part, saved in pairs(profile.parts) do
+					pcall(function()
+						part.Material = saved[1]
+						part.Reflectance = saved[2]
+						part.CastShadow = saved[3]
+					end)
+					step()
+				end
+				for decal, transparency in pairs(profile.decals) do
+					pcall(function()
+						decal.Transparency = transparency
+					end)
+					step()
+				end
+				for atmosphere, saved in pairs(profile.atmosphere) do
+					pcall(function()
+						atmosphere.Density = saved[1]
+						atmosphere.Haze = saved[2]
+						atmosphere.Glare = saved[3]
+					end)
+				end
+			end)
+		end
+	end
+
+	hubCleanup(function()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(true)
+		end)
+		destroyScreen()
+		STATE.fpsBoost = false
+		STATE.applyFpsBoost()
+	end)
+end
+
+function STATE.rejoin()
+	pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+	end)
+end
+
+local function publicServers()
+	local ok, body = pcall(function()
+		return game:HttpGet("https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100")
+	end)
+	local decoded = ok and select(2, pcall(HttpService.JSONDecode, HttpService, body))
+	local list = {}
+	for _, server in ipairs(type(decoded) == "table" and decoded.data or {}) do
+		if server.id ~= game.JobId and (tonumber(server.playing) or 0) < (tonumber(server.maxPlayers) or 0) then
+			list[#list + 1] = server
+		end
+	end
+	return list
+end
+
+function STATE.hop(lowest)
+	local list = publicServers()
+	if #list == 0 then
+		return false
+	end
+	local pick = list[math.random(1, #list)]
+	if lowest then
+		table.sort(list, function(a, b)
+			return (tonumber(a.playing) or 0) < (tonumber(b.playing) or 0)
+		end)
+		pick = list[1]
+	end
+	pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.id, LocalPlayer)
+	end)
+	return true
+end
+
+-- The dashboard is the same WindUI window the other Zinoos games use.
+local WINDUI_URL = "https://github.com/Footagesus/WindUI/releases/download/1.6.66/main.lua"
+
+local function loadWindUI()
+	local caches = type(genv.ZinoosWindUISources) == "table" and genv.ZinoosWindUISources or {}
+	genv.ZinoosWindUISources = caches
+	local source = caches[WINDUI_URL]
+	if type(source) ~= "string" or #source < 1000 then
+		local ok, body = pcall(function()
+			return game:HttpGet(WINDUI_URL)
+		end)
+		elevate()
+		if not ok or type(body) ~= "string" or #body < 1000 then
+			return nil, "download failed"
+		end
+		source = body
+		caches[WINDUI_URL] = source
+	end
+	local chunk, compileError = loadstring(source, "=WindUI")
+	if not chunk then
+		caches[WINDUI_URL] = nil
+		return nil, compileError
+	end
+	local ok, library = pcall(chunk)
+	elevate()
+	if not ok or type(library) ~= "table" then
+		caches[WINDUI_URL] = nil
+		return nil, tostring(library)
+	end
+	return library
+end
+
+local ZINOOS_THEME = {
+	Name = "Zinoos",
+	Accent = Color3.fromHex("#1c1733"),
+	Dialog = Color3.fromHex("#15111f"),
+	Outline = Color3.fromHex("#FFFFFF"),
+	Text = Color3.fromHex("#F5F7FB"),
+	Placeholder = Color3.fromHex("#9BA8BA"),
+	Background = Color3.fromHex("#0d0b14"),
+	Button = Color3.fromHex("#5b4bb5"),
+	Icon = Color3.fromHex("#b4a7ff"),
+	Toggle = Color3.fromHex("#8268FF"),
+	Slider = Color3.fromHex("#8268FF"),
+	Checkbox = Color3.fromHex("#8268FF"),
+	PanelBackground = Color3.fromHex("#FFFFFF"),
+	PanelBackgroundTransparency = 0.96,
+	SliderIcon = Color3.fromHex("#908F95"),
+	Primary = Color3.fromHex("#8268FF"),
+	LabelBackground = Color3.fromHex("#000000"),
+	LabelBackgroundTransparency = 0.83,
+	ElementBackground = Color3.fromHex("#1a1628"),
+	ElementBackgroundTransparency = 0,
+}
+
+local function installHub()
+	elevate()
+
+	local WindUI, loadError = loadWindUI()
+	if not WindUI then
+		warn("[Zinoos hub] Menu could not load (" .. tostring(loadError) .. "). Automation is still running with your saved settings.")
+		return
+	end
+	pcall(WindUI.AddTheme, WindUI, ZINOOS_THEME)
+	pcall(WindUI.SetNotificationLower, WindUI, true)
+	elevate()
+
+	local camera = Workspace.CurrentCamera
+	local view = camera and camera.ViewportSize or Vector2.new(1280, 720)
+	local touch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+	local small = touch or view.X < 900 or view.Y < 560
+	local themeName = type(STATE.windTheme) == "string" and STATE.windTheme ~= "" and STATE.windTheme or "Zinoos"
+	if type(WindUI.Themes) == "table" and WindUI.Themes[themeName] == nil then
+		themeName = "Zinoos"
+	end
+
+	local Window = WindUI:CreateWindow({
+		Title = "Zinoos Hub",
+		Icon = "sparkles",
+		Author = "Build an AI",
+		Folder = "ZinoosHub",
+		Size = small and UDim2.fromOffset(520, 330) or UDim2.fromOffset(720, 520),
+		MinSize = small and Vector2.new(420, 260) or Vector2.new(560, 360),
+		MaxSize = Vector2.new(900, 620),
+		Theme = themeName,
+		Resizable = true,
+		SideBarWidth = small and 150 or 190,
+		HideSearchBar = false,
+		ScrollBarEnabled = not small,
+		AutoScale = true,
+		ToggleKey = Enum.KeyCode[STATE.toggleKey] or Enum.KeyCode.RightControl,
+		User = { Enabled = true, Anonymous = false },
+		OpenButton = {
+			Title = "Zinoos Hub",
+			Icon = "sparkles",
+			CornerRadius = UDim.new(1, 0),
+			StrokeThickness = 2,
+			Color = ColorSequence.new(Color3.fromHex("8268FF"), Color3.fromHex("C084FC")),
+			OnlyMobile = false,
+			Enabled = true,
+			Draggable = true,
+			Position = UDim2.new(0.5, 0, 0, 6),
+		},
+	})
+	elevate()
+	if not Window then
+		warn("[Zinoos hub] Menu window could not be created.")
+		return
+	end
+
+	-- Recording mode (shared by every Zinoos game hub): one key hides the whole
+	-- hub (menu, Zinoos button, notifications, dropdowns) and brings it back.
+	-- Phones: tap the top-right corner 3 times fast. The setting is shared by
+	-- every game (ZinoosHub/recording.json).
+	if not STATE.recording then
+		local recording = { hidden = false, taps = {}, file = "ZinoosHub/recording.json", key = "End", startHidden = false }
+		STATE.recording = recording
+		do
+			local okRead, raw = pcall(function()
+				return isfile(recording.file) and readfile(recording.file) or nil
+			end)
+			local okJson, saved = pcall(function()
+				return raw and HttpService:JSONDecode(raw) or nil
+			end)
+			if okRead and okJson and type(saved) == "table" then
+				if type(saved.key) == "string" and pcall(function()
+					return Enum.KeyCode[saved.key]
+				end) then
+					recording.key = saved.key
+				end
+				recording.startHidden = saved.startHidden == true
+			end
+		end
+		function recording.save()
+			pcall(function()
+				if not isfolder("ZinoosHub") then
+					makefolder("ZinoosHub")
+				end
+				writefile(recording.file, HttpService:JSONEncode({ key = recording.key, startHidden = recording.startHidden }))
+			end)
+		end
+		function recording.apply()
+			elevate()
+			for _, name in ipairs({ "ScreenGui", "NotificationGui", "DropdownGui", "TooltipGui" }) do
+				local layer = WindUI[name]
+				if typeof(layer) == "Instance" and layer:IsA("ScreenGui") and layer.Enabled == recording.hidden then
+					pcall(function()
+						layer.Enabled = not recording.hidden
+					end)
+				end
+			end
+		end
+		function recording.set(hidden)
+			recording.hidden = hidden == true
+			recording.apply()
+		end
+		trackConnection(UserInputService.InputBegan:Connect(function(input, processed)
+			if processed or not running() then
+				return
+			end
+			local okKey, keyCode = pcall(function()
+				return Enum.KeyCode[recording.key]
+			end)
+			if okKey and input.KeyCode == keyCode then
+				recording.set(not recording.hidden)
+			end
+		end))
+		if UserInputService.TouchEnabled then
+			local okTap, tapGui = pcall(function()
+				local gui = Instance.new("ScreenGui")
+				gui.Name = "ZinoosHideTap"
+				gui.ResetOnSpawn = false
+				gui.DisplayOrder = 2147483000
+				local zone = Instance.new("TextButton")
+				zone.Name = "Zone"
+				zone.BackgroundTransparency = 1
+				zone.Text = ""
+				zone.AutoButtonColor = false
+				zone.AnchorPoint = Vector2.new(1, 0)
+				zone.Position = UDim2.new(1, 0, 0, 0)
+				zone.Size = UDim2.fromOffset(56, 56)
+				zone.Parent = gui
+				zone.Activated:Connect(function()
+					local now = os.clock()
+					table.insert(recording.taps, now)
+					while #recording.taps > 0 and now - recording.taps[1] > 1.2 do
+						table.remove(recording.taps, 1)
+					end
+					if #recording.taps >= 3 then
+						table.clear(recording.taps)
+						recording.set(not recording.hidden)
+					end
+				end)
+				gui.Parent = typeof(WindUI.ScreenGui) == "Instance" and WindUI.ScreenGui.Parent or game:GetService("CoreGui")
+				return gui
+			end)
+			if okTap and tapGui then
+				hubCleanup(function()
+					pcall(tapGui.Destroy, tapGui)
+				end)
+			end
+		end
+		-- Layers made later (the first notification) are caught here too.
+		task.spawn(function()
+			while running() do
+				task.wait(0.5)
+				if recording.hidden then
+					pcall(recording.apply)
+				end
+			end
+		end)
+		if recording.startHidden then
+			recording.set(true)
+		end
+	else
+		pcall(STATE.recording.apply)
+	end
+
+	local okFit, fitScale = pcall(Window.GetUIScale, Window)
+	fitScale = okFit and tonumber(fitScale) or 1
+	local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
+	do
+		local scale = fitScale * (SIZE_FACTORS[STATE.hubSize] or 1)
+		if small then
+			scale = math.min(scale, fitScale)
+		end
+		if math.abs(scale - fitScale) > 0.001 then
+			pcall(Window.SetUIScale, Window, scale)
+		end
+		elevate()
+	end
+	pcall(Window.Tag, Window, { Title = "v" .. tostring(STATE.version or "1.0.0"), Color = Color3.fromHex("#8268FF") })
+	if STATE.admin then
+		pcall(Window.Tag, Window, { Title = "Admin", Color = Color3.fromHex("#F6BE3A") })
+	end
+
+	local windowGone = false
+	hubCleanup(function()
+		if not windowGone then
+			windowGone = true
+			elevate()
+			pcall(Window.Destroy, Window)
+		end
+		for _, name in ipairs({ "ScreenGui", "NotificationGui", "DropdownGui", "TooltipGui" }) do
+			local layer = WindUI[name]
+			if typeof(layer) == "Instance" then
+				pcall(layer.Destroy, layer)
+			end
+		end
+		STATE.toast = nil
+	end)
+
+	local function rebuildMenu()
+		if windowGone then
+			return
+		end
+		windowGone = true
+		elevate()
+		pcall(Window.Destroy, Window)
+		task.delay(0.35, function()
+			if running() then
+				elevate()
+				local ok, err = pcall(installHub)
+				if not ok then
+					warn("[Zinoos hub] Menu rebuild failed: " .. tostring(err))
+				end
+			end
+		end)
+	end
+	pcall(Window.OnDestroy, Window, function()
+		if not windowGone then
+			windowGone = true
+			if running() then
+				task.defer(unloadHub)
+			end
+		end
+	end)
+
+	STATE.toast = function(entry)
+		task.spawn(function()
+			elevate()
+			pcall(WindUI.Notify, WindUI, {
+				Title = tostring(entry.title),
+				Content = tostring(entry.message),
+				Icon = "bell",
+				Duration = 4.5,
+			})
+		end)
+		return true
+	end
+
+	local streamer = { names = {}, boards = {}, images = {}, watched = {}, conns = {} }
+	local function maskNames(hide)
+		local aliases = {}
+		if type(LocalPlayer.Name) == "string" and #LocalPlayer.Name >= 4 then
+			table.insert(aliases, LocalPlayer.Name)
+		end
+		if type(LocalPlayer.DisplayName) == "string" and #LocalPlayer.DisplayName >= 4 and LocalPlayer.DisplayName ~= LocalPlayer.Name then
+			table.insert(aliases, LocalPlayer.DisplayName)
+		end
+		local userId = tostring(LocalPlayer.UserId)
+		local function isPlayerThumb(image)
+			local at = string.find(image, userId, 1, true)
+			if not at then
+				return false
+			end
+			local after = string.sub(image, at + #userId, at + #userId)
+			return after == "" or string.match(after, "%d") == nil
+		end
+		local function hideInText(text)
+			local changed = false
+			for _, name in ipairs(aliases) do
+				if string.find(text, name, 1, true) then
+					local parts = {}
+					local startAt = 1
+					while true do
+						local found = string.find(text, name, startAt, true)
+						if not found then
+							table.insert(parts, string.sub(text, startAt))
+							break
+						end
+						table.insert(parts, string.sub(text, startAt, found - 1))
+						table.insert(parts, "Anonymous")
+						startAt = found + #name
+						changed = true
+					end
+					text = table.concat(parts)
+				end
+			end
+			return text, changed
+		end
+		local function cover(inst)
+			if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+				local text, changed = hideInText(inst.Text)
+				if changed then
+					if streamer.names[inst] == nil then
+						streamer.names[inst] = inst.Text
+					end
+					inst.Text = text
+				end
+			elseif (inst:IsA("ImageLabel") or inst:IsA("ImageButton")) and type(inst.Image) == "string" and isPlayerThumb(inst.Image) then
+				if streamer.images[inst] == nil then
+					streamer.images[inst] = inst.Image
+				end
+				inst.Image = "rbxthumb://type=AvatarHeadShot&id=1&w=420&h=420"
+			end
+		end
+		local function scan(root)
+			if typeof(root) ~= "Instance" then
+				return
+			end
+			for _, inst in root:GetDescendants() do
+				cover(inst)
+			end
+		end
+		local function scanHubs(root)
+			if typeof(root) ~= "Instance" then
+				return
+			end
+			for _, child in root:GetChildren() do
+				if child:IsA("ScreenGui") and string.sub(child.Name, 1, 6) == "Zinoos" then
+					scan(child)
+				end
+			end
+		end
+		local function watch(root)
+			if typeof(root) ~= "Instance" or streamer.watched[root] then
+				return
+			end
+			streamer.watched[root] = true
+			local conn = root.DescendantAdded:Connect(function(inst)
+				if STATE.streamerMode == true then
+					cover(inst)
+				end
+			end)
+			table.insert(streamer.conns, conn)
+		end
+		local function hold()
+			for inst in pairs(streamer.names) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.names[inst] = nil
+				else
+					local text, changed = hideInText(inst.Text)
+					if changed and inst.Text ~= text then
+						inst.Text = text
+					end
+				end
+			end
+			for inst in pairs(streamer.images) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.images[inst] = nil
+				elseif type(inst.Image) == "string" and isPlayerThumb(inst.Image) then
+					inst.Image = "rbxthumb://type=AvatarHeadShot&id=1&w=420&h=420"
+				end
+			end
+			for board in pairs(streamer.boards) do
+				if typeof(board) ~= "Instance" or board.Parent == nil then
+					streamer.boards[board] = nil
+				elseif board.Enabled then
+					board.Enabled = false
+				end
+			end
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.DisplayDistanceType ~= Enum.HumanoidDisplayDistanceType.None then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			end
+		end
+		local function bindHold()
+			if streamer.step then
+				return
+			end
+			local runService = game:GetService("RunService")
+			local stepName = "ZinoosStreamer" .. tostring(os.clock())
+			streamer.step = stepName
+			runService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function()
+				if not running() or STATE.streamerMode ~= true then
+					pcall(function()
+						runService:UnbindFromRenderStep(stepName)
+					end)
+					if streamer.step == stepName then
+						streamer.step = nil
+					end
+					return
+				end
+				hold()
+			end)
+		end
+		local function unbindHold()
+			if not streamer.step then
+				return
+			end
+			local stepName = streamer.step
+			streamer.step = nil
+			pcall(function()
+				game:GetService("RunService"):UnbindFromRenderStep(stepName)
+			end)
+		end
+		if hide then
+			for inst in pairs(streamer.names) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.names[inst] = nil
+				end
+			end
+			for inst in pairs(streamer.images) do
+				if typeof(inst) ~= "Instance" or inst.Parent == nil then
+					streamer.images[inst] = nil
+				end
+			end
+			if type(Window) == "table" and streamer.anon ~= true then
+				local user = Window.User
+				if type(user) == "table" and type(user.SetAnonymous) == "function" then
+					pcall(user.SetAnonymous, user, true)
+					streamer.anon = true
+				end
+			end
+			local core = game:GetService("CoreGui")
+			local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+			scan(playerGui)
+			scan(core:FindFirstChild("PlayerList"))
+			scan(core:FindFirstChild("ExperienceChat"))
+			local robloxGui = core:FindFirstChild("RobloxGui")
+			scan(robloxGui and robloxGui:FindFirstChild("WindUI"))
+			scanHubs(core)
+			if typeof(gethui) == "function" then
+				pcall(function()
+					scanHubs(gethui())
+				end)
+			end
+			watch(playerGui)
+			watch(core:FindFirstChild("PlayerList"))
+			watch(robloxGui and robloxGui:FindFirstChild("WindUI"))
+			watch(LocalPlayer.Character)
+			local function pin(label, original)
+				if typeof(label) ~= "Instance" or not (label:IsA("TextLabel") or label:IsA("TextButton") or label:IsA("TextBox")) then
+					return
+				end
+				if streamer.names[label] == nil then
+					streamer.names[label] = original or label.Text
+				end
+				local text, changed = hideInText(label.Text)
+				if changed then
+					label.Text = text
+				end
+			end
+			if robloxGui then
+				local wind = robloxGui:FindFirstChild("WindUI")
+				if wind then
+					pin(wind:FindFirstChild("DisplayName", true), LocalPlayer.DisplayName)
+					pin(wind:FindFirstChild("UserName", true), LocalPlayer.Name)
+				end
+			end
+			local list = core:FindFirstChild("PlayerList")
+			if list then
+				local id = tostring(LocalPlayer.UserId)
+				for _, inst in list:GetDescendants() do
+					if inst:IsA("TextLabel") and string.find(inst:GetFullName(), id, 1, true) then
+						pin(inst, LocalPlayer.DisplayName)
+					end
+				end
+			end
+			if not streamer.charHook then
+				streamer.charHook = LocalPlayer.CharacterAdded:Connect(function(character)
+					if STATE.streamerMode == true then
+						watch(character)
+					end
+				end)
+			end
+			bindHold()
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			end
+			if character then
+				for _, board in character:GetDescendants() do
+					if board:IsA("BillboardGui") and board.Enabled then
+						board.Enabled = false
+						streamer.boards[board] = true
+					end
+				end
+			end
+		else
+			unbindHold()
+			for _, conn in ipairs(streamer.conns) do
+				pcall(function()
+					conn:Disconnect()
+				end)
+			end
+			table.clear(streamer.conns)
+			table.clear(streamer.watched)
+			if streamer.charHook then
+				pcall(function()
+					streamer.charHook:Disconnect()
+				end)
+				streamer.charHook = nil
+			end
+			streamer.anon = false
+			if type(Window) == "table" then
+				local user = Window.User
+				if type(user) == "table" and type(user.SetAnonymous) == "function" then
+					pcall(user.SetAnonymous, user, false)
+				end
+			end
+			for inst, text in pairs(streamer.names) do
+				if typeof(inst) == "Instance" and inst.Parent then
+					inst.Text = text
+				end
+			end
+			table.clear(streamer.names)
+			for inst, image in pairs(streamer.images) do
+				if typeof(inst) == "Instance" and inst.Parent then
+					inst.Image = image
+				end
+			end
+			table.clear(streamer.images)
+			for board in pairs(streamer.boards) do
+				if typeof(board) == "Instance" and board.Parent then
+					board.Enabled = true
+				end
+			end
+			table.clear(streamer.boards)
+			local character = LocalPlayer.Character
+			local hum = character and character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.Viewer
+			end
+		end
+	end
+	local function applyStreamer(on)
+		maskNames(on == true)
+	end
+	STATE.applyStreamer = applyStreamer
+	task.spawn(function()
+		while running() do
+			if STATE.streamerMode == true then
+				maskNames(true)
+			end
+			task.wait(1)
+		end
+	end)
+
+	local function onToggle(key, on)
+		STATE[key] = on
+		if key == "streamerMode" and STATE.applyStreamer then
+			STATE.applyStreamer(on)
+		end
+		if key == "antiAfk" and on then
+			task.defer(pulseAntiAfk)
+		elseif key == "disable3d" then
+			STATE.apply3d()
+		elseif key == "fpsBoost" then
+			STATE.applyFpsBoost()
+		elseif key == "noPausePopup" then
+			hidePausePopup()
+		elseif key == "autoFixGlitches" and on then
+			task.spawn(STATE.fixNow)
+		end
+		elevate()
+		saveConfig()
+	end
+
+	local function toggle(parent, title, key, desc)
+		if type(parent) ~= "table" or type(parent.Toggle) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Toggle({
+				Title = title,
+				Desc = desc,
+				Value = STATE[key] == true,
+				Callback = function(value)
+					value = value == true
+					if (STATE[key] == true) == value then
+						return
+					end
+					elevate()
+					onToggle(key, value)
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		STATE.toggleControls[key] = element
+		return element
+	end
+
+	local function syncToggle(key)
+		local element = STATE.toggleControls[key]
+		if type(element) == "table" and element.Value ~= (STATE[key] == true) then
+			elevate()
+			pcall(element.Set, element, STATE[key] == true, false)
+		end
+	end
+
+	local function choice(parent, title, desc, options, getValue, setValue)
+		if type(parent) ~= "table" or type(parent.Dropdown) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Dropdown({
+				Title = title,
+				Desc = desc,
+				Values = options,
+				Value = getValue(),
+				Callback = function(value)
+					if type(value) == "table" then
+						value = value.Title or value.Name
+					end
+					if type(value) ~= "string" or value == getValue() then
+						return
+					end
+					elevate()
+					setValue(value)
+					saveConfig()
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		return element
+	end
+
+	local sections = {}
+	local paragraphSection = {}
+	local pendingReflow = {}
+	local function isShown(box)
+		local frame = typeof(box.ElementFrame) == "Instance" and box.ElementFrame or nil
+		if not frame or not frame.Parent then
+			return false
+		end
+		local node = frame
+		while node and not node:IsA("ScreenGui") do
+			if node:IsA("GuiObject") and not node.Visible then
+				return false
+			end
+			node = node.Parent
+		end
+		return node ~= nil and node.Enabled
+	end
+	local function reflow(box)
+		elevate()
+		if not box or windowGone or box.Opened ~= true or not isShown(box) then
+			return
+		end
+		pcall(box.Open, box, true)
+	end
+	local function reflowShown()
+		for _, box in ipairs(sections) do
+			reflow(box)
+		end
+	end
+	local function queueReflow(box)
+		if not box or pendingReflow[box] then
+			return
+		end
+		pendingReflow[box] = true
+		task.delay(0.1, function()
+			pendingReflow[box] = nil
+			reflow(box)
+		end)
+	end
+
+	local liveText = {}
+	local function info(parent, title, text)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({ Title = title, Desc = text })
+		end)
+		if not ok or type(paragraph) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(paragraph))
+			return nil
+		end
+		liveText[paragraph] = text
+		if parent.__type == "Section" then
+			paragraphSection[paragraph] = parent
+		end
+		return paragraph
+	end
+	local function setInfo(paragraph, text)
+		if paragraph and liveText[paragraph] ~= text then
+			liveText[paragraph] = text
+			elevate()
+			pcall(paragraph.SetDesc, paragraph, text)
+			queueReflow(paragraphSection[paragraph])
+		end
+	end
+
+	local function button(parent, title, desc, icon, callback)
+		if type(parent) ~= "table" or type(parent.Button) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, element = pcall(function()
+			return parent:Button({
+				Title = title,
+				Desc = desc,
+				Icon = icon,
+				Callback = function()
+					elevate()
+					local ran, err = pcall(callback)
+					if not ran then
+						notify(title .. " failed", tostring(err))
+					end
+				end,
+			})
+		end)
+		if not ok or type(element) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(element))
+			return nil
+		end
+		return element
+	end
+
+	local function section(tab, title, icon)
+		if type(tab) ~= "table" or type(tab.Section) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, box = pcall(function()
+			return tab:Section({ Title = title, Icon = icon, Box = true, Opened = true })
+		end)
+		if not ok or type(box) ~= "table" then
+			warn("[Zinoos hub] " .. title .. " failed: " .. tostring(box))
+			return nil
+		end
+		table.insert(sections, box)
+		return box
+	end
+
+	local function confirm(title, content, onYes)
+		local ok = pcall(Window.Dialog, Window, {
+			Title = title,
+			Content = content,
+			Buttons = {
+				{ Title = "Cancel", Variant = "Secondary", Callback = function() end },
+				{ Title = "Confirm", Variant = "Primary", Callback = function()
+					elevate()
+					onYes()
+				end },
+			},
+		})
+		if not ok then
+			onYes()
+		end
+	end
+
+	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
+	local aiTab = Window:Tab({ Title = "AI", Icon = "cpu" })
+	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
+	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
+	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
+	elevate()
+
+	-- Home dashboard: a status card on top (with Recommended Settings), then the
+	-- stats and activity as cards.
+	local function card(parent, title, text, icon, color, buttons)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
+			return nil
+		end
+		elevate()
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({
+				Title = title,
+				Desc = text,
+				Image = icon,
+				ImageSize = 22,
+				Color = color,
+				Buttons = buttons,
+			})
+		end)
+		if not ok or type(paragraph) ~= "table" then
+			return info(parent, title, text)
+		end
+		liveText[paragraph] = text
+		return paragraph
+	end
+	local function setCardTitle(paragraph, title)
+		if paragraph and paragraph.__zTitle ~= title then
+			paragraph.__zTitle = title
+			elevate()
+			pcall(paragraph.SetTitle, paragraph, title)
+		end
+	end
+	local overview = card(homeTab, "Starting", "Loading your stats...", "activity", Color3.fromHex("#8268FF"), {
+		{
+			Title = "Recommended Settings",
+			Icon = "sparkles",
+			Callback = function()
+				elevate()
+				confirm("Use the recommended settings?", "Turns on auto training, glitch fixing, the free daily crate and codes. Your look settings stay as they are.", function()
+					for key, value in pairs(STATE.recommended or {}) do
+						STATE[key] = value
+					end
+					saveConfig()
+					notify("Recommended settings on", "")
+					rebuildMenu()
+				end)
+			end,
+		},
+	})
+	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
+
+	local trainInfo
+	do
+		local trainBox = section(aiTab, "Training", "brain")
+		toggle(trainBox, "Auto Train Next Gen", "autoTrain", "Starts the next generation's training run as soon as the last one ships (each new gen pays more per TF and raises demand), and resumes a paused run")
+		toggle(trainBox, "Auto Fix Glitches", "autoFixGlitches", "Near the end of a run a cord pops out or a breaker flips off and training stops. Plugs the cord back in and flips the breaker on within a second, so the run keeps its grade (A and S pay more). An overloaded breaker is left off")
+		button(trainBox, "Fix Glitches Now", "Replugs loose cords and flips tripped breakers on", "wrench", function()
+			task.spawn(function()
+				local fixed = STATE.fixNow()
+				notify(fixed and "Fixed" or "Nothing to fix", "")
+			end)
+		end)
+		trainInfo = info(trainBox, "Your AI", "Loading...")
+	end
+
+	do
+		local claimBox = section(rewardTab, "Free Rewards", "gift")
+		toggle(claimBox, "Auto Daily Crate", "autoDaily", "Opens the free daily crate in the shop every day")
+		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Redeems every working code from the game's own list (cash boosts, training boosts, GPU crates), new ones too. Training boosts wait for a run so they aren't wasted")
+
+		local codeBox = section(rewardTab, "Codes", "ticket")
+		local typedCode = ""
+		if type(codeBox) == "table" and type(codeBox.Input) == "function" then
+			elevate()
+			pcall(function()
+				codeBox:Input({
+					Title = "Code",
+					Desc = "Codes are case sensitive",
+					Placeholder = "Type a code",
+					Callback = function(text)
+						typedCode = tostring(text or "")
+					end,
+				})
+			end)
+		end
+		button(codeBox, "Redeem Code", nil, "ticket", function()
+			task.spawn(function()
+				local ok, why = STATE.redeemCode(typedCode)
+				notify(ok and "Code redeemed" or "Code failed", tostring(why))
+			end)
+		end)
+	end
+
+	do
+		local clientBox = section(playerTab, "Performance & AFK", "cpu")
+		toggle(clientBox, "Anti AFK", "antiAfk", "Stops Roblox kicking you after 20 min AFK")
+		toggle(clientBox, "Auto Reconnect on Kick", "autoReconnect")
+		toggle(clientBox, "Hide Roblox Pause Popup", "noPausePopup")
+		toggle(clientBox, "Potato Mode", "fpsBoost", "Lowest graphics: plain materials, no decals, flat water, no shadows, fog, glow, particles or lights. Turn off to get it all back")
+		toggle(clientBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
+
+		local serverBox = section(playerTab, "Server", "server")
+		info(serverBox, "This Server", "Job " .. string.sub(game.JobId, 1, 8) .. "... · Place " .. tostring(game.PlaceId))
+		button(serverBox, "Rejoin", nil, "rotate-ccw", function()
+			STATE.rejoin()
+		end)
+		button(serverBox, "Server Hop", nil, "shuffle", function()
+			if not STATE.hop(false) then
+				notify("No other server found", "Try again in a moment")
+			end
+		end)
+		button(serverBox, "Lowest Player Server", nil, "users", function()
+			if not STATE.hop(true) then
+				notify("No other server found", "Try again in a moment")
+			end
+		end)
+		button(serverBox, "Copy Job ID", nil, "copy", function()
+			if typeof(setclipboard) == "function" and pcall(setclipboard, game.JobId) then
+				notify("Job ID copied", game.JobId)
+			else
+				notify("Copy is not available", game.JobId)
+			end
+		end)
+	end
+
+	do
+		local lookBox = section(settingsTab, "Look", "palette")
+		local themes = { "Zinoos" }
+		local okThemes, list = pcall(WindUI.GetThemes, WindUI)
+		if okThemes and type(list) == "table" then
+			for key, value in pairs(list) do
+				local name = type(key) == "string" and key or value
+				if type(name) == "string" and name ~= "Zinoos" and not table.find(themes, name) then
+					table.insert(themes, name)
+				end
+			end
+			table.sort(themes, function(a, b)
+				if a == "Zinoos" then
+					return true
+				end
+				if b == "Zinoos" then
+					return false
+				end
+				return a < b
+			end)
+		end
+		choice(lookBox, "Theme", nil, themes, function()
+			return themeName
+		end, function(option)
+			themeName = option
+			STATE.windTheme = option
+			pcall(WindUI.SetTheme, WindUI, option)
+		end)
+		choice(lookBox, "Menu Size", nil, { "Compact", "Normal", "Large" }, function()
+			return STATE.hubSize or "Compact"
+		end, function(option)
+			STATE.hubSize = option
+			saveConfig()
+			rebuildMenu()
+		end)
+		choice(lookBox, "Open / Close Key (PC)", nil, KEY_OPTIONS, function()
+			return STATE.toggleKey
+		end, function(option)
+			STATE.toggleKey = option
+			pcall(Window.SetToggleKey, Window, Enum.KeyCode[option])
+		end)
+		toggle(lookBox, "Start Hidden", "hideOnStart", "Opens with the key or the Zinoos button")
+		toggle(lookBox, "Streamer Mode", "streamerMode", "Hides your username and display name on the hub, the player list and your nametag")
+		do
+			local recording = STATE.recording
+			if recording and type(lookBox) == "table" then
+				local keyOptions = { "End", "Home", "Insert", "Delete", "PageDown", "F8", "F9" }
+				elevate()
+				pcall(function()
+					lookBox:Dropdown({
+						Title = "Hide Everything Key (PC)",
+						Desc = "For recording: hides the whole hub (menu, Zinoos button, notifications). Press again to bring it back. Phone: tap the top-right corner 3 times fast",
+						Values = keyOptions,
+						Value = recording.key,
+						Callback = function(value)
+							if type(value) == "table" then
+								value = value.Title or value.Name
+							end
+							if type(value) == "string" and table.find(keyOptions, value) then
+								recording.key = value
+								recording.save()
+							end
+						end,
+					})
+				end)
+				elevate()
+				pcall(function()
+					lookBox:Toggle({
+						Title = "Start Fully Hidden",
+						Desc = "For recording: every Zinoos hub loads with nothing on screen until you press the Hide Everything key (or tap the corner 3 times). Applies to all games",
+						Value = recording.startHidden == true,
+						Callback = function(value)
+							recording.startHidden = value == true
+							recording.save()
+						end,
+					})
+				end)
+			end
+		end
+		toggle(lookBox, "Hub Notifications", "notifications")
+
+		local configBox = section(settingsTab, "Config", "save")
+		info(configBox, "Saving", "Changes save automatically for this Roblox account.")
+		button(configBox, "Save Now", nil, "save", function()
+			saveConfig()
+			notify("Saved", "Settings saved for " .. LocalPlayer.DisplayName)
+		end)
+
+		local communityBox = section(settingsTab, "Community", "message-circle")
+		button(communityBox, "Copy Discord Invite", "discord.gg/94pC3T6NZG", "copy", function()
+			local invite = "https://discord.gg/94pC3T6NZG"
+			if typeof(setclipboard) == "function" and pcall(setclipboard, invite) then
+				notify("Invite copied", "Paste it in your browser")
+			else
+				notify("Discord invite", invite)
+			end
+		end)
+		button(communityBox, "Unload Hub", "Stops everything and removes the menu", "log-out", function()
+			confirm("Unload Zinoos Hub?", "All automation stops until you run the loader again.", function()
+				task.defer(unloadHub)
+			end)
+		end)
+	end
+
+	pcall(Window.SelectTab, Window, 1)
+	for _, delay in ipairs({ 0.2, 0.6, 1.5 }) do
+		task.delay(delay, reflowShown)
+	end
+	local tabModule = Window.TabModule
+	if type(tabModule) == "table" and type(tabModule.OnChange) == "function" then
+		local previous = tabModule.OnChangeFunc
+		pcall(tabModule.OnChange, tabModule, function(...)
+			if type(previous) == "function" then
+				pcall(previous, ...)
+			end
+			task.delay(0.15, reflowShown)
+			task.delay(0.5, reflowShown)
+		end)
+	end
+
+	local sessionStarted = os.time()
+	local function refresh()
+		local elapsed = math.max(0, os.time() - sessionStarted)
+		local clock = elapsed >= 3600
+			and string.format("%d:%02d:%02d", elapsed // 3600, elapsed % 3600 // 60, elapsed % 60)
+			or string.format("%d:%02d", elapsed // 60, elapsed % 60)
+		elevate()
+		local d = data()
+		if not d then
+			setInfo(overview, "Waiting for your save to load...\nSession " .. clock)
+			return
+		end
+		local t = type(d.Training) == "table" and d.Training or {}
+		local run = type(t.Run) == "table" and t.Run or {}
+		local site = type(t.Site) == "table" and t.Site or {}
+		local gen = tonumber(t.Gen) or -1
+		local def = genDef(gen)
+		local grades = Balancing.Training and Balancing.Training.Grades or {}
+		local gradePay = grades[t.Grade or "B"] and tonumber(grades[t.Grade or "B"].Pay) or 1
+		local compute = tonumber(site.Compute) or 0
+		local pay = def and (tonumber(def.PayPerTF) or 0) * gradePay or 0
+		local demand = def and tonumber(def.DemandCap) or 0
+		local runText
+		if run.Active == true then
+			local size = math.max(tonumber(run.Size) or 1, 0.001)
+			runText = string.format("Training Gen %d %s: %d%%%s", tonumber(run.Gen) or gen + 1, genName(tonumber(run.Gen) or gen + 1), math.floor(math.clamp((tonumber(run.Done) or 0) / size, 0, 1) * 100), run.Paused == true and " (paused)" or "")
+		else
+			runText = "No run going"
+		end
+		setInfo(overview, string.format(
+			"%s\n$%s  ·  Gen %d %s (grade %s)\n%s TF compute  ·  %s W\n%s\nSession %s",
+			tostring(STATE.status or "Waiting"),
+			shortNumber(cash()),
+			math.max(gen, 0),
+			gen >= 0 and genName(gen) or "no model yet",
+			tostring(t.Grade or "-"),
+			tostring(compute),
+			shortNumber(tonumber(site.Watts) or 0),
+			runText,
+			clock
+		))
+		local lines = {
+			string.format("Runs started %d  ·  Glitches fixed %d cords, %d breakers  ·  Daily crates %d  ·  Codes %d", train.started, glitch.fixed, glitch.breakers, daily.claimed, codes.redeemed),
+		}
+		if STATE.antiAfk == true then
+			lines[#lines + 1] = STATE.antiAfkOperational == true and "Anti AFK active" or "Anti AFK waiting for idle"
+		end
+		for _, item in ipairs(STATE.activity) do
+			lines[#lines + 1] = tostring(item)
+		end
+		setInfo(activityInfo, table.concat(lines, "\n"))
+
+		local rows = {
+			string.format("Model: Gen %d %s · grade %s · best smarts %s", math.max(gen, 0), gen >= 0 and genName(gen) or "none yet", tostring(t.Grade or "-"), shortNumber(tonumber(t.BestSmarts) or 0)),
+			def and string.format("Pays $%s per TF · demand fills at %s TF%s", tostring(math.floor(pay * 100 + 0.5) / 100), shortNumber(demand), compute >= demand and demand > 0 and " (full: train the next gen to earn more)" or "") or "Train your first model to start earning",
+			runText .. (run.Active == true and (tonumber(run.Glitches) or 0) > 0 and string.format(" · glitches %d", tonumber(run.Glitches) or 0) or ""),
+		}
+		local nextDef = genDef(gen + 1)
+		if run.Active ~= true and nextDef then
+			rows[#rows + 1] = string.format("Next: Gen %d %s (%s)", gen + 1, nextDef.Name, tostring(nextDef.Blurb or ""))
+		end
+		if train.lastText ~= "" then
+			rows[#rows + 1] = train.lastText
+		end
+		if glitch.lastText ~= "" then
+			rows[#rows + 1] = "Glitches: " .. glitch.lastText
+		end
+		if daily.lastText ~= "" then
+			rows[#rows + 1] = daily.lastText
+		end
+		if codes.lastText ~= "" then
+			rows[#rows + 1] = codes.lastText
+		end
+		setInfo(trainInfo, table.concat(rows, "\n"))
+	end
+
+	task.spawn(function()
+		while running() and not windowGone do
+			pcall(refresh)
+			setCardTitle(overview, tostring(STATE.status or "Running"))
+			task.wait(1)
+		end
+	end)
+
+	if STATE.hideOnStart == true then
+		-- WindUI opens itself again just after it is made (with an animation),
+		-- so an immediate Close left the menu open. Close it once it settles,
+		-- and only while it is showing, so a close can never flip it open.
+		for _, delay in ipairs({ 0.8, 1.6, 3 }) do
+			task.delay(delay, function()
+				if windowGone or not running() then
+					return
+				end
+				elevate()
+				local frame = Window.UIElements and Window.UIElements.Main
+				if typeof(frame) == "Instance" and frame.Parent and frame:IsA("GuiObject") and frame.Visible then
+					pcall(Window.Close, Window)
+				end
+			end)
+		end
+	end
+end
+
+-- Recommended settings = this hub's own defaults, saved before your settings
+-- load. Your sell/keep, walk speed and look settings are never part of it.
+do
+	local personal = { walkSpeed = true, streamerMode = true, hideOnStart = true, notifications = true, fpsBoost = true, disable3d = true, showFps = true, admin = true }
+	local snapshot = {}
+	for key, value in pairs(STATE) do
+		if type(key) == "string" and type(value) == "boolean" and not personal[key] and string.sub(key, 1, 1) ~= "_" then
+			local lower = string.lower(key)
+			if not string.find(lower, "sell", 1, true) and not string.find(lower, "keep", 1, true) then
+				snapshot[key] = value
+			end
+		end
+	end
+	STATE.recommended = snapshot
+end
+-- New players start with everything off and turn on what they want. Only
+-- toggles you turned on yourself come back the next time you execute.
+local FRESH_KEEP_ON = { notifications = true, notifyNew = true, notifyMutations = true, notifyCatches = true, notifySales = true, notifyProgress = true, hideOnStart = true }
+local FRESH_DEFAULTS = {}
+for flag, key in pairs(FLAG_KEYS) do
+	if type(STATE[key]) == "boolean" and FRESH_DEFAULTS[key] == nil then
+		FRESH_DEFAULTS[key] = STATE[key]
+	end
+end
+local function freshOff()
+	for key in pairs(FRESH_DEFAULTS) do
+		if not FRESH_KEEP_ON[key] then
+			STATE[key] = false
+		end
+	end
+end
+freshOff()
+STATE.recommendedDefaults = FRESH_DEFAULTS
+local function freshIsFile(path)
+	if typeof(isfile) ~= "function" then
+		return false
+	end
+	local ok, exists = pcall(isfile, path)
+	return ok and exists == true
+end
+local freshPath = CONFIG_PATH
+local freshMark = CONFIG_PATH .. ".chosen"
+local freshHadMark = freshIsFile(freshMark)
+loadSaved()
+if not freshHadMark then
+	-- Settings saved before this update hold every toggle the old defaults
+	-- had on, picked or not. A file that still matches them all starts off.
+	local saved
+	if typeof(readfile) == "function" and freshIsFile(freshPath) then
+		local ok, data = pcall(function()
+			return game:GetService("HttpService"):JSONDecode(readfile(freshPath))
+		end)
+		saved = ok and type(data) == "table" and data or nil
+	end
+	local picked = false
+	if saved then
+		for flag, key in pairs(FLAG_KEYS) do
+			if type(saved[flag]) == "boolean" and FRESH_DEFAULTS[key] ~= nil and saved[flag] ~= FRESH_DEFAULTS[key] then
+				picked = true
+			end
+		end
+	end
+	if not picked then
+		freshOff()
+	end
+	pcall(saveConfig)
+	if typeof(writefile) == "function" then
+		pcall(writefile, freshMark, "1")
+	end
+end
+STATE.version = "1.0.0"
+
+if running() then
+	elevate()
+	local ok, err = xpcall(installHub, debug.traceback)
+	if not ok then
+		warn("[Zinoos hub] " .. tostring(err))
+	end
+end
+
+
+-- Training, glitches, the daily crate and codes.
+task.spawn(function()
+	elevate()
+	task.wait(2)
+	while running() do
+		for _, step in ipairs({ stepGlitches, stepTrain, stepDaily, stepCodes }) do
+			local ok, err = pcall(step)
+			if not ok then
+				STATE.lastError = tostring(err)
+			end
+			elevate()
+		end
+		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true
+		STATE.status = anyOn and "Running" or "Idle (turn features on)"
+		task.wait(0.5)
+	end
+end)
+
+task.spawn(function()
+	elevate()
+	while running() do
+		pcall(hidePausePopup)
+		task.wait(1)
+	end
+end)
+
+pcall(STATE.apply3d)
+pcall(STATE.applyFpsBoost)
+
+task.spawn(function()
+	while running() do
+		task.wait(90)
+		pulseAntiAfk()
+	end
+end)
