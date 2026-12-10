@@ -53,6 +53,7 @@ local STATE = {
 	autoBuild = true,
 	autoMove = true,
 	fastMoves = true,
+	noclipWork = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -119,6 +120,7 @@ local FLAG_KEYS = {
 	AutoBuild = "autoBuild",
 	AutoMove = "autoMove",
 	FastMoves = "fastMoves",
+	NoclipWork = "noclipWork",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
@@ -482,6 +484,10 @@ local function fixBreakers()
 			local capacity = tonumber(panel:GetAttribute("Breaker" .. i .. "Capacity")) or math.huge
 			glitch.flipAt[i] = os.clock() + 20
 			if watts <= capacity then
+				-- The switch only works when you're at the panel.
+				if STATE.goToPanel then
+					pcall(STATE.goToPanel, panel)
+				end
 				local ok, reply, why = invoke("BreakerIntent", i, true)
 				task.wait(0.4)
 				if panel:GetAttribute("Breaker" .. i .. "On") == true then
@@ -699,15 +705,54 @@ local function machineParts(tree)
 	return parts
 end
 
-local function machineTF(tree)
-	local total = 0
+-- The game halves a PC's compute when its RAM is short of what the cards
+-- need, and halves it again when its fans can't cool what it draws.
+local machineRules = { LowRamFactor = 0.5, LowAirflowFactor = 0.5 }
+pcall(function()
+	local rules = require(ReplicatedStorage.Balancing.Core.Machines).Rules
+	if type(rules) == "table" then
+		machineRules.LowRamFactor = tonumber(rules.LowRamFactor) or 0.5
+		machineRules.LowAirflowFactor = tonumber(rules.LowAirflowFactor) or 0.5
+	end
+end)
+
+-- Compute, draw, fan cooling and RAM of a machine's parts.
+local function machineSums(tree)
+	local sums = { tf = 0, draw = 0, air = 0, ram = 0, ramNeed = 0 }
+	local caseDef = tree.Case and partById[tree.Case.Id]
+	if caseDef then
+		sums.draw += tonumber(caseDef.Watts) or 0
+		sums.fanless = caseDef.Fanless == true
+	end
 	for _, slot in ipairs(machineParts(tree)) do
 		local def = partById[slot.id]
-		if def and def.Kind == "Gpu" then
-			total += tonumber(def.Compute) or 0
+		if def then
+			if def.Kind == "Gpu" then
+				sums.tf += tonumber(def.Compute) or 0
+			end
+			sums.draw += tonumber(def.Watts) or 0
+			sums.air += tonumber(def.Airflow) or 0
+			sums.ram += tonumber(def.RamGB) or 0
+			sums.ramNeed += tonumber(def.RamNeedGB) or 0
 		end
 	end
-	return total
+	return sums
+end
+
+local function factorFor(draw, air, ram, ramNeed, fanless)
+	local factor = 1
+	if ramNeed > ram then
+		factor *= machineRules.LowRamFactor
+	end
+	if not fanless and draw > air then
+		factor *= machineRules.LowAirflowFactor
+	end
+	return factor
+end
+
+local function machineTF(tree)
+	local sums = machineSums(tree)
+	return sums.tf * factorFor(sums.draw, sums.air, sums.ram, sums.ramNeed, sums.fanless)
 end
 
 -- The best affordable upgrade for one machine, or nil.
@@ -759,7 +804,59 @@ local function planFor(machine, d, cash, have, maxExtra)
 		return tonumber(partById[id] and partById[id].Price) or math.huge
 	end
 
+	-- Fans: swap the weakest for one fan type until they cool `needAir`.
+	local sums = machineSums(machine.tree)
+	local nowTF = sums.tf * factorFor(sums.draw, sums.air, sums.ram, sums.ramNeed, sums.fanless)
+	local fanSlots = {}
+	local caseDef = partById[machine.tree.Case.Id]
+	for _, socket in ipairs(caseDef and type(caseDef.Sockets) == "table" and caseDef.Sockets or {}) do
+		if socket.Kind == "Fan" then
+			local current = bySlot[socket.Id] and partById[bySlot[socket.Id].id]
+			table.insert(fanSlots, { path = socket.Id, def = current })
+		end
+	end
+	table.sort(fanSlots, function(a, b)
+		return (a.def and tonumber(a.def.Airflow) or 0) < (b.def and tonumber(b.def.Airflow) or 0)
+	end)
+	local function fanPlanFor(needAir)
+		if sums.fanless or sums.air >= needAir then
+			return {}, 0, 0
+		end
+		local found
+		for _, fan in pairs(partById) do
+			if fan.Kind == "Fan" and fan.Form == nil and canUse(fan, d) and (canBuy(fan, d) or (have[fan.Id] or 0) > 0) then
+				local total, list, cost, wattDelta = sums.air, {}, 0, 0
+				for _, slot in ipairs(fanSlots) do
+					if total >= needAir then
+						break
+					end
+					local old = slot.def and tonumber(slot.def.Airflow) or 0
+					if (tonumber(fan.Airflow) or 0) > old then
+						total += (tonumber(fan.Airflow) or 0) - old
+						cost += price(fan.Id)
+						wattDelta += (tonumber(fan.Watts) or 0) - (slot.def and tonumber(slot.def.Watts) or 0)
+						table.insert(list, { path = slot.path, id = fan.Id, old = slot.def and slot.def.Id })
+					end
+				end
+				if total >= needAir + wattDelta and (not found or cost < found.cost) then
+					found = { list = list, cost = cost, watts = wattDelta }
+				end
+			end
+		end
+		if not found then
+			return nil
+		end
+		return found.list, found.cost, found.watts
+	end
+
 	local best
+	-- A PC losing half its compute to weak fans: bigger fans first.
+	if not sums.fanless and sums.draw > sums.air and sums.ram >= sums.ramNeed then
+		local list, cost, wattDelta = fanPlanFor(sums.draw)
+		if list and #list > 0 and cost <= cash and wattDelta <= (maxExtra or math.huge) then
+			best = { machine = machine, steps = list, cost = cost, gain = sums.tf - nowTF, card = partById[list[1].id], newWatts = watts + wattDelta, fansOnly = true }
+		end
+	end
 	for _, card in pairs(partById) do
 		if card.Kind == "Gpu" and (tonumber(card.Compute) or 0) > oldTF and canUse(card, d) and (canBuy(card, d) or (have[card.Id] or 0) > 0) then
 			local cost = price(card.Id)
@@ -814,11 +911,24 @@ local function planFor(machine, d, cash, have, maxExtra)
 					end
 					psuPlan = cheapest and { path = "Psu", id = cheapest.Id, old = psu.Id } or false
 				end
+				-- Fans to cool the new draw (or the card only gives half).
+				local fanPlan, fanCost, fanWatts = fanPlanFor(newWatts)
+				local rawAfter = sums.tf - oldTF + (tonumber(card.Compute) or 0)
+				local factor = 1
+				if fanPlan then
+					newWatts += fanWatts
+				else
+					fanPlan, fanCost = {}, 0
+					factor = machineRules.LowAirflowFactor
+				end
 				if psuPlan ~= false then
-					local total = cost + ramCost + (psuPlan and price(psuPlan.id) or 0)
-					local gain = (tonumber(card.Compute) or 0) - oldTF
-					if total <= cash and newWatts - watts <= (maxExtra or math.huge) and (not best or gain > best.gain or (gain == best.gain and total < best.cost)) then
+					local total = cost + ramCost + fanCost + (psuPlan and price(psuPlan.id) or 0)
+					local gain = rawAfter * factor - nowTF
+					if gain > 0 and total <= cash and newWatts - watts <= (maxExtra or math.huge) and (not best or gain > best.gain or (gain == best.gain and total < best.cost)) then
 						local steps = {}
+						for _, step in ipairs(fanPlan) do
+							table.insert(steps, step)
+						end
 						if psuPlan then
 							table.insert(steps, psuPlan)
 						end
@@ -912,9 +1022,11 @@ local function followPath(target, gap)
 	return true
 end
 
+-- (STATE.goToPanel is set below, once walkNear exists.)
+
 -- Teleport: stand `gap` studs from `target` on the floor, on the same side of
 -- any wall as it, with nothing in the way. Spots on your side are tried first.
-local function teleportNear(target, gap)
+local function teleportNear(target, gap, facing)
 	local root, humanoid, character = rootPart()
 	local lot = myLot()
 	if not root or not humanoid or not lot then
@@ -939,6 +1051,10 @@ local function teleportNear(target, gap)
 	local flatTarget = Vector3.new(target.X, 0, target.Z)
 	local me = Vector3.new(root.Position.X, 0, root.Position.Z)
 	local toMe = (me - flatTarget).Magnitude > 0.1 and (me - flatTarget).Unit or Vector3.new(1, 0, 0)
+	if facing and Vector3.new(facing.X, 0, facing.Z).Magnitude > 0.5 then
+		-- A wall socket: stand on the side it faces, not behind the wall.
+		toMe = Vector3.new(facing.X, 0, facing.Z).Unit
+	end
 	for turn = 0, 15 do
 		local angle = math.rad(math.ceil(turn / 2) * 22.5 * (turn % 2 == 0 and 1 or -1))
 		local dir = Vector3.new(toMe.X * math.cos(angle) - toMe.Z * math.sin(angle), 0, toMe.X * math.sin(angle) + toMe.Z * math.cos(angle))
@@ -976,7 +1092,9 @@ local function walkNear(model, gap)
 	if STATE.fastMoves == true and (typeof(model) == "Vector3" or model.Parent) then
 		local target = typeof(model) == "Vector3" and model or model:GetPivot().Position
 		local away = (Vector3.new(target.X, 0, target.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
-		if away <= gap + 1 or teleportNear(target, gap) then
+		local kind = typeof(model) == "Instance" and (model:GetAttribute("HostKind") or model:GetAttribute("Kind")) or nil
+		local facing = kind == "Outlet" and model:GetPivot().LookVector or nil
+		if away <= gap + 1 or teleportNear(target, gap, facing) then
 			return true
 		end
 	end
@@ -1352,7 +1470,7 @@ local function buyMissing(lot, wanted, counter)
 			if not ok then
 				return false, "Couldn't buy the " .. partName(id) .. ": " .. tostring(why)
 			end
-			counter.spent += tonumber(partById[id] and partById[id].Price) or 0
+			counter.spent = (counter.spent or 0) + (tonumber(partById[id] and partById[id].Price) or 0)
 		end
 	end
 	return true
@@ -1441,7 +1559,7 @@ end
 -- when its circuit draws too much. So the hub only adds a PC or a part when
 -- the room can stay cool and a socket's breaker has the watts to spare.
 local Core = {}
-for _, name in ipairs({ "Heat", "Premises", "Moving" }) do
+for _, name in ipairs({ "Heat", "Premises", "Moving", "Power" }) do
 	local ok, mod = pcall(function()
 		return require(ReplicatedStorage.Balancing.Core[name])
 	end)
@@ -1574,9 +1692,13 @@ local function circuitLoads(lot)
 	return loads
 end
 
+-- What a breaker can carry for good: running over 80% of it for five
+-- minutes trips it as well, so the hub stays under that.
 local function breakerCapacity(lot, circuit)
 	local panel = lot.Building:FindFirstChild("Panel")
-	return panel and tonumber(panel:GetAttribute("Breaker" .. circuit .. "Capacity")) or 1800
+	local capacity = panel and tonumber(panel:GetAttribute("Breaker" .. circuit .. "Capacity")) or 1800
+	local breaker = Core.Power and type(Core.Power.Breaker) == "table" and Core.Power.Breaker or {}
+	return capacity * (tonumber(breaker.WarnFraction) or 0.8) - 10
 end
 
 -- The circuit a PC's power lead goes to, or nil.
@@ -1599,7 +1721,7 @@ end
 
 -- A free wall socket whose breaker can take `watts` more, nearest to `near`
 -- (or with the most watts to spare).
-local function freeOutlet(lot, d, watts, near)
+local function freeOutlet(lot, d, watts, near, avoidCircuit)
 	local def = tierDef(d, lot)
 	local router = routerOf(lot, d)
 	local routerAt = router and router:GetPivot().Position
@@ -1614,7 +1736,7 @@ local function freeOutlet(lot, d, watts, near)
 	for _, outlet in ipairs(outletsOf(lot)) do
 		local circuit = tonumber(outlet:GetAttribute("Circuit"))
 		local title = tostring(outlet:GetAttribute("Title") or "") .. outlet.Name
-		if circuit and circuitType[circuit] ~= "Dryer" and not string.find(title, "Dryer", 1, true) and panel and panel:GetAttribute("Breaker" .. circuit .. "On") ~= false then
+		if circuit and circuit ~= avoidCircuit and circuitType[circuit] ~= "Dryer" and not string.find(title, "Dryer", 1, true) and panel and panel:GetAttribute("Breaker" .. circuit .. "On") ~= false then
 			local left = breakerCapacity(lot, circuit) - (loads[circuit] or 0)
 			if left >= watts then
 				for port = 1, tonumber(def.OutletPorts) or 2 do
@@ -1701,10 +1823,19 @@ end
 -- Cables ----------------------------------------------------------------------
 local function looseLead(lot, portType, length)
 	local best
+	-- A lead that fell out of the flat (off the balcony) can't be reached.
+	local router
+	for _, item in ipairs(lot.Building:GetDescendants()) do
+		if item:GetAttribute("HostKind") == "Router" then
+			router = item
+			break
+		end
+	end
+	local lowest = router and router:GetPivot().Position.Y - 8 or -math.huge
 	for _, cable in ipairs(lot.Cables:GetChildren()) do
 		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
 		local size = tonumber(cable:GetAttribute("Length")) or 0
-		if cable:GetAttribute("PortType") == portType and cable:GetAttribute("Fixed") ~= true and size >= length and a and b and a:GetAttribute("State") == "Loose" and b:GetAttribute("State") == "Loose" then
+		if cable:GetAttribute("PortType") == portType and cable:GetAttribute("Fixed") ~= true and size >= length and a and b and a:GetAttribute("State") == "Loose" and b:GetAttribute("State") == "Loose" and a:GetPivot().Position.Y > lowest and b:GetPivot().Position.Y > lowest then
 			if not best or size < best.size then
 				best = { cable = cable, size = size }
 			end
@@ -1723,7 +1854,7 @@ local function getLead(lot, portType, length, counter)
 	if not ok then
 		return nil, "Couldn't buy a lead: " .. tostring(why)
 	end
-	counter.spent += portType == "Power" and 18 or 14
+	counter.spent = (counter.spent or 0) + (portType == "Power" and 18 or 14)
 	local started = os.clock()
 	while os.clock() - started < 120 and running() do
 		cable = looseLead(lot, portType, length)
@@ -1771,14 +1902,36 @@ local function plugLead(lot, cable, host, port, case, casePort)
 	return true
 end
 
+-- A lead left in the wall or router with nothing on its other end (moving a
+-- PC pulls it out of the PC only) still takes up that port: pull it out.
+local function tidyLeads(lot)
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+		if a and b then
+			for _, pair in ipairs({ { a, b }, { b, a } }) do
+				local plugged, other = pair[1], pair[2]
+				if plugged:GetAttribute("State") == "Plugged" and other:GetAttribute("State") == "Loose" then
+					local intent = plugged:GetAttribute("Intent")
+					intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent"
+					walkNear(plugged, 3)
+					invoke(intent, "Unplug", plugged:GetAttribute("Uid"))
+					task.wait(0.5)
+					emptyHands(lot)
+				end
+			end
+		end
+	end
+end
+
 -- Plugs a PC into power (a socket with watts to spare) and the router.
-local function wirePC(lot, d, case, counter)
+local function wirePC(lot, d, case, counter, avoidCircuit)
+	tidyLeads(lot)
 	local uid = case:GetAttribute("Uid")
 	local tree = caseTree(case)
 	local watts = tree and machineWatts(tree) or 600
 	local used = usedPorts(lot)
 	if not used[uid .. "/Power"] then
-		local slot = freeOutlet(lot, d, watts, case:GetPivot().Position)
+		local slot = freeOutlet(lot, d, watts, case:GetPivot().Position, avoidCircuit)
 		if not slot then
 			return false, "No wall socket with power to spare"
 		end
@@ -1922,11 +2075,31 @@ local function designPC(d, have)
 			watts += tonumber(part.Watts) or 0
 		end
 	end
-	for _, socket in ipairs(socketsOf(case, "Fan")) do
-		local part = pick("Fan")
-		if part then
-			table.insert(steps, { path = socket, id = part.Id })
-			watts += tonumber(part.Watts) or 0
+	-- Fans that cool what it draws, else the game halves its compute.
+	local fanSockets = socketsOf(case, "Fan")
+	if #fanSockets > 0 then
+		local fanType
+		for _, fan in pairs(partById) do
+			if fan.Kind == "Fan" and fan.Form == nil and canUse(fan, d) and (canBuy(fan, d) or (pool[fan.Id] or 0) > 0) then
+				local air = #fanSockets * (tonumber(fan.Airflow) or 0)
+				local draw = watts + #fanSockets * (tonumber(fan.Watts) or 0)
+				if air >= draw then
+					local cost = math.max(0, #fanSockets - (pool[fan.Id] or 0)) * (tonumber(fan.Price) or math.huge)
+					if not fanType or cost < fanType.cost then
+						fanType = { part = fan, cost = cost }
+					end
+				end
+			end
+		end
+		for _, socket in ipairs(fanSockets) do
+			local part = fanType and fanType.part or pick("Fan")
+			if fanType and part and (pool[part.Id] or 0) > 0 then
+				pool[part.Id] -= 1
+			end
+			if part then
+				table.insert(steps, { path = socket, id = part.Id })
+				watts += tonumber(part.Watts) or 0
+			end
 		end
 	end
 	local psu = cheapest("Psu", d, have, function(part)
@@ -2060,7 +2233,60 @@ end
 -- 300 W, against the Flagship's 40 TF on 450 W. Once the garage can't fit
 -- another PC or part, the hub saves up and moves. Moving day keeps every PC
 -- built but unplugs every cable, so the hub plugs them all back in.
-local move = { lastText = "", planText = "", rewire = false, moved = false }
+local move = { lastText = "", planText = "", rewire = false, moved = false, spent = 0 }
+
+-- Pulls a PC's power lead out of the wall and the PC.
+local function unplugPower(lot, uid)
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+		local atPC = (a and a:GetAttribute("Port") == uid .. "/Power" and a) or (b and b:GetAttribute("Port") == uid .. "/Power" and b)
+		if atPC then
+			local atWall = atPC == a and b or a
+			for _, plug in ipairs({ atWall, atPC }) do
+				if plug and plug:GetAttribute("State") == "Plugged" then
+					local intent = plug:GetAttribute("Intent")
+					intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent"
+					walkNear(plug, 3)
+					invoke(intent, "Unplug", plug:GetAttribute("Uid"))
+					task.wait(0.5)
+					emptyHands(lot)
+				end
+			end
+		end
+	end
+end
+
+-- No breaker has `watts` to spare, but shuffling one smaller PC onto
+-- another breaker would free enough on its own: do that.
+local function makeRoom(lot, d, watts)
+	local loads = circuitLoads(lot)
+	local panel = lot.Building:FindFirstChild("Panel")
+	local best
+	for _, machine in ipairs(machines(lot)) do
+		local uid = machine.model:GetAttribute("Uid")
+		local circuit = circuitOf(lot, uid)
+		if circuit and panel and panel:GetAttribute("Breaker" .. circuit .. "On") ~= false then
+			local mine = machineWatts(machine.tree)
+			local leftAfter = breakerCapacity(lot, circuit) - (loads[circuit] or 0) + mine
+			if leftAfter >= watts and freeOutlet(lot, d, mine, machine.model:GetPivot().Position, circuit) and (not best or mine < best.watts) then
+				best = { machine = machine, uid = uid, watts = mine, circuit = circuit }
+			end
+		end
+	end
+	if not best then
+		return false
+	end
+	move.lastText = string.format("Making room: moving a %d W PC off breaker %d", best.watts, best.circuit)
+	noteActivity(move.lastText)
+	unplugPower(lot, best.uid)
+	local ok, why = wirePC(lot, d, best.machine.model, move, best.circuit)
+	if not ok then
+		move.lastText = "Making room: " .. tostring(why)
+		return false
+	end
+	powerOn(best.machine)
+	return true
+end
 
 local function plugInAll(lot, d)
 	local done, failed = 0, nil
@@ -2070,6 +2296,9 @@ local function plugInAll(lot, d)
 		local uid = case:GetAttribute("Uid")
 		if case:GetAttribute("State") == "Loose" and (not used[uid .. "/Power"] or not used[uid .. "/Net"]) and machineTF(machine.tree) > 0 then
 			local ok, why = wirePC(lot, d, case, move)
+			if not ok and why == "No wall socket with power to spare" and makeRoom(lot, d, machineWatts(machine.tree)) then
+				ok, why = wirePC(lot, d, case, move)
+			end
 			if ok then
 				done += 1
 				powerOn(machine)
@@ -2124,6 +2353,147 @@ local function doMove(lot, d, target)
 	return true
 end
 
+STATE.goToPanel = function(panel)
+	walkNear(panel, 3)
+end
+
+-- A breaker carrying more than it safely can (or tripped by it): move the
+-- smallest PC on it to a socket on another breaker, then switch it back on.
+local function balanceCircuits(lot, d)
+	local panel = lot.Building:FindFirstChild("Panel")
+	if not panel then
+		return false
+	end
+	local loads = circuitLoads(lot)
+	for circuit, watts in pairs(loads) do
+		local safe = breakerCapacity(lot, circuit)
+		if watts > safe then
+			local pick
+			for _, machine in ipairs(machines(lot)) do
+				local uid = machine.model:GetAttribute("Uid")
+				if circuitOf(lot, uid) == circuit then
+					local w = machineWatts(machine.tree)
+					if not pick or w < pick.watts then
+						pick = { machine = machine, watts = w, uid = uid }
+					end
+				end
+			end
+			if pick then
+				if not freeOutlet(lot, d, pick.watts, pick.machine.model:GetPivot().Position) then
+					move.lastText = string.format("Breaker %d is overloaded (%d W) and no other socket can take a %d W PC", circuit, watts, pick.watts)
+					return false
+				end
+				move.lastText = string.format("Breaker %d was overloaded (%d W, safe is %d W): moving a PC to another socket", circuit, watts, safe)
+				noteActivity(move.lastText)
+				unplugPower(lot, pick.uid)
+				local ok, why = wirePC(lot, d, pick.machine.model, move, circuit)
+				if not ok then
+					move.lastText = "Moving a PC off breaker " .. circuit .. ": " .. tostring(why)
+					return true
+				end
+				powerOn(pick.machine)
+			end
+		end
+	end
+	-- Switch tripped breakers back on once what's left on them is safe, then
+	-- the PCs on them.
+	local fixed = false
+	loads = circuitLoads(lot)
+	for circuit = 1, tonumber(panel:GetAttribute("Circuits")) or 8 do
+		if panel:GetAttribute("Breaker" .. circuit .. "On") == false and (loads[circuit] or 0) <= breakerCapacity(lot, circuit) then
+			walkNear(panel, 3)
+			invoke("BreakerIntent", circuit, true)
+			task.wait(0.6)
+			if panel:GetAttribute("Breaker" .. circuit .. "On") == true then
+				fixed = true
+				move.lastText = "Switched breaker " .. circuit .. " back on"
+				noteActivity(move.lastText)
+				for _, machine in ipairs(machines(lot)) do
+					if circuitOf(lot, machine.model:GetAttribute("Uid")) == circuit then
+						powerOn(machine)
+					end
+				end
+			end
+		end
+	end
+	return fixed
+end
+
+-- No clip while working ------------------------------------------------------------
+-- While the hub is busy with your PCs you pass through desks, PCs, boxes and
+-- walls instead of snagging on them. Your feet still stand on the floor (the
+-- game holds you up by itself, not by your body touching it), and if you
+-- ever end up below the floor you're put straight back where you last stood.
+do
+	local changed = {}
+	local lastSafe
+	local function working()
+		return STATE.noclipWork == true and (rig.busy or build.busy)
+	end
+	local function restore()
+		for part in pairs(changed) do
+			if part.Parent then
+				part.CanCollide = true
+			end
+		end
+		table.clear(changed)
+	end
+	local connection
+	connection = trackConnection(RunService.Stepped:Connect(function()
+		if not running() then
+			restore()
+			connection:Disconnect()
+			return
+		end
+		local character = LocalPlayer.Character
+		if not working() or not character then
+			if next(changed) then
+				restore()
+			end
+			return
+		end
+		for _, part in ipairs(character:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then
+				changed[part] = true
+				part.CanCollide = false
+			end
+		end
+	end))
+	hubCleanup(restore)
+	-- The safety net.
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	trackConnection(RunService.Heartbeat:Connect(function()
+		if not running() or not working() then
+			lastSafe = nil
+			return
+		end
+		local root, _, character = rootPart()
+		local lot = myLot()
+		if not root or not lot or not lot:FindFirstChild("Building") then
+			return
+		end
+		params.FilterDescendantsInstances = { character }
+		local ground = Workspace:Raycast(root.Position, Vector3.new(0, -8, 0), params)
+		if ground and ground.Normal.Y > 0.7 and root.AssemblyLinearVelocity.Y > -20 then
+			lastSafe = root.CFrame
+		end
+		local floorY = lot.Building:GetPivot().Position.Y
+		for _, item in ipairs(lot.Building:GetChildren()) do
+			if item:GetAttribute("HostKind") == "Router" then
+				floorY = item:GetPivot().Position.Y - 6
+				break
+			end
+		end
+		local falling = root.AssemblyLinearVelocity.Y < -60
+		if lastSafe and (root.Position.Y < floorY - 6 or falling) then
+			character:PivotTo(lastSafe)
+			root.AssemblyLinearVelocity = Vector3.zero
+		end
+	end))
+end
+
 -- The brain -----------------------------------------------------------------------
 -- One thing at a time, every 20 s:
 -- 1. finish a PC that's missing parts or cables,
@@ -2155,6 +2525,11 @@ local function stepRig()
 	local ok, err = pcall(function()
 		if STATE.autoRig == true or STATE.autoBuild == true then
 			coolRoom(lot, room)
+		end
+
+		-- 0. Keep every breaker under its safe load.
+		if balanceCircuits(lot, d) then
+			return
 		end
 
 		-- 1. Plug in every built PC that isn't (after a move, or a cut-off build).
@@ -3623,6 +3998,7 @@ local function installHub()
 		toggle(rigBox, "Auto Upgrade Rig", "autoRig", "Buys the biggest compute jump your cash allows: a better graphics card plus the RAM and power supply it needs. Walks over, opens the boxes, swaps the parts in, sells the old ones back for half, switches your PC on and recycles the boxes. Parts you already own are used first. Only if the room can stay cool and the breaker can take it. Never during the last 10% of a run")
 		toggle(rigBox, "Auto Build PCs", "autoBuild", "Builds another PC with the best card you can use (each one adds its compute to your pay): buys the parts, sets the case down by a free wall socket, fits everything, plugs it into the wall and the router and switches it on. Only when the room can stay cool, a breaker has the watts to spare and the router has a port. Opens the garage door for cooling when it's needed")
 		toggle(rigBox, "Auto Move to Apartment", "autoMove", "Once the garage can't fit another PC or part, saves up and moves to the apartment ($25K): it cools 2.5x more and unlocks the Workstation card (110 TF on 300 W). Every PC moves in still built, and the hub plugs them all back in. Never during the last 10% of a run")
+		toggle(rigBox, "No Clip While Working", "noclipWork", "While the hub builds, upgrades or plugs in your PCs you pass through desks, PCs, boxes and walls instead of getting stuck on them. You still stand on the floor, and if you ever drop below it you're put straight back")
 		toggle(rigBox, "Teleport Instead of Walking", "fastMoves", "Jumps you straight to each box, part, socket and the recycle bin instead of walking there, so builds and upgrades take seconds. Only to a clear spot on the same side of the wall. Turn it off to walk (it walks round through the doorway)")
 		button(rigBox, "Plug In My PCs", "Plugs every PC with a free lead into a free socket and the router", "plug", function()
 			task.spawn(function()
@@ -4011,7 +4387,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.2"
+STATE.version = "1.2.3"
 
 if running() then
 	elevate()
