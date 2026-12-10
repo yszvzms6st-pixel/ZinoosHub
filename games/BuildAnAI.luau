@@ -52,6 +52,7 @@ local STATE = {
 	autoRig = true,
 	autoBuild = true,
 	autoMove = true,
+	fastMoves = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -117,6 +118,7 @@ local FLAG_KEYS = {
 	AutoRig = "autoRig",
 	AutoBuild = "autoBuild",
 	AutoMove = "autoMove",
+	FastMoves = "fastMoves",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
@@ -910,13 +912,90 @@ local function followPath(target, gap)
 	return true
 end
 
--- Walks up to stand `gap` studs from a model or a point (a normal walk, never
--- a teleport). Stuck: opens a shut door by you or the target and walks a path
--- around the walls.
+-- Teleport: stand `gap` studs from `target` on the floor, on the same side of
+-- any wall as it, with nothing in the way. Spots on your side are tried first.
+local function teleportNear(target, gap)
+	local root, humanoid, character = rootPart()
+	local lot = myLot()
+	if not root or not humanoid or not lot then
+		return false
+	end
+	local skip = { character, lot:FindFirstChild("Objects"), lot:FindFirstChild("Cables") }
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = skip
+	params.RespectCanCollide = true
+	local overlap = OverlapParams.new()
+	overlap.FilterType = Enum.RaycastFilterType.Exclude
+	overlap.FilterDescendantsInstances = skip
+	overlap.RespectCanCollide = true
+	-- The floor under the target.
+	local under = Workspace:Raycast(target + Vector3.new(0, 1, 0), Vector3.new(0, -12, 0), params)
+	if not under then
+		return false
+	end
+	local floorY = under.Position.Y
+	local hip = humanoid.HipHeight + root.Size.Y / 2
+	local flatTarget = Vector3.new(target.X, 0, target.Z)
+	local me = Vector3.new(root.Position.X, 0, root.Position.Z)
+	local toMe = (me - flatTarget).Magnitude > 0.1 and (me - flatTarget).Unit or Vector3.new(1, 0, 0)
+	for turn = 0, 15 do
+		local angle = math.rad(math.ceil(turn / 2) * 22.5 * (turn % 2 == 0 and 1 or -1))
+		local dir = Vector3.new(toMe.X * math.cos(angle) - toMe.Z * math.sin(angle), 0, toMe.X * math.sin(angle) + toMe.Z * math.cos(angle))
+		for _, dist in ipairs({ math.max(1.5, gap - 1), gap }) do
+			local point = flatTarget + dir * dist
+			local hit = Workspace:Raycast(Vector3.new(point.X, floorY + 5, point.Z), Vector3.new(0, -8, 0), params)
+			if hit and hit.Normal.Y > 0.7 and math.abs(hit.Position.Y - floorY) < 1 then
+				local stand = hit.Position + Vector3.new(0, hip, 0)
+				local body = Workspace:GetPartBoundsInBox(CFrame.new(hit.Position + Vector3.new(0, 2.7, 0)), Vector3.new(2, 4.6, 2), overlap)
+				local from = Vector3.new(target.X, floorY + 2, target.Z)
+				local wall = Workspace:Raycast(from, Vector3.new(point.X, floorY + 2, point.Z) - from, params)
+				if #body == 0 and not wall then
+					character:PivotTo(CFrame.lookAt(stand, Vector3.new(target.X, stand.Y, target.Z)))
+					root.AssemblyLinearVelocity = Vector3.zero
+					humanoid:MoveTo(stand)
+					-- Give the server a moment to see you there (it checks reach).
+					task.wait(0.6)
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- Gets you `gap` studs from a model or a point: a teleport when Teleport
+-- Instead of Walking is on (and there's a clear spot), else a normal walk. A
+-- wall in the way: opens a shut door by you or the target and walks a path
+-- through the doorway.
 local function walkNear(model, gap)
 	local root, humanoid = rootPart()
 	if not root or not humanoid then
 		return false
+	end
+	if STATE.fastMoves == true and (typeof(model) == "Vector3" or model.Parent) then
+		local target = typeof(model) == "Vector3" and model or model:GetPivot().Position
+		local away = (Vector3.new(target.X, 0, target.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
+		if away <= gap + 1 or teleportNear(target, gap) then
+			return true
+		end
+	end
+	do
+		-- A wall between you and it: go round through the doorway from the start.
+		local _, _, character = rootPart()
+		local target = typeof(model) == "Vector3" and model or model:GetPivot().Position
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { character, myLot() and myLot():FindFirstChild("Objects") }
+		params.RespectCanCollide = true
+		local from = root.Position
+		local to = Vector3.new(target.X, from.Y, target.Z)
+		if (to - from).Magnitude > gap + 1 and Workspace:Raycast(from, to - from, params) then
+			openDoorNear(from)
+			openDoorNear(target)
+			local flatTo, flatFrom = Vector3.new(to.X, 0, to.Z), Vector3.new(from.X, 0, from.Z)
+			followPath(flatTo + (flatFrom - flatTo).Unit * gap + Vector3.new(0, from.Y, 0), gap)
+		end
 	end
 	local started = os.clock()
 	local best, bestAt = math.huge, os.clock()
@@ -3517,6 +3596,7 @@ local function installHub()
 		toggle(rigBox, "Auto Upgrade Rig", "autoRig", "Buys the biggest compute jump your cash allows: a better graphics card plus the RAM and power supply it needs. Walks over, opens the boxes, swaps the parts in, sells the old ones back for half, switches your PC on and recycles the boxes. Parts you already own are used first. Only if the room can stay cool and the breaker can take it. Never during the last 10% of a run")
 		toggle(rigBox, "Auto Build PCs", "autoBuild", "Builds another PC with the best card you can use (each one adds its compute to your pay): buys the parts, sets the case down by a free wall socket, fits everything, plugs it into the wall and the router and switches it on. Only when the room can stay cool, a breaker has the watts to spare and the router has a port. Opens the garage door for cooling when it's needed")
 		toggle(rigBox, "Auto Move to Apartment", "autoMove", "Once the garage can't fit another PC or part, saves up and moves to the apartment ($25K): it cools 2.5x more and unlocks the Workstation card (110 TF on 300 W). Every PC moves in still built, and the hub plugs them all back in. Never during the last 10% of a run")
+		toggle(rigBox, "Teleport Instead of Walking", "fastMoves", "Jumps you straight to each box, part, socket and the recycle bin instead of walking there, so builds and upgrades take seconds. Only to a clear spot on the same side of the wall. Turn it off to walk (it walks round through the doorway)")
 		button(rigBox, "Plug In My PCs", "Plugs every PC with a free lead into a free socket and the router", "plug", function()
 			task.spawn(function()
 				local ok, why = STATE.plugInAll()
@@ -3904,7 +3984,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.0"
+STATE.version = "1.2.1"
 
 if running() then
 	elevate()
