@@ -2,7 +2,8 @@
 -- Same WindUI window as the other Zinoos games. It starts your next training
 -- run as soon as the last one ships, fixes the glitches near the end of a run
 -- (plugs loose cords back in, flips tripped breakers on), upgrades your PC
--- (better card, RAM, power supply), opens the free
+-- (better card, RAM, power supply), builds more PCs, moves to the apartment
+-- when the garage is full, opens the free
 -- daily crate and redeems codes.
 
 local Players = game:GetService("Players")
@@ -49,6 +50,8 @@ local STATE = {
 	autoDaily = true,
 	autoCodes = true,
 	autoRig = true,
+	autoBuild = true,
+	autoMove = true,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -112,6 +115,8 @@ local FLAG_KEYS = {
 	AutoDaily = "autoDaily",
 	AutoCodes = "autoCodes",
 	AutoRig = "autoRig",
+	AutoBuild = "autoBuild",
+	AutoMove = "autoMove",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
@@ -704,7 +709,8 @@ local function machineTF(tree)
 end
 
 -- The best affordable upgrade for one machine, or nil.
-local function planFor(machine, d, cash, have)
+-- maxExtra: how many more watts this PC may draw (room heat and its breaker).
+local function planFor(machine, d, cash, have, maxExtra)
 	local parts = machineParts(machine.tree)
 	local bySlot = {}
 	local watts = 0
@@ -809,7 +815,7 @@ local function planFor(machine, d, cash, have)
 				if psuPlan ~= false then
 					local total = cost + ramCost + (psuPlan and price(psuPlan.id) or 0)
 					local gain = (tonumber(card.Compute) or 0) - oldTF
-					if total <= cash and (not best or gain > best.gain or (gain == best.gain and total < best.cost)) then
+					if total <= cash and newWatts - watts <= (maxExtra or math.huge) and (not best or gain > best.gain or (gain == best.gain and total < best.cost)) then
 						local steps = {}
 						if psuPlan then
 							table.insert(steps, psuPlan)
@@ -844,23 +850,104 @@ local function rootPart()
 	local character = LocalPlayer.Character
 	return character and character:FindFirstChild("HumanoidRootPart"), character and character:FindFirstChildOfClass("Humanoid"), character
 end
--- Walks up to stand `gap` studs from a model (a normal walk, never a teleport).
+-- Doors the hub opened to get through (shut again when it's done).
+local openedDoors = {}
+-- A shut door of yours close by (the delivery pad can be outside the front
+-- door): open it, the same as pressing Use on it.
+local function openDoorNear(position)
+	local lot = myLot()
+	local remote = Net and Net:FindFirstChild("RE/DoorIntent")
+	if not lot or not remote or not lot:FindFirstChild("Building") then
+		return false
+	end
+	for _, door in ipairs(lot.Building:GetDescendants()) do
+		if door:IsA("Model") and door:GetAttribute("Kind") == "Door" and door:GetAttribute("Open") ~= true then
+			local at = door:GetPivot().Position
+			if (Vector3.new(at.X, 0, at.Z) - Vector3.new(position.X, 0, position.Z)).Magnitude < 10 then
+				pcall(remote.FireServer, remote, door)
+				task.wait(1)
+				if door:GetAttribute("Open") == true then
+					openedDoors[door] = true
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- Walks a path around walls (through the doorway) to `target`.
+local PathfindingService = game:GetService("PathfindingService")
+local function followPath(target, gap)
+	local root, humanoid = rootPart()
+	if not root or not humanoid then
+		return false
+	end
+	local function away(a, b)
+		return (Vector3.new(a.X, 0, a.Z) - Vector3.new(b.X, 0, b.Z)).Magnitude
+	end
+	local path = PathfindingService:CreatePath({ AgentRadius = 1.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 4 })
+	local ok = pcall(path.ComputeAsync, path, root.Position, target)
+	if not ok or path.Status ~= Enum.PathStatus.Success then
+		return false
+	end
+	for _, waypoint in ipairs(path:GetWaypoints()) do
+		if not running() then
+			return false
+		end
+		if waypoint.Action == Enum.PathWaypointAction.Jump then
+			humanoid.Jump = true
+		end
+		humanoid:MoveTo(waypoint.Position)
+		local started = os.clock()
+		while os.clock() - started < 3 and away(root.Position, waypoint.Position) > 2 do
+			if away(root.Position, target) <= gap + 1 then
+				return true
+			end
+			task.wait(0.1)
+		end
+	end
+	return true
+end
+
+-- Walks up to stand `gap` studs from a model or a point (a normal walk, never
+-- a teleport). Stuck: opens a shut door by you or the target and walks a path
+-- around the walls.
 local function walkNear(model, gap)
 	local root, humanoid = rootPart()
 	if not root or not humanoid then
 		return false
 	end
 	local started = os.clock()
-	while os.clock() - started < 15 and running() do
-		if not model.Parent then
+	local best, bestAt = math.huge, os.clock()
+	while os.clock() - started < 20 and running() do
+		if typeof(model) ~= "Vector3" and not model.Parent then
 			return false
 		end
-		local target = model:GetPivot().Position
+		local target = typeof(model) == "Vector3" and model or model:GetPivot().Position
 		local me = Vector3.new(root.Position.X, 0, root.Position.Z)
 		local there = Vector3.new(target.X, 0, target.Z)
-		if (there - me).Magnitude <= gap + 1 then
+		local dist = (there - me).Magnitude
+		if dist <= gap + 1 then
 			humanoid:MoveTo(root.Position)
 			return true
+		end
+		if dist < best - 0.5 then
+			best, bestAt = dist, os.clock()
+		elseif os.clock() - bestAt > 1.5 then
+			-- Not getting closer: a wall or a shut door is in the way.
+			openDoorNear(root.Position)
+			openDoorNear(target)
+			local was = root.Position
+			followPath(there + (me - there).Unit * gap + Vector3.new(0, root.Position.Y, 0), gap)
+			if (root.Position - was).Magnitude < 1 then
+				-- Wedged on something: hop off it.
+				humanoid.Jump = true
+				humanoid:MoveTo(root.Position + (me - there).Unit * -3)
+				task.wait(0.5)
+			end
+			bestAt = os.clock()
+			best = math.huge
 		end
 		local stop = there + (me - there).Unit * gap
 		humanoid:MoveTo(Vector3.new(stop.X, root.Position.Y, stop.Z))
@@ -868,16 +955,113 @@ local function walkNear(model, gap)
 	end
 	return false
 end
-local function floorSpot(model)
+
+-- Shuts the doors the hub opened on the way (not the cooling doors), once
+-- you're clear of the doorway.
+local function shutDoors(keep)
+	local remote = Net and Net:FindFirstChild("RE/DoorIntent")
+	local root = rootPart()
+	for door in pairs(table.clone(openedDoors)) do
+		openedDoors[door] = nil
+		if remote and root and door.Parent and door:GetAttribute("Open") == true and not (keep and keep[door]) then
+			walkNear(door, 6)
+			pcall(remote.FireServer, remote, door)
+			task.wait(0.6)
+		end
+	end
+end
+-- Floor spots inside your building around `anchor` (between rMin and rMax
+-- studs), within `reach` of every point in `alsoNear`, nearest first and clear
+-- ones (nothing standing there) before the rest. Boxes and parts are ignored
+-- when finding the floor, so a pile of boxes is never mistaken for it.
+local function floorSpots(lot, anchor, size, alsoNear, reach, ignore, rMin, rMax, avoidDoors)
 	local root, _, character = rootPart()
-	if not root then
-		return nil
+	if not root or not lot:FindFirstChild("Building") then
+		return {}
+	end
+	local function flatDist(a, b)
+		return (Vector3.new(a.X, 0, a.Z) - Vector3.new(b.X, 0, b.Z)).Magnitude
 	end
 	local params = RaycastParams.new()
-	params.FilterDescendantsInstances = { character, model }
+	params.FilterDescendantsInstances = { character, lot:FindFirstChild("Objects"), ignore }
 	params.FilterType = Enum.RaycastFilterType.Exclude
-	local hit = Workspace:Raycast((root.CFrame * CFrame.new(0, 0, -1.5)).Position, Vector3.new(0, -20, 0), params)
-	return hit and CFrame.new(hit.Position + Vector3.new(0, model:GetExtentsSize().Y / 2, 0))
+	-- The real floor: look straight down past desks, shelves and rugs until a
+	-- part called *Floor turns up (Shell.Floor, Shell.UnitFloor).
+	local skip = { character, lot:FindFirstChild("Objects"), ignore }
+	local groundY
+	for _ = 1, 8 do
+		params.FilterDescendantsInstances = skip
+		local hit = Workspace:Raycast(root.Position + Vector3.new(0, 2, 0), Vector3.new(0, -30, 0), params)
+		if not hit then
+			break
+		end
+		if string.find(hit.Instance.Name, "Floor", 1, true) then
+			groundY = hit.Position.Y
+			break
+		end
+		table.insert(skip, hit.Instance)
+	end
+	params.FilterDescendantsInstances = { character, lot:FindFirstChild("Objects"), ignore }
+	if not groundY then
+		local hit = Workspace:Raycast(root.Position + Vector3.new(0, 2, 0), Vector3.new(0, -30, 0), params)
+		if not hit then
+			return {}
+		end
+		groundY = hit.Position.Y
+	end
+	local doors = {}
+	if avoidDoors then
+		for _, item in ipairs(lot.Building:GetDescendants()) do
+			if item:IsA("Model") and item:GetAttribute("Kind") == "Door" then
+				table.insert(doors, item:GetPivot().Position)
+			end
+		end
+	end
+	local overlap = OverlapParams.new()
+	overlap.FilterType = Enum.RaycastFilterType.Exclude
+	local spots = {}
+	for radius = rMin or 3, rMax or 9, 1.5 do
+		for angle = 0, 345, 15 do
+			local point = anchor + Vector3.new(math.cos(math.rad(angle)) * radius, 0, math.sin(math.rad(angle)) * radius)
+			local hit = Workspace:Raycast(Vector3.new(point.X, groundY + 4, point.Z), Vector3.new(0, -6, 0), params)
+			if hit and hit.Instance:IsDescendantOf(lot.Building) and hit.Normal.Y > 0.9 and math.abs(hit.Position.Y - groundY) < 0.6 then
+				local ok = true
+				for _, door in ipairs(doors) do
+					if flatDist(door, hit.Position) < 7 then
+						ok = false
+					end
+				end
+				for _, other in ipairs(alsoNear or {}) do
+					if flatDist(other, hit.Position) > reach then
+						ok = false
+					end
+				end
+				if ok then
+					local cf = CFrame.new(hit.Position + Vector3.new(0, size.Y / 2 + 0.05, 0))
+					overlap.FilterDescendantsInstances = { character, ignore, hit.Instance }
+					local touching = Workspace:GetPartBoundsInBox(cf, size + Vector3.new(1, -0.2, 1), overlap)
+					table.insert(spots, { cf = cf, clear = #touching == 0, dist = flatDist(anchor, hit.Position) })
+				end
+			end
+		end
+	end
+	table.sort(spots, function(a, b)
+		if a.clear ~= b.clear then
+			return a.clear
+		end
+		return a.dist < b.dist
+	end)
+	return spots
+end
+-- A clear bit of floor near you for something you're holding.
+local function floorSpot(model)
+	local root = rootPart()
+	local lot = myLot()
+	if not root or not lot then
+		return nil
+	end
+	local spots = floorSpots(lot, root.Position, model:GetExtentsSize(), nil, nil, model, 2, 8, false)
+	return spots[1] and spots[1].cf
 end
 local function findPart(lot, uid)
 	for _, item in ipairs(lot:GetDescendants()) do
@@ -907,13 +1091,46 @@ end
 local function emptyHands(lot)
 	for _, item in ipairs(lot:GetDescendants()) do
 		if item:GetAttribute("State") == "Held" and type(item:GetAttribute("Uid")) == "string" then
+			local uid = item:GetAttribute("Uid")
 			local spot = floorSpot(item)
-			if spot then
-				invoke("PartIntent", "PutDown", item:GetAttribute("Uid"), spot)
-				task.wait(0.4)
+			if item:GetAttribute("Kind") == "Plug" then
+				-- A cord end: let go of it.
+				local intent = item:GetAttribute("Intent")
+				intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent"
+				invoke(intent, "PutDown", uid, spot)
+				task.wait(0.3)
+				if item:GetAttribute("State") == "Held" then
+					invoke(intent, "Drop", uid)
+					task.wait(0.3)
+				end
+			elseif spot then
+				walkNear(spot.Position, 0.5)
+				invoke("PartIntent", "PutDown", uid, spot)
+				task.wait(0.5)
 			end
 		end
 	end
+end
+
+-- The shop allows a handful of orders in a row, then says "Slow down".
+local lastBuy = 0
+local function buy(id)
+	for _ = 1, 6 do
+		local gap = 1.2 - (os.clock() - lastBuy)
+		if gap > 0 then
+			task.wait(gap)
+		end
+		lastBuy = os.clock()
+		local ok, reply, why = invoke("ShopIntent", "Buy", id, 1, LocalPlayer.UserId)
+		if ok == true then
+			return true
+		end
+		if reply ~= "Busy" then
+			return false, tostring(why or reply)
+		end
+		task.wait(2.5)
+	end
+	return false, "The shop is busy"
 end
 
 -- Takes the old part out (and sells it) and seats the new one.
@@ -945,6 +1162,9 @@ local function installStep(lot, machine, step)
 			return false, "Couldn't take the old " .. partName(current.id) .. " out"
 		end
 		local spot = floorSpot(old)
+		if spot then
+			walkNear(spot.Position, 0.5)
+		end
 		invoke("PartIntent", "PutDown", current.uid, spot)
 		task.wait(0.5)
 		local sold, value = invoke("ShopIntent", "Sell", current.uid)
@@ -973,12 +1193,19 @@ local function recycleBoxes(lot)
 		return
 	end
 	for _, item in ipairs(lot.Objects:GetChildren()) do
-		if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") == true then
-			local uid = item:GetAttribute("Uid")
+		local uid = item:GetAttribute("Uid")
+		local covered = false
+		for _, other in ipairs(lot.Objects:GetChildren()) do
+			if other:GetAttribute("On") == uid then
+				covered = true
+			end
+		end
+		if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") == true and not covered and running() then
 			walkNear(item, 3)
 			invoke("PartIntent", "Take", uid)
 			task.wait(0.4)
-			walkNear(bin, 3)
+			-- Not too close: walking right up to the bin climbs onto it.
+			walkNear(bin, 5)
 			invoke("PartIntent", "Recycle", uid)
 			task.wait(0.5)
 			if item.Parent then
@@ -996,44 +1223,45 @@ local function powerOn(machine)
 	end
 end
 
-local function doUpgrade(plan)
-	local lot = myLot()
-	local have = inventory(lot)
-	-- 1. Buy what you don't own yet.
-	for _, step in ipairs(plan.steps) do
-		if (have[step.id] or 0) > 0 then
-			have[step.id] -= 1
-		else
-			local ok, reply = invoke("ShopIntent", "Buy", step.id, 1, LocalPlayer.UserId)
-			if not ok or reply == false then
-				return false, "Couldn't buy the " .. partName(step.id)
+-- How many of a part you have loose, and its unopened boxes. An empty case
+-- counts as loose (the game already calls it a machine).
+local function countPart(lot, id)
+	local loose, boxed = 0, {}
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		if item:GetAttribute("Kind") == "Box" then
+			if item:GetAttribute("Contains") == id and item:GetAttribute("Open") ~= true then
+				table.insert(boxed, item)
 			end
-			rig.spent += tonumber(partById[step.id] and partById[step.id].Price) or 0
+		elseif item:GetAttribute("PartId") == id and item:GetAttribute("State") == "Loose" and (item:GetAttribute("HostKind") ~= "Machine" or item:GetAttribute("Need") == "NoBoard") then
+			loose += 1
 		end
 	end
-	-- 2. Wait for the van, then open as many boxes as each part is needed.
-	local wanted = {}
-	for _, step in ipairs(plan.steps) do
-		wanted[step.id] = (wanted[step.id] or 0) + 1
-	end
-	local function count(id)
-		local loose, boxed = 0, {}
-		for _, item in ipairs(lot.Objects:GetChildren()) do
-			if item:GetAttribute("Kind") == "Box" then
-				if item:GetAttribute("Contains") == id and item:GetAttribute("Open") ~= true then
-					table.insert(boxed, item)
-				end
-			elseif item:GetAttribute("PartId") == id and item:GetAttribute("State") == "Loose" and item:GetAttribute("HostKind") ~= "Machine" then
-				loose += 1
+	return loose, boxed
+end
+
+-- Buys what you don't own yet. wanted = { [partId] = how many }.
+local function buyMissing(lot, wanted, counter)
+	for id, need in pairs(wanted) do
+		local loose, boxed = countPart(lot, id)
+		for _ = 1, need - loose - #boxed do
+			local ok, why = buy(id)
+			if not ok then
+				return false, "Couldn't buy the " .. partName(id) .. ": " .. tostring(why)
 			end
+			counter.spent += tonumber(partById[id] and partById[id].Price) or 0
 		end
-		return loose, boxed
 	end
+	return true
+end
+
+-- Waits for the van, then opens as many boxes as each part is needed. A box
+-- with something stacked on it gets that moved off first.
+local function unpackParts(lot, wanted, counter)
 	local started = os.clock()
 	while os.clock() - started < 150 and running() do
 		local waiting = false
 		for id, need in pairs(wanted) do
-			local loose, boxed = count(id)
+			local loose, boxed = countPart(lot, id)
 			if loose + #boxed < need then
 				waiting = true
 			end
@@ -1041,20 +1269,50 @@ local function doUpgrade(plan)
 		if not waiting then
 			break
 		end
-		rig.lastText = "Waiting for the delivery"
+		counter.lastText = "Waiting for the delivery"
 		task.wait(1)
 	end
+	-- Clear what's stacked on a box (top first), then open it.
+	local function clearTop(item, depth)
+		local uid = item:GetAttribute("Uid")
+		for _, other in ipairs(lot.Objects:GetChildren()) do
+			if depth < 5 and other:GetAttribute("On") == uid and other:GetAttribute("State") == "Loose" then
+				clearTop(other, depth + 1)
+				walkNear(other, 3)
+				invoke("PartIntent", "Take", other:GetAttribute("Uid"))
+				task.wait(0.4)
+				emptyHands(lot)
+			end
+		end
+	end
 	for id, need in pairs(wanted) do
-		local loose, boxed = count(id)
+		local loose, boxed = countPart(lot, id)
 		for index = 1, math.max(0, need - loose) do
 			local box = boxed[index]
-			if box then
+			if box and running() then
+				clearTop(box, 0)
 				walkNear(box, 3)
 				invoke("PartIntent", "OpenBox", box:GetAttribute("Uid"))
 				task.wait(0.8)
 			end
 		end
 	end
+end
+
+local function doUpgrade(plan)
+	local lot = myLot()
+	-- 1. Buy what you don't own yet, then open what's needed.
+	local wanted = {}
+	for _, step in ipairs(plan.steps) do
+		wanted[step.id] = (wanted[step.id] or 0) + 1
+	end
+	emptyHands(lot)
+	recycleBoxes(lot)
+	local bought, why = buyMissing(lot, wanted, rig)
+	if not bought then
+		return false, why
+	end
+	unpackParts(lot, wanted, rig)
 	-- 3. Swap the parts in: power supply first, then RAM, then the card.
 	for _, step in ipairs(plan.steps) do
 		rig.lastText = "Fitting the " .. partName(step.id)
@@ -1070,58 +1328,874 @@ local function doUpgrade(plan)
 	return true
 end
 
+-- Room, power and sockets -------------------------------------------------------
+-- Every watt a PC draws turns into heat. The room sheds some on its own and an
+-- open garage or balcony door sheds more; past that the room heats up and the
+-- PCs slow down, then shut off. Each wall socket sits on a breaker that trips
+-- when its circuit draws too much. So the hub only adds a PC or a part when
+-- the room can stay cool and a socket's breaker has the watts to spare.
+local Core = {}
+for _, name in ipairs({ "Heat", "Premises", "Moving" }) do
+	local ok, mod = pcall(function()
+		return require(ReplicatedStorage.Balancing.Core[name])
+	end)
+	elevate()
+	Core[name] = ok and type(mod) == "table" and mod or {}
+end
+
+local function tierName(d, lot)
+	local tier = lot and lot:GetAttribute("Premises")
+	if type(tier) ~= "string" and type(d) == "table" and type(d.Premises) == "table" then
+		tier = d.Premises.Tier
+	end
+	return type(tier) == "string" and tier or "Garage"
+end
+local function tierDef(d, lot)
+	local tiers = Core.Premises.Tiers
+	return type(tiers) == "table" and type(tiers[tierName(d, lot)]) == "table" and tiers[tierName(d, lot)] or {}
+end
+
+local function machineWatts(tree)
+	local watts = 0
+	for _, slot in ipairs(machineParts(tree)) do
+		watts += tonumber(partById[slot.id] and partById[slot.id].Watts) or 0
+	end
+	return watts
+end
+local function caseTree(case)
+	local ok, tree = pcall(HttpService.JSONDecode, HttpService, case:GetAttribute("MachineJson") or "")
+	return ok and type(tree) == "table" and type(tree.Case) == "table" and tree or nil
+end
+local function flat(a, b)
+	return (Vector3.new(a.X, 0, a.Z) - Vector3.new(b.X, 0, b.Z)).Magnitude
+end
+
+local function roomInfo(lot, d)
+	local def = tierDef(d, lot)
+	local rooms = type(Core.Heat.Rooms) == "table" and Core.Heat.Rooms or {}
+	local room = rooms[def.Room or tierName(d, lot)] or {}
+	local info = { shed = tonumber(room.Shed) or 0, open = 0, all = 0, doors = {}, watts = 0 }
+	for _, entry in ipairs(type(def.Cooling) == "table" and def.Cooling or {}) do
+		local cooling = type(Core.Heat.Cooling) == "table" and Core.Heat.Cooling[entry.Cooling]
+		local removes = cooling and tonumber(cooling.Removes) or 0
+		local door = entry.Door and lot.Building:FindFirstChild(entry.Door, true)
+		if door then
+			info.all += removes
+			table.insert(info.doors, door)
+			if door:GetAttribute("Open") == true then
+				info.open += removes
+			end
+		end
+	end
+	-- Every PC counts, on or off: a PC that's off now will be on later.
+	for _, machine in ipairs(machines(lot)) do
+		info.watts += machineWatts(machine.tree)
+	end
+	info.cap = info.shed + info.all
+	return info
+end
+
+-- Ports in use, as "Host/port" ("Outlet1/2", "Router/8", "p123/Power").
+local function usedPorts(lot)
+	local used = {}
+	for _, plug in ipairs(cordEnds(lot)) do
+		local port = plug:GetAttribute("Port")
+		if plug:GetAttribute("State") == "Plugged" and type(port) == "string" then
+			used[port] = true
+		end
+	end
+	return used
+end
+
+local function outletsOf(lot)
+	local list = {}
+	local folder = lot.Building:FindFirstChild("Outlets")
+	for _, outlet in ipairs(folder and folder:GetChildren() or {}) do
+		if outlet:GetAttribute("HostKind") == "Outlet" then
+			table.insert(list, outlet)
+		end
+	end
+	return list
+end
+
+local function routerOf(lot, d)
+	local def = tierDef(d, lot)
+	local router = lot.Building:FindFirstChild(def.Router or "Router")
+	if router and router:GetAttribute("HostKind") == "Router" then
+		return router
+	end
+	for _, item in ipairs(lot.Building:GetDescendants()) do
+		if item:GetAttribute("HostKind") == "Router" then
+			return item
+		end
+	end
+	return nil
+end
+
+-- Watts on each circuit: the panel's own reading, or the PCs plugged into it
+-- (on or off), whichever is more.
+local function circuitLoads(lot)
+	local outletCircuit = {}
+	for _, outlet in ipairs(outletsOf(lot)) do
+		outletCircuit[outlet.Name] = tonumber(outlet:GetAttribute("Circuit"))
+	end
+	local byUid = {}
+	for _, machine in ipairs(machines(lot)) do
+		byUid[machine.model:GetAttribute("Uid")] = machineWatts(machine.tree)
+	end
+	local loads = {}
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+		local pa, pb = a and a:GetAttribute("Port"), b and b:GetAttribute("Port")
+		if type(pa) == "string" and type(pb) == "string" and a:GetAttribute("State") == "Plugged" and b:GetAttribute("State") == "Plugged" then
+			for _, pair in ipairs({ { pa, pb }, { pb, pa } }) do
+				local host = string.match(pair[1], "^([^/]+)/")
+				local uid = string.match(pair[2], "^([^/]+)/Power$")
+				local circuit = host and outletCircuit[host]
+				if circuit and uid and byUid[uid] then
+					loads[circuit] = (loads[circuit] or 0) + byUid[uid]
+				end
+			end
+		end
+	end
+	local panel = lot.Building:FindFirstChild("Panel")
+	for circuit = 1, 12 do
+		local watts = panel and tonumber(panel:GetAttribute("Breaker" .. circuit .. "Watts"))
+		if watts and watts > (loads[circuit] or 0) then
+			loads[circuit] = watts
+		end
+	end
+	return loads
+end
+
+local function breakerCapacity(lot, circuit)
+	local panel = lot.Building:FindFirstChild("Panel")
+	return panel and tonumber(panel:GetAttribute("Breaker" .. circuit .. "Capacity")) or 1800
+end
+
+-- The circuit a PC's power lead goes to, or nil.
+local function circuitOf(lot, uid)
+	local outletCircuit = {}
+	for _, outlet in ipairs(outletsOf(lot)) do
+		outletCircuit[outlet.Name] = tonumber(outlet:GetAttribute("Circuit"))
+	end
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+		local pa, pb = a and a:GetAttribute("Port"), b and b:GetAttribute("Port")
+		if pa == uid .. "/Power" and type(pb) == "string" then
+			return outletCircuit[string.match(pb, "^([^/]+)/") or ""]
+		elseif pb == uid .. "/Power" and type(pa) == "string" then
+			return outletCircuit[string.match(pa, "^([^/]+)/") or ""]
+		end
+	end
+	return nil
+end
+
+-- A free wall socket whose breaker can take `watts` more, nearest to `near`
+-- (or with the most watts to spare).
+local function freeOutlet(lot, d, watts, near)
+	local def = tierDef(d, lot)
+	local router = routerOf(lot, d)
+	local routerAt = router and router:GetPivot().Position
+	local used = usedPorts(lot)
+	local loads = circuitLoads(lot)
+	local panel = lot.Building:FindFirstChild("Panel")
+	local circuitType = {}
+	for _, circuit in ipairs(type(def.Circuits) == "table" and def.Circuits or {}) do
+		circuitType[circuit.Id] = circuit.Type
+	end
+	local best
+	for _, outlet in ipairs(outletsOf(lot)) do
+		local circuit = tonumber(outlet:GetAttribute("Circuit"))
+		local title = tostring(outlet:GetAttribute("Title") or "") .. outlet.Name
+		if circuit and circuitType[circuit] ~= "Dryer" and not string.find(title, "Dryer", 1, true) and panel and panel:GetAttribute("Breaker" .. circuit .. "On") ~= false then
+			local left = breakerCapacity(lot, circuit) - (loads[circuit] or 0)
+			if left >= watts then
+				for port = 1, tonumber(def.OutletPorts) or 2 do
+					if not used[outlet.Name .. "/" .. port] then
+						local at = outlet:GetPivot().Position
+						local toRouter = routerAt and flat(at, routerAt) or 0
+						-- Out of reach of the router with two 24-stud leads: skip.
+						if toRouter > 34 then
+							break
+						end
+						local score = near and -(flat(at, near) + toRouter) or (left - toRouter * 10)
+						if not best or score > best.score then
+							best = { outlet = outlet, port = tostring(port), circuit = circuit, left = left, score = score }
+						end
+						break
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+local function freeRouterPort(lot, d)
+	local router = routerOf(lot, d)
+	if not router then
+		return nil
+	end
+	local used = usedPorts(lot)
+	for port = 1, tonumber(tierDef(d, lot).RouterPorts) or 8 do
+		if not used[router.Name .. "/" .. port] then
+			return router, tostring(port)
+		end
+	end
+	return nil
+end
+
+-- Opens the garage (or balcony) door when the PCs make more heat than the
+-- room sheds with it shut.
+local function coolRoom(lot, room)
+	if room.watts <= room.shed + room.open then
+		return
+	end
+	local remote = Net and Net:FindFirstChild("RE/DoorIntent")
+	for _, door in ipairs(room.doors) do
+		if door:GetAttribute("Open") ~= true and remote then
+			walkNear(door, 6)
+			pcall(remote.FireServer, remote, door)
+			task.wait(2)
+			if door:GetAttribute("Open") == true then
+				noteActivity("Opened the " .. tostring(door:GetAttribute("Title") or door.Name) .. " to cool the PCs")
+			end
+		end
+	end
+end
+
+-- Placing a PC --------------------------------------------------------------
+-- Carries a case to a free spot by `outlet` (and in reach of the router).
+local function carryCase(lot, case, outlet, router)
+	local uid = case:GetAttribute("Uid")
+	walkNear(outlet, 3)
+	local spots = floorSpots(lot, outlet:GetPivot().Position, case:GetExtentsSize(), { outlet:GetPivot().Position, router and router:GetPivot().Position or outlet:GetPivot().Position }, 18, case, 3, 16, true)
+	if #spots == 0 then
+		return false, "No room on the floor by the socket"
+	end
+	walkNear(case, 3)
+	invoke("PartIntent", "Take", uid)
+	task.wait(0.5)
+	if case:GetAttribute("State") ~= "Held" then
+		return false, "Couldn't pick the case up"
+	end
+	for index = 1, math.min(#spots, 10) do
+		local spot = spots[index]
+		walkNear(spot.cf.Position, 2.5)
+		invoke("PartIntent", "PutDown", uid, spot.cf)
+		task.wait(0.6)
+		if case:GetAttribute("State") ~= "Held" then
+			return true
+		end
+	end
+	emptyHands(lot)
+	return false, "Couldn't find a clear spot by the socket"
+end
+
+-- Cables ----------------------------------------------------------------------
+local function looseLead(lot, portType, length)
+	local best
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+		local size = tonumber(cable:GetAttribute("Length")) or 0
+		if cable:GetAttribute("PortType") == portType and cable:GetAttribute("Fixed") ~= true and size >= length and a and b and a:GetAttribute("State") == "Loose" and b:GetAttribute("State") == "Loose" then
+			if not best or size < best.size then
+				best = { cable = cable, size = size }
+			end
+		end
+	end
+	return best and best.cable
+end
+
+local function getLead(lot, portType, length, counter)
+	local cable = looseLead(lot, portType, length)
+	if cable then
+		return cable
+	end
+	local id = portType == "Power" and "PowerLeadLong" or "NetLeadLong"
+	local ok, why = buy(id)
+	if not ok then
+		return nil, "Couldn't buy a lead: " .. tostring(why)
+	end
+	counter.spent += portType == "Power" and 18 or 14
+	local started = os.clock()
+	while os.clock() - started < 120 and running() do
+		cable = looseLead(lot, portType, length)
+		if cable then
+			return cable
+		end
+		counter.lastText = "Waiting for the lead to arrive"
+		task.wait(1)
+	end
+	return nil, "The lead didn't arrive"
+end
+
+-- Plugs end A into the wall/router and end B into the PC.
+local function plugLead(lot, cable, host, port, case, casePort)
+	local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+	local intent = a:GetAttribute("Intent")
+	intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent"
+	emptyHands(lot)
+	walkNear(a, 3)
+	invoke(intent, "Take", a:GetAttribute("Uid"))
+	task.wait(0.4)
+	walkNear(host, 3)
+	local _, code, why = invoke(intent, "Plug", a:GetAttribute("Uid"), host, port)
+	task.wait(0.5)
+	if a:GetAttribute("State") ~= "Plugged" then
+		emptyHands(lot)
+		return false, tostring(why or code)
+	end
+	-- Plugging one end hands you the other.
+	if b:GetAttribute("State") ~= "Held" then
+		walkNear(b, 3)
+		invoke(intent, "Take", b:GetAttribute("Uid"))
+		task.wait(0.4)
+	end
+	walkNear(case, 3)
+	_, code, why = invoke(intent, "Plug", b:GetAttribute("Uid"), case, casePort)
+	task.wait(0.5)
+	if b:GetAttribute("State") ~= "Plugged" then
+		emptyHands(lot)
+		invoke(intent, "Unplug", a:GetAttribute("Uid"))
+		task.wait(0.4)
+		emptyHands(lot)
+		return false, tostring(why or code)
+	end
+	return true
+end
+
+-- Plugs a PC into power (a socket with watts to spare) and the router.
+local function wirePC(lot, d, case, counter)
+	local uid = case:GetAttribute("Uid")
+	local tree = caseTree(case)
+	local watts = tree and machineWatts(tree) or 600
+	local used = usedPorts(lot)
+	if not used[uid .. "/Power"] then
+		local slot = freeOutlet(lot, d, watts, case:GetPivot().Position)
+		if not slot then
+			return false, "No wall socket with power to spare"
+		end
+		local router = routerOf(lot, d)
+		if flat(case:GetPivot().Position, slot.outlet:GetPivot().Position) > 18 or (router and flat(case:GetPivot().Position, router:GetPivot().Position) > 20) then
+			counter.lastText = "Moving the PC next to a socket"
+			local moved, why = carryCase(lot, case, slot.outlet, router)
+			if not moved then
+				return false, why
+			end
+		end
+		local lead, why = getLead(lot, "Power", flat(case:GetPivot().Position, slot.outlet:GetPivot().Position) + 4, counter)
+		if not lead then
+			return false, why
+		end
+		counter.lastText = "Plugging the PC into the wall"
+		local ok, err = plugLead(lot, lead, slot.outlet, slot.port, case, "Power")
+		if not ok then
+			return false, "Couldn't plug it into the wall: " .. err
+		end
+	end
+	if not usedPorts(lot)[uid .. "/Net"] then
+		local router, port = freeRouterPort(lot, d)
+		if not router then
+			return false, "The router is full"
+		end
+		local lead, why = getLead(lot, "Net", flat(case:GetPivot().Position, router:GetPivot().Position) + 4, counter)
+		if not lead then
+			return false, why
+		end
+		counter.lastText = "Plugging the PC into the router"
+		local ok, err = plugLead(lot, lead, router, port, case, "Net")
+		if not ok then
+			return false, "Couldn't plug it into the router: " .. err
+		end
+	end
+	return true
+end
+
+-- New PCs ---------------------------------------------------------------------
+-- The hub builds the strongest PC you can use here: the best card, enough RAM
+-- for it, a board with room for a second card later (Auto Upgrade Rig fills
+-- it when the room and breaker allow), and the cheapest of everything else.
+local build = { busy = false, built = 0, spent = 0, lastText = "", planText = "", full = false }
+
+local function cheapest(kind, d, have, filter)
+	local best
+	for _, part in pairs(partById) do
+		if part.Kind == kind and part.Form == nil and canUse(part, d) and (canBuy(part, d) or (have[part.Id] or 0) > 0) and (not filter or filter(part)) then
+			local cost = (have[part.Id] or 0) > 0 and 0 or (tonumber(part.Price) or math.huge)
+			if not best or cost < best.cost then
+				best = { part = part, cost = cost }
+			end
+		end
+	end
+	return best and best.part
+end
+
+local function socketsOf(part, kind)
+	local list = {}
+	for _, socket in ipairs(type(part.Sockets) == "table" and part.Sockets or {}) do
+		if socket.Kind == kind and socket.Form == nil then
+			table.insert(list, socket.Id)
+		end
+	end
+	return list
+end
+
+local function designPC(d, have)
+	local gpu
+	for _, part in pairs(partById) do
+		if part.Kind == "Gpu" and part.Form == nil and canUse(part, d) and (canBuy(part, d) or (have[part.Id] or 0) > 0) then
+			if not gpu or (tonumber(part.Compute) or 0) > (tonumber(gpu.Compute) or 0) then
+				gpu = part
+			end
+		end
+	end
+	local pool = table.clone(have)
+	local function pick(kind)
+		local part = cheapest(kind, d, pool)
+		if part and (pool[part.Id] or 0) > 0 then
+			pool[part.Id] -= 1
+		end
+		return part
+	end
+	local case = cheapest("Case", d, have, function(part)
+		return #socketsOf(part, "Motherboard") > 0
+	end)
+	local board
+	for _, part in pairs(partById) do
+		if part.Kind == "Motherboard" and part.Form == nil and canUse(part, d) and (canBuy(part, d) or (have[part.Id] or 0) > 0) and #socketsOf(part, "Gpu") > 0 then
+			local gpus, oldGpus = #socketsOf(part, "Gpu"), board and #socketsOf(board, "Gpu") or 0
+			if not board or gpus > oldGpus or (gpus == oldGpus and (tonumber(part.Price) or 0) < (tonumber(board.Price) or 0)) then
+				board = part
+			end
+		end
+	end
+	if not gpu or not case or not board then
+		return nil
+	end
+	local steps = { { path = "Board", id = board.Id } }
+	local watts = (tonumber(board.Watts) or 0) + (tonumber(gpu.Watts) or 0)
+	for _, kind in ipairs({ "Cpu", "Cooler" }) do
+		for _, socket in ipairs(socketsOf(board, kind)) do
+			local part = pick(kind)
+			if not part then
+				return nil
+			end
+			table.insert(steps, { path = "Board/" .. socket, id = part.Id })
+			watts += tonumber(part.Watts) or 0
+		end
+	end
+	-- RAM: one stick type that covers the card.
+	local ramSockets = socketsOf(board, "Ram")
+	local need = tonumber(gpu.RamNeedGB) or 0
+	-- Sticks you own are free; each slot used is worth ~$30 (it's room
+	-- for a second card's RAM later).
+	local ram
+	for _, stick in pairs(partById) do
+		if stick.Kind == "Ram" and stick.Form == nil and canUse(stick, d) and (canBuy(stick, d) or (pool[stick.Id] or 0) > 0) and (tonumber(stick.RamGB) or 0) > 0 then
+			local count = math.max(1, math.ceil(need / stick.RamGB))
+			local cost = math.max(0, count - (pool[stick.Id] or 0)) * (tonumber(stick.Price) or math.huge) + count * 30
+			if count <= #ramSockets and (not ram or cost < ram.cost) then
+				ram = { stick = stick, count = count, cost = cost }
+			end
+		end
+	end
+	if not ram then
+		return nil
+	end
+	for index = 1, ram.count do
+		table.insert(steps, { path = "Board/" .. ramSockets[index], id = ram.stick.Id })
+		watts += tonumber(ram.stick.Watts) or 0
+	end
+	table.insert(steps, { path = "Board/" .. socketsOf(board, "Gpu")[1], id = gpu.Id })
+	local drive = socketsOf(case, "Storage")[1]
+	if drive then
+		local part = pick("Storage")
+		if part then
+			table.insert(steps, { path = drive, id = part.Id })
+			watts += tonumber(part.Watts) or 0
+		end
+	end
+	for _, socket in ipairs(socketsOf(case, "Fan")) do
+		local part = pick("Fan")
+		if part then
+			table.insert(steps, { path = socket, id = part.Id })
+			watts += tonumber(part.Watts) or 0
+		end
+	end
+	local psu = cheapest("Psu", d, have, function(part)
+		return (tonumber(part.CapacityWatts) or 0) >= watts
+	end)
+	if not psu then
+		return nil
+	end
+	table.insert(steps, { path = socketsOf(case, "Psu")[1] or "Psu", id = psu.Id })
+	-- What it costs (parts you own are free) plus two long leads.
+	local spare = table.clone(have)
+	local cost = 32
+	for _, step in ipairs(steps) do
+		if (spare[step.id] or 0) > 0 then
+			spare[step.id] -= 1
+		else
+			cost += tonumber(partById[step.id].Price) or 0
+		end
+	end
+	if (spare[case.Id] or 0) <= 0 then
+		cost += tonumber(case.Price) or 0
+	end
+	return { case = case, gpu = gpu, steps = steps, watts = watts, cost = cost, tf = tonumber(gpu.Compute) or 0 }
+end
+
+local function describePC(spec)
+	return string.format("%s PC (%d TF, %d W) for $%s", partName(spec.gpu.Id), spec.tf, spec.watts, shortNumber(spec.cost))
+end
+
+-- A case on your lot that's missing parts or cables (a build that got cut off).
+local function unfinishedCase(lot)
+	-- One with parts in first, then an empty case.
+	local empty
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		local need = item:GetAttribute("Need")
+		local tree = caseTree(item)
+		local built = tree and machineTF(tree) > 0 and (need == "NoPower" or need == "NoNetwork")
+		if item:GetAttribute("HostKind") == "Machine" and item:GetAttribute("State") == "Loose" and type(need) == "string" and need ~= "" and not built then
+			if need ~= "NoBoard" then
+				return item
+			end
+			empty = empty or item
+		end
+	end
+	return empty
+end
+
+local function buildPC(lot, d, spec, slot)
+	build.mine = build.mine or {}
+	-- 1. The parts (and the case) you don't have yet.
+	local case = unfinishedCase(lot)
+	local filled = {}
+	if case then
+		for _, part in ipairs(machineParts(caseTree(case) or { Case = {} })) do
+			filled[part.path] = true
+		end
+	end
+	local wanted = {}
+	for _, step in ipairs(spec.steps) do
+		if not filled[step.path] then
+			wanted[step.id] = (wanted[step.id] or 0) + 1
+		end
+	end
+	if not case then
+		wanted[spec.case.Id] = (wanted[spec.case.Id] or 0) + 1
+	end
+	build.lastText = "Tidying up the empty boxes"
+	emptyHands(lot)
+	recycleBoxes(lot)
+	build.lastText = "Buying the parts: " .. describePC(spec)
+	local bought, why = buyMissing(lot, wanted, build)
+	if not bought then
+		return false, why
+	end
+	unpackParts(lot, wanted, build)
+	case = case or unfinishedCase(lot)
+	if not case then
+		return false, "The case didn't arrive"
+	end
+	local uid = case:GetAttribute("Uid")
+	build.mine[uid] = true
+	-- 2. Set the case down by the socket.
+	local router = routerOf(lot, d)
+	if flat(case:GetPivot().Position, slot.outlet:GetPivot().Position) > 8 then
+		build.lastText = "Carrying the case over to the socket"
+		local placed, err = carryCase(lot, case, slot.outlet, router)
+		if not placed then
+			return false, err
+		end
+	end
+	-- 3. Board first, then everything that goes on it, then the rest.
+	local machine = { model = case }
+	-- The game wants the board in, then the CPU before its cooler.
+	local order = { Motherboard = 1, Cpu = 2, Cooler = 3, Ram = 4, Gpu = 5, Psu = 6, Storage = 7, Fan = 8 }
+	local steps = table.clone(spec.steps)
+	for index, step in ipairs(steps) do
+		step.rank = (order[partById[step.id] and partById[step.id].Kind or ""] or 9) * 100 + index
+	end
+	table.sort(steps, function(a, b)
+		return a.rank < b.rank
+	end)
+	for _, step in ipairs(steps) do
+		local tree = caseTree(case)
+		local done = false
+		for _, part in ipairs(tree and machineParts(tree) or {}) do
+			if part.path == step.path then
+				done = true
+			end
+		end
+		if not done then
+			build.lastText = "Fitting the " .. partName(step.id)
+			local ok, err = installStep(lot, machine, step)
+			if not ok then
+				return false, err
+			end
+		end
+	end
+	-- 4. Power and network, then switch it on.
+	local wired, err = wirePC(lot, d, case, build)
+	if not wired then
+		return false, err
+	end
+	powerOn(machine)
+	recycleBoxes(lot)
+	return case:GetAttribute("Running") == true, "It didn't switch on"
+end
+
+-- Moving ------------------------------------------------------------------------
+-- The apartment ($25K) sheds 2.5x the garage's heat (5,000 W with the balcony
+-- door open), has five circuits, and unlocks the Workstation card: 110 TF on
+-- 300 W, against the Flagship's 40 TF on 450 W. Once the garage can't fit
+-- another PC or part, the hub saves up and moves. Moving day keeps every PC
+-- built but unplugs every cable, so the hub plugs them all back in.
+local move = { lastText = "", planText = "", rewire = false, moved = false }
+
+local function plugInAll(lot, d)
+	local done, failed = 0, nil
+	for _, machine in ipairs(machines(lot)) do
+		local case = machine.model
+		local used = usedPorts(lot)
+		local uid = case:GetAttribute("Uid")
+		if case:GetAttribute("State") == "Loose" and (not used[uid .. "/Power"] or not used[uid .. "/Net"]) and machineTF(machine.tree) > 0 then
+			local ok, why = wirePC(lot, d, case, move)
+			if ok then
+				done += 1
+				powerOn(machine)
+			else
+				failed = why
+			end
+		end
+	end
+	return done, failed
+end
+STATE.plugInAll = function()
+	if build.busy or rig.busy then
+		return false, "The hub is busy with a PC right now"
+	end
+	local lot, d = myLot(), data()
+	if not lot or not d then
+		return false, "Your lot isn't loaded"
+	end
+	build.busy = true
+	local ok, done, failed = pcall(plugInAll, lot, d)
+	build.busy = false
+	if not ok then
+		return false, tostring(done)
+	end
+	if failed then
+		return false, failed
+	end
+	return true, done == 0 and "Everything is plugged in" or string.format("Plugged in %d PC%s", done, done == 1 and "" or "s")
+end
+
+local function doMove(lot, d, target)
+	move.lastText = "Moving to the " .. target
+	local ok, reply, why = invoke("PremisesIntent", "Buy", target)
+	local started = os.clock()
+	while os.clock() - started < 60 and running() do
+		local now = myLot()
+		if now and tierName(data(), now) == target then
+			break
+		end
+		task.wait(1)
+	end
+	local now = myLot()
+	if not now or tierName(data(), now) ~= target then
+		local text = type(why) == "string" and why or type(reply) == "string" and reply or tostring(ok)
+		return false, "The move didn't go through: " .. text
+	end
+	-- Let the new place load in.
+	task.wait(8)
+	move.moved = true
+	move.rewire = true
+	notify("Moved in", "Welcome to the " .. target .. ". Plugging your PCs back in")
+	return true
+end
+
+-- The brain -----------------------------------------------------------------------
+-- One thing at a time, every 20 s:
+-- 1. finish a PC that's missing parts or cables,
+-- 2. upgrade a PC (the best compute for your cash that the room can cool),
+-- 3. build another PC (when the room, a breaker and the router have space),
+-- 4. move up to the apartment once the garage is full.
 local function stepRig()
-	if STATE.autoRig ~= true or rig.busy or os.clock() < rig.nextAt then
+	local anyOn = STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true
+	if not anyOn or rig.busy or build.busy or os.clock() < rig.nextAt then
 		return
 	end
 	rig.nextAt = os.clock() + 20
 	local d = data()
 	local lot = myLot()
-	if not d or not lot or not rootPart() then
+	if not d or not lot or not rootPart() or not lot:FindFirstChild("Building") then
 		return
 	end
 	-- Never in the last stretch of a run, when the glitches come.
 	local run = type(d.Training) == "table" and type(d.Training.Run) == "table" and d.Training.Run or {}
 	if run.Active == true and (tonumber(run.Done) or 0) >= (tonumber(run.Size) or math.huge) * 0.9 then
 		rig.planText = "Waiting for the end of this run"
+		build.planText = rig.planText
 		return
 	end
-	local have = inventory(lot)
 	local cash = tonumber(d.Economy and d.Economy.Cash) or 0
-	local best
-	for _, machine in ipairs(machines(lot)) do
-		local plan = planFor(machine, d, cash, have)
-		if plan and (not best or plan.gain > best.gain) then
-			best = plan
+	local have = inventory(lot)
+	local room = roomInfo(lot, d)
+	rig.busy = true
+	local ok, err = pcall(function()
+		if STATE.autoRig == true or STATE.autoBuild == true then
+			coolRoom(lot, room)
 		end
-	end
-	if not best then
-		-- Show what the next upgrade needs.
-		local cheapest
-		for _, machine in ipairs(machines(lot)) do
-			local plan = planFor(machine, d, math.huge, have)
-			if plan and (not cheapest or plan.cost < cheapest.cost) then
-				cheapest = plan
+
+		-- 1. Plug in every built PC that isn't (after a move, or a cut-off build).
+		if STATE.autoMove == true or STATE.autoBuild == true then
+			local used = usedPorts(lot)
+			local unplugged = false
+			for _, machine in ipairs(machines(lot)) do
+				local uid = machine.model:GetAttribute("Uid")
+				if machine.model:GetAttribute("State") == "Loose" and machineTF(machine.tree) > 0 and (not used[uid .. "/Power"] or not used[uid .. "/Net"]) then
+					unplugged = true
+				end
+			end
+			if unplugged then
+				local done, failed = plugInAll(lot, d)
+				if failed then
+					move.lastText = "Plugging in: " .. failed
+				else
+					move.lastText = string.format("Plugged %d PC%s in%s", done, done == 1 and "" or "s", move.rewire and " after the move" or "")
+					move.rewire = false
+					noteActivity(move.lastText)
+				end
+				if done > 0 then
+					return
+				end
 			end
 		end
-		rig.planText = cheapest and ("Next: " .. describePlan(cheapest)) or "Your PC has the best parts you can use here"
-		return
+
+		-- 2. Upgrades, within what the room and each breaker can take.
+		local roomLeft = math.max(0, room.cap - room.watts)
+		local loads = circuitLoads(lot)
+		local function limitFor(machine)
+			local circuit = circuitOf(lot, machine.model:GetAttribute("Uid"))
+			local circuitLeft = circuit and (breakerCapacity(lot, circuit) - (loads[circuit] or 0)) or math.huge
+			return math.min(roomLeft, circuitLeft)
+		end
+		local anyUpgrade = false
+		if STATE.autoRig == true then
+			local best, next
+			for _, machine in ipairs(machines(lot)) do
+				local plan = planFor(machine, d, cash, have, limitFor(machine))
+				if plan and (not best or plan.gain > best.gain) then
+					best = plan
+				end
+				local later = planFor(machine, d, math.huge, have, limitFor(machine))
+				if later and (not next or later.cost < next.cost) then
+					next = later
+				end
+			end
+			anyUpgrade = next ~= nil
+			if best then
+				rig.planText = "Now: " .. describePlan(best)
+				local done, why = doUpgrade(best)
+				if done then
+					rig.upgrades += 1
+					rig.lastText = "Upgraded: " .. describePlan(best)
+					notify("PC upgraded", partName(best.card.Id) .. " (+" .. best.gain .. " TF)")
+				else
+					rig.lastText = "Upgrade stopped: " .. tostring(why)
+					rig.nextAt = os.clock() + 60
+				end
+				return
+			end
+			if next then
+				rig.planText = "Next: " .. describePlan(next)
+			elseif #machines(lot) > 0 then
+				rig.planText = "Your PCs have the best parts the room and power can take here"
+			end
+		end
+
+		-- 3. Another PC.
+		local spec = designPC(d, have)
+		-- A half-built PC of the hub's already counts in the room's watts.
+		local resume = unfinishedCase(lot)
+		local resumeTree = resume and caseTree(resume)
+		local roomWatts = room.watts - (resumeTree and machineWatts(resumeTree) or 0)
+		local slot = spec and freeOutlet(lot, d, spec.watts)
+		local fits = spec ~= nil and roomWatts + spec.watts <= room.cap and slot ~= nil and freeRouterPort(lot, d) ~= nil
+		build.full = not fits
+		if STATE.autoBuild == true then
+			if not spec then
+				build.planText = "No PC to build with the parts you can buy here"
+			elseif not fits then
+				if roomWatts + spec.watts > room.cap then
+					build.planText = string.format("Room is full: %s of %s W it can cool (a new PC needs %d W)", shortNumber(roomWatts), shortNumber(room.cap), spec.watts)
+				elseif not slot then
+					build.planText = "No wall socket with power to spare"
+				else
+					build.planText = "The router is full"
+				end
+			elseif cash < spec.cost then
+				build.planText = "Next: " .. describePC(spec)
+			else
+				build.planText = "Now: building a " .. describePC(spec)
+				build.busy = true
+				local done, why = buildPC(lot, d, spec, slot)
+				build.busy = false
+				if done then
+					build.built += 1
+					build.lastText = "Built a " .. describePC(spec)
+					notify("New PC built", string.format("+%d TF", spec.tf))
+				else
+					build.lastText = "Build stopped: " .. tostring(why)
+					rig.nextAt = os.clock() + 60
+				end
+				return
+			end
+		end
+
+		-- 4. Move up once the garage is full (or the next gen needs the room).
+		if STATE.autoMove == true then
+			local tier = tierName(d, lot)
+			local nextDef = genDef((tonumber(d.Training and d.Training.Gen) or -1) + 1)
+			local needed = nextDef and nextDef.NeedsPremises == "Apartment"
+			local price = type(Core.Moving.Prices) == "table" and tonumber(Core.Moving.Prices.Apartment) or 25000
+			if tier ~= "Garage" then
+				move.planText = move.moved and "Moved to the " .. tier or "You live in the " .. tier
+			elseif not needed and (anyUpgrade or (STATE.autoBuild == true and not build.full)) then
+				move.planText = "Moving once the garage is full"
+			elseif cash < price then
+				move.planText = string.format("Garage is full: saving for the apartment ($%s of $%s)", shortNumber(cash), shortNumber(price))
+			else
+				move.planText = "Now: moving to the apartment"
+				local done, why = doMove(lot, d, "Apartment")
+				move.lastText = done and "Moved to the apartment" or tostring(why)
+				if not done then
+					rig.nextAt = os.clock() + 60
+				end
+			end
+		end
+	end)
+	if not ok then
+		STATE.lastError = tostring(err)
+		pcall(emptyHands, lot)
 	end
-	rig.busy = true
-	rig.planText = "Now: " .. describePlan(best)
-	local ok, why = doUpgrade(best)
+	local cooling = {}
+	for _, door in ipairs(room.doors) do
+		cooling[door] = true
+	end
+	pcall(shutDoors, cooling)
 	rig.busy = false
-	if ok then
-		rig.upgrades += 1
-		rig.lastText = "Upgraded: " .. describePlan(best)
-		notify("PC upgraded", partName(best.card.Id) .. " (+" .. best.gain .. " TF)")
-	else
-		rig.lastText = "Upgrade stopped: " .. tostring(why)
-		rig.nextAt = os.clock() + 60
-	end
+	build.busy = false
 end
 STATE.rigPlan = function()
 	return rig.planText
+end
+STATE.pcStatus = function()
+	return { rig = rig.planText, rigLast = rig.lastText, build = build.planText, buildLast = build.lastText, move = move.planText, moveLast = move.lastText, built = build.built, upgrades = rig.upgrades }
 end
 
 -- Player helpers.
@@ -2410,7 +3484,7 @@ local function installHub()
 			Icon = "sparkles",
 			Callback = function()
 				elevate()
-				confirm("Use the recommended settings?", "Turns on auto training, glitch fixing, PC upgrades, the free daily crate and codes. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on auto training, glitch fixing, PC upgrades, building PCs, moving to the apartment, the free daily crate and codes. Your look settings stay as they are.", function()
 					for key, value in pairs(STATE.recommended or {}) do
 						STATE[key] = value
 					end
@@ -2440,8 +3514,16 @@ local function installHub()
 	local rigInfo
 	do
 		local rigBox = section(aiTab, "PC Upgrades", "cpu")
-		toggle(rigBox, "Auto Upgrade Rig", "autoRig", "Buys the biggest compute jump your cash allows: a better graphics card plus the RAM and power supply it needs. Walks over, opens the boxes, swaps the parts in, sells the old ones back for half, switches your PC on and recycles the boxes. Parts you already own are used first. Never during the last 10% of a run")
-		rigInfo = info(rigBox, "Your PC", "Loading...")
+		toggle(rigBox, "Auto Upgrade Rig", "autoRig", "Buys the biggest compute jump your cash allows: a better graphics card plus the RAM and power supply it needs. Walks over, opens the boxes, swaps the parts in, sells the old ones back for half, switches your PC on and recycles the boxes. Parts you already own are used first. Only if the room can stay cool and the breaker can take it. Never during the last 10% of a run")
+		toggle(rigBox, "Auto Build PCs", "autoBuild", "Builds another PC with the best card you can use (each one adds its compute to your pay): buys the parts, sets the case down by a free wall socket, fits everything, plugs it into the wall and the router and switches it on. Only when the room can stay cool, a breaker has the watts to spare and the router has a port. Opens the garage door for cooling when it's needed")
+		toggle(rigBox, "Auto Move to Apartment", "autoMove", "Once the garage can't fit another PC or part, saves up and moves to the apartment ($25K): it cools 2.5x more and unlocks the Workstation card (110 TF on 300 W). Every PC moves in still built, and the hub plugs them all back in. Never during the last 10% of a run")
+		button(rigBox, "Plug In My PCs", "Plugs every PC with a free lead into a free socket and the router", "plug", function()
+			task.spawn(function()
+				local ok, why = STATE.plugInAll()
+				notify(ok and "Done" or "Couldn't plug in", tostring(why))
+			end)
+		end)
+		rigInfo = info(rigBox, "Your PCs", "Loading...")
 	end
 
 	do
@@ -2666,7 +3748,7 @@ local function installHub()
 			clock
 		))
 		local lines = {
-			string.format("Runs started %d  ·  Glitches fixed %d cords, %d breakers  ·  Daily crates %d  ·  Codes %d  ·  PC upgrades %d", train.started, glitch.fixed, glitch.breakers, daily.claimed, codes.redeemed, rig.upgrades),
+			string.format("Runs started %d  ·  Glitches fixed %d cords, %d breakers  ·  Daily crates %d  ·  Codes %d  ·  PC upgrades %d", train.started, glitch.fixed, glitch.breakers, daily.claimed, codes.redeemed, rig.upgrades) .. string.format("  ·  PCs built %d", build.built),
 		}
 		if STATE.antiAfk == true then
 			lines[#lines + 1] = STATE.antiAfkOperational == true and "Anti AFK active" or "Anti AFK waiting for idle"
@@ -2711,13 +3793,17 @@ local function installHub()
 			end
 			pcRows[#pcRows + 1] = string.format("PC %d: %d TF (%s)%s", index, machineTF(machine.tree), table.concat(gpus, ", "), machine.model:GetAttribute("Running") == true and "" or " · OFF")
 		end
-		if rig.planText ~= "" then
-			pcRows[#pcRows + 1] = rig.planText
+		if lot and lot:FindFirstChild("Building") then
+			local room = roomInfo(lot, d)
+			local doorText = #room.doors > 0 and (room.open > 0 and " (door open)" or " (door shut)") or ""
+			pcRows[#pcRows + 1] = string.format("%s: PCs draw %s W · room cools %s W%s", tierName(d, lot), shortNumber(room.watts), shortNumber(room.cap), doorText)
 		end
-		if rig.lastText ~= "" then
-			pcRows[#pcRows + 1] = rig.lastText
+		for _, row in ipairs({ rig.planText, rig.lastText, build.planText, build.lastText, move.planText, move.lastText }) do
+			if row ~= "" then
+				pcRows[#pcRows + 1] = row
+			end
 		end
-		pcRows[#pcRows + 1] = string.format("Upgrades %d · spent $%s · sold old parts for $%s", rig.upgrades, shortNumber(rig.spent), shortNumber(rig.sold))
+		pcRows[#pcRows + 1] = string.format("Upgrades %d · PCs built %d · spent $%s · sold old parts for $%s", rig.upgrades, build.built, shortNumber(rig.spent + build.spent), shortNumber(rig.sold))
 		setInfo(rigInfo, table.concat(pcRows, "\n"))
 	end
 
@@ -2818,7 +3904,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.1.0"
+STATE.version = "1.2.0"
 
 if running() then
 	elevate()
@@ -2841,7 +3927,7 @@ task.spawn(function()
 			end
 			elevate()
 		end
-		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoRig == true
+		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true
 		STATE.status = anyOn and "Running" or "Idle (turn features on)"
 		task.wait(0.5)
 	end
@@ -2855,6 +3941,7 @@ task.spawn(function()
 		local ok, err = pcall(stepRig)
 		if not ok then
 			rig.busy = false
+			build.busy = false
 			STATE.lastError = tostring(err)
 		end
 		elevate()
