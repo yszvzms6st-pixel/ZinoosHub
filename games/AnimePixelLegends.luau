@@ -4613,7 +4613,7 @@ local function installHub()
 		toggle(summonBox, "Auto Free Summon", "autoFreeSummon", "Uses the free x10 summon every day")
 		toggle(summonBox, "Auto Summon With Gems", "autoSummon", "Keeps summoning on the main banner while you have more gems than the amount you keep")
 		toggle(summonBox, "Stop On Mythic+", "stopOnMythic", "Turns Auto Summon With Gems off as soon as you pull a Mythic or Secret hero")
-		choice(summonBox, "Summon Banner", "All banners have the same odds and share pity. Auto rolls where the featured Mythics are strongest when maxed", BANNER_OPTIONS, function()
+		choice(summonBox, "Summon Banner", "Auto is best: your Mythic comes from pity (5000), and Auto saves it for the hero that adds the most to YOUR team (team-ups count), waiting for that hero to be featured on Standard. Standard / Limited Banner pull there no matter which Mythic you get", BANNER_OPTIONS, function()
 			return STATE.summonBanner
 		end, function(option)
 			STATE.summonBanner = option
