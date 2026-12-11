@@ -3676,7 +3676,14 @@ local function nodePlan(lot, room)
 		end
 	end
 	if not template then
-		return nil
+		-- Every node is off because the racks lost power in a move. Say so,
+		-- or the hub treats "no running server" as "nothing to do".
+		for _, item in ipairs(racks) do
+			if rackReady(item) then
+				return nil
+			end
+		end
+		return nil, "The racks need power and a network lead"
 	end
 	local steps = {}
 	for _, part in ipairs(machineParts(template.tree)) do
@@ -4031,18 +4038,22 @@ local function freeBay(lot)
 	local paint = lot.Building:FindFirstChild("FloorPaint", true)
 	local outlets = lot.Building:FindFirstChild("Outlets")
 	local marks = {}
+	local taps = lot.Building:FindFirstChild("Taps")
 	for _, mark in ipairs(paint and paint:GetChildren() or {}) do
 		if string.match(mark.Name, "^Bay_A%d+$") then
 			table.insert(marks, mark)
 		end
 	end
 	table.sort(marks, function(a, b)
-		return a.Name < b.Name
+		return (tonumber(string.match(a.Name, "%d+")) or 0) < (tonumber(string.match(b.Name, "%d+")) or 0)
 	end)
 	for _, mark in ipairs(marks) do
 		local bay = string.sub(mark.Name, 5)
 		local drop = outlets and outlets:FindFirstChild("Drop" .. bay)
-		local busy = drop == nil
+		local tap = taps and taps:FindFirstChild("Tap" .. bay)
+		-- No drop and no overhead tap: this bay has nothing to power a rack.
+		if drop or tap then
+		local busy = false
 		for _, child in ipairs(drop and drop:GetDescendants() or {}) do
 			if child:IsA("Attachment") and child:GetAttribute("Plugged") ~= nil then
 				busy = true
@@ -4055,6 +4066,7 @@ local function freeBay(lot)
 		end
 		if not busy then
 			return mark, drop
+		end
 		end
 	end
 	return nil
@@ -4197,6 +4209,33 @@ end
 -- Where the new rack's network lead goes: a free router port, else a spare
 -- port on a rack's own switch (one its empty rails won't need).
 local function uplinkTarget(lot, d, rack)
+	-- The big warehouse has a net box over each row, not one router. Use the
+	-- closest free port a 24-stud lead can reach.
+	local from = rack:GetPivot().Position
+	for _, child in ipairs(rack:GetDescendants()) do
+		if child.Name == "Port_Up1" then
+			from = child.WorldPosition
+		end
+	end
+	local used = usedPorts(lot)
+	local bestHost, bestPort, bestDist
+	local building = lot:FindFirstChild("Building")
+	for _, item in ipairs(building and building:GetDescendants() or {}) do
+		if item:GetAttribute("HostKind") == "Router" then
+			for _, child in ipairs(item:GetDescendants()) do
+				local key = string.match(child.Name, "^Port_(%d+)$")
+				if key and child:GetAttribute("PortType") == "Net" and child:GetAttribute("Plugged") == nil and not used[item.Name .. "/" .. key] then
+					local dist = (child.WorldPosition - from).Magnitude
+					if dist <= 23 and (not bestDist or dist < bestDist) then
+						bestHost, bestPort, bestDist = item, key, dist
+					end
+				end
+			end
+		end
+	end
+	if bestHost then
+		return bestHost, bestPort
+	end
 	local router, port = freeRouterPort(lot, d)
 	if router then
 		return router, port
@@ -4310,20 +4349,41 @@ local function setUpRack(lot, d, counter)
 		noteActivity("Bolted a server rack into bay " .. string.sub(mark.Name, 5))
 	end
 	if rack:GetAttribute("PduLive") ~= true then
+		local bay = tostring(rack:GetAttribute("Bay"))
 		local outlets = lot.Building:FindFirstChild("Outlets")
-		local drop = outlets and outlets:FindFirstChild("Drop" .. tostring(rack:GetAttribute("Bay")))
-		if not drop then
-			return false, "No rack drop over the bay"
+		local drop = outlets and outlets:FindFirstChild("Drop" .. bay)
+		local taps = lot.Building:FindFirstChild("Taps")
+		local tap = taps and taps:FindFirstChild("Tap" .. bay)
+		local feed = drop or tap
+		if not feed then
+			return false, "No power feed over the bay"
 		end
-		counter.lastText = "Plugging the rack cord in"
-		local cord, cordWhy = getPatch(lot, "RackCord", counter)
+		counter.lastText = tap and "Plugging the rack into the power tap" or "Plugging the rack cord in"
+		-- A move leaves the cord in the rack and the other end loose.
+		local cord
+		local uid = rack:GetAttribute("Uid")
+		for _, cable in ipairs(lot.Cables:GetChildren()) do
+			if cable:GetAttribute("CableId") == "RackCord" then
+				local ea, eb = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+				for _, plug in ipairs({ ea, eb }) do
+					local port = plug and plug:GetAttribute("Port")
+					if type(port) == "string" and string.find(port, uid .. "/Pdu/PduIn", 1, true) then
+						cord = cable
+					end
+				end
+			end
+		end
 		if not cord then
-			return false, cordWhy
+			local cordWhy
+			cord, cordWhy = getPatch(lot, "RackCord", counter)
+			if not cord then
+				return false, cordWhy
+			end
 		end
 		local a, b = cord:FindFirstChild("EndA"), cord:FindFirstChild("EndB")
 		local source = a:GetAttribute("Fits") == "Sink" and b or a
 		local sink = source == a and b or a
-		local okA, whyA = plugEnd(lot, source, drop, "1")
+		local okA, whyA = plugEnd(lot, source, feed, "1")
 		local okB, whyB = false, "drop end didn't go in"
 		if okA then
 			okB, whyB = plugEnd(lot, sink, rack, "PduIn")
@@ -4728,7 +4788,9 @@ end
 local function growServers(lot, d, cash, room)
 	-- An AC that's here but not running: finish it.
 	for _, ac in ipairs(roomAcs(lot)) do
-		if not acWorking(ac) then
+		-- A move can leave the old ACs on the floor with nowhere to plug them.
+		-- Don't stall the racks on an AC this building can't run.
+		if not acWorking(ac) and (padOf(lot, ac) or freePad(lot)) then
 			build.planText = "Now: setting up the room AC"
 			local ok, why = setUpAc(lot, ac, build)
 			if ok then
@@ -4780,7 +4842,11 @@ local function growServers(lot, d, cash, room)
 		local pad = freePad(lot)
 		local price = tonumber(Core.Shop and Core.Shop.Prices and Core.Shop.Prices.RoomAC) or 45000
 		if not pad then
-			build.planText = "The room can't cool another server, and every cooling pad has an AC"
+			if #acPads(lot) == 0 then
+				build.planText = "The room can't cool another server. A roof chiller is the next cooling"
+			else
+				build.planText = "The room can't cool another server, and every cooling pad has an AC"
+			end
 			return false
 		end
 		if cash < price + NODE_SAVINGS then
@@ -4893,6 +4959,29 @@ local function stepRig()
 	local ok, err = pcall(function()
 		if STATE.autoRig == true or STATE.autoBuild == true then
 			coolRoom(lot, room)
+			local woke = 0
+			for _, machine in ipairs(machines(lot)) do
+				local model = machine.model
+				if model:GetAttribute("PartId") == "NodeN4" and model:GetAttribute("Rail") ~= nil and model:GetAttribute("Running") ~= true and machineTF(machine.tree) > 0 then
+					local home
+					for _, item in ipairs(boltedRacks(lot)) do
+						if item:GetAttribute("Uid") == model:GetAttribute("On") and rackReady(item) then
+							home = item
+						end
+					end
+					if home then
+						powerOn(machine)
+						if model:GetAttribute("Running") == true then
+							woke += 1
+						end
+					end
+				end
+			end
+			if woke > 0 then
+				build.lastText = string.format("Switched %d server%s back on", woke, woke == 1 and "" or "s")
+				noteActivity(build.lastText)
+				return
+			end
 		end
 
 		-- The note on screen wins over "the warehouse is full".
@@ -6870,7 +6959,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.20"
+STATE.version = "1.3.21"
 
 if running() then
 	elevate()
