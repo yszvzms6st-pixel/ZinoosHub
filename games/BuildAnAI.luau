@@ -4197,26 +4197,32 @@ local function looseRack(lot)
 	return nil
 end
 
--- A row A bay with no rack in it and nothing plugged into the drop above it.
+-- A bay with no rack in it and a live power feed. Row A first, then B, C...
+-- A tap that is not live yet (rows C onward, until the electrician wires the pod) is skipped.
 local function freeBay(lot)
 	local paint = lot.Building:FindFirstChild("FloorPaint", true)
 	local outlets = lot.Building:FindFirstChild("Outlets")
 	local marks = {}
 	local taps = lot.Building:FindFirstChild("Taps")
 	for _, mark in ipairs(paint and paint:GetChildren() or {}) do
-		if string.match(mark.Name, "^Bay_A%d+$") then
+		if string.match(mark.Name, "^Bay_[A-F]%d+$") then
 			table.insert(marks, mark)
 		end
 	end
 	table.sort(marks, function(a, b)
-		return (tonumber(string.match(a.Name, "%d+")) or 0) < (tonumber(string.match(b.Name, "%d+")) or 0)
+		local la, na = string.match(a.Name, "^Bay_(%a)(%d+)$")
+		local lb, nb = string.match(b.Name, "^Bay_(%a)(%d+)$")
+		if la ~= lb then
+			return (la or "") < (lb or "")
+		end
+		return (tonumber(na) or 0) < (tonumber(nb) or 0)
 	end)
 	for _, mark in ipairs(marks) do
 		local bay = string.sub(mark.Name, 5)
 		local drop = outlets and outlets:FindFirstChild("Drop" .. bay)
 		local tap = taps and taps:FindFirstChild("Tap" .. bay)
-		-- No drop and no overhead tap: this bay has nothing to power a rack.
-		if drop or tap then
+		-- No drop and no live overhead tap: this bay has nothing to power a rack.
+		if drop or (tap and tap:GetAttribute("Live") == true) then
 		local busy = false
 		for _, child in ipairs(drop and drop:GetDescendants() or {}) do
 			if child:IsA("Attachment") and child:GetAttribute("Plugged") ~= nil then
@@ -5155,6 +5161,73 @@ local function growServers(lot, d, cash, room)
 				return true
 			end
 			return doRack()
+		end
+		-- Every live bay has a rack. The next pod lights the next two rows.
+		local jobs = Core.Contractor and Core.Contractor.Jobs or {}
+		local function owns(id)
+			local raw = lot:GetAttribute("ContractorOwned")
+			if type(raw) ~= "string" or raw == "" then
+				raw = LocalPlayer:GetAttribute("ContractorOwned")
+			end
+			if type(raw) == "string" then
+				for piece in string.gmatch(raw, "[^,]+") do
+					if piece == id then
+						return true
+					end
+				end
+			end
+			local owned = d.Premises and d.Premises.Upgrades
+			if type(owned) == "table" then
+				for _, item in pairs(owned) do
+					if item == id then
+						return true
+					end
+				end
+			end
+			return false
+		end
+		local active = lot:GetAttribute("ContractorJob")
+		if type(active) ~= "string" or active == "" then
+			active = LocalPlayer:GetAttribute("ContractorJob")
+		end
+		if type(active) == "string" and active ~= "" then
+			local busy = jobs[active]
+			build.planText = "Waiting for " .. (busy and busy.Name or "Brightwire") .. " before the next row"
+			return true
+		end
+		for _, id in ipairs({ "Pod2", "Pod3" }) do
+			local job = jobs[id]
+			local ready = job ~= nil and not owns(id) and (not job.Premises or tierName(d, lot) == job.Premises)
+			if ready then
+				for _, need in ipairs(type(job.Requires) == "table" and job.Requires or {}) do
+					if not owns(need) then
+						ready = false
+					end
+				end
+			end
+			if ready then
+				local cost = tonumber(job.Price) or 0
+				local name = job.Name or id
+				if cash < cost then
+					build.planText = string.format("Next: %s so the next rows can power racks ($%s)", name, shortNumber(cost))
+					return true
+				end
+				if os.clock() - (goalOrderedAt[id] or -math.huge) < 45 then
+					build.planText = "Waiting for " .. name
+					return true
+				end
+				build.planText = "Now: hiring " .. name
+				local ok, reply, why = invoke("ContractorIntent", "Order", id)
+				goalOrderedAt[id] = os.clock()
+				if ok == true then
+					build.lastText = "Hired " .. name
+					noteActivity(build.lastText)
+					notify("Electrician", name .. " is on the way. The next rows power up when the crew finishes")
+				else
+					build.lastText = name .. ": " .. tostring(why or reply)
+				end
+				return true
+			end
 		end
 		build.planText = "Now: selling the last floor PCs"
 		local sold, why = sellSparePc(lot)
@@ -7201,7 +7274,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.26"
+STATE.version = "1.3.27"
 
 if running() then
 	elevate()
