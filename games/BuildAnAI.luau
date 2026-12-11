@@ -340,6 +340,9 @@ end
 -- compute only serves the model you have. The hub starts the next run as soon
 -- as the last one is done, and resumes a paused one.
 local train = { started = 0, nextAt = 0, lastText = "", shipped = 0 }
+-- The gameplay functions live in here so the script stays under the 200-local
+-- limit. Some executors refuse to run it at all once that limit is crossed.
+local function boot()
 local function stepTrain()
 	if STATE.autoTrain ~= true or os.clock() < train.nextAt then
 		return
@@ -5206,7 +5209,9 @@ end)
 -- the menu still opens on top. Potato: lowest graphics, plain materials, no
 -- decals, flat water, no shadows, fog, glow, particles or lights; all of it is
 -- remembered and put back when turned off.
-do
+-- Its own function: these locals were pushing the script over the 200-local
+-- limit, so some executors refused to run it at all.
+local function setupPerformance()
 	local perfRun = game:GetService("RunService")
 	local perfLighting = game:GetService("Lighting")
 	local perfWorkspace = game:GetService("Workspace")
@@ -5530,6 +5535,7 @@ do
 		STATE.applyFpsBoost()
 	end)
 end
+setupPerformance()
 
 function STATE.rejoin()
 	pcall(function()
@@ -6812,23 +6818,16 @@ do
 	end
 	STATE.recommended = snapshot
 end
--- New players start with everything off and turn on what they want. Only
--- toggles you turned on yourself come back the next time you execute.
-local FRESH_KEEP_ON = { notifications = true, notifyNew = true, notifyMutations = true, notifyCatches = true, notifySales = true, notifyProgress = true, hideOnStart = true }
+-- A first run used to force every feature off and hide the menu, so the hub
+-- looked like it never started. Defaults stay on. A save that is still that
+-- forced-off file gets the recommended features back and the menu opens.
+local FRESH_KEEP_ON = { notifications = true, hideOnStart = true }
 local FRESH_DEFAULTS = {}
 for flag, key in pairs(FLAG_KEYS) do
 	if type(STATE[key]) == "boolean" and FRESH_DEFAULTS[key] == nil then
 		FRESH_DEFAULTS[key] = STATE[key]
 	end
 end
-local function freshOff()
-	for key in pairs(FRESH_DEFAULTS) do
-		if not FRESH_KEEP_ON[key] then
-			STATE[key] = false
-		end
-	end
-end
-freshOff()
 STATE.recommendedDefaults = FRESH_DEFAULTS
 local function freshIsFile(path)
 	if typeof(isfile) ~= "function" then
@@ -6837,37 +6836,41 @@ local function freshIsFile(path)
 	local ok, exists = pcall(isfile, path)
 	return ok and exists == true
 end
-local freshPath = CONFIG_PATH
-local freshMark = CONFIG_PATH .. ".chosen"
-local freshHadMark = freshIsFile(freshMark)
-loadSaved()
-if not freshHadMark then
-	-- Settings saved before this update hold every toggle the old defaults
-	-- had on, picked or not. A file that still matches them all starts off.
-	local saved
-	if typeof(readfile) == "function" and freshIsFile(freshPath) then
-		local ok, data = pcall(function()
-			return game:GetService("HttpService"):JSONDecode(readfile(freshPath))
-		end)
-		saved = ok and type(data) == "table" and data or nil
+local function readFreshSave()
+	if typeof(readfile) ~= "function" or not freshIsFile(CONFIG_PATH) then
+		return nil
 	end
-	local picked = false
-	if saved then
-		for flag, key in pairs(FLAG_KEYS) do
-			if type(saved[flag]) == "boolean" and FRESH_DEFAULTS[key] ~= nil and saved[flag] ~= FRESH_DEFAULTS[key] then
-				picked = true
-			end
+	local ok, data = pcall(function()
+		return game:GetService("HttpService"):JSONDecode(readfile(CONFIG_PATH))
+	end)
+	return ok and type(data) == "table" and data or nil
+end
+local function savedIsForcedOff(saved)
+	if type(saved) ~= "table" then
+		return false
+	end
+	for flag, key in pairs(FLAG_KEYS) do
+		if saved[flag] ~= (FRESH_KEEP_ON[key] == true) then
+			return false
 		end
 	end
-	if not picked then
-		freshOff()
+	return true
+end
+local freshMark = CONFIG_PATH .. ".chosen"
+local freshHadMark = freshIsFile(freshMark)
+local freshSaved = readFreshSave()
+loadSaved()
+if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
+	for key, value in pairs(STATE.recommended or {}) do
+		STATE[key] = value
 	end
+	STATE.hideOnStart = false
 	pcall(saveConfig)
 	if typeof(writefile) == "function" then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.19"
+STATE.version = "1.3.20"
 
 if running() then
 	elevate()
@@ -6930,3 +6933,5 @@ task.spawn(function()
 		pulseAntiAfk()
 	end
 end)
+end
+boot()
