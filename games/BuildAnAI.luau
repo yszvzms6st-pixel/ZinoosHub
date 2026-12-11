@@ -5192,12 +5192,20 @@ local function installHub()
 	-- that list unable to scroll. Dragging it does nothing, so the lower tabs
 	-- never open. Force the list to scroll.
 	local function fixTabList()
-		local main = Window.UIElements and Window.UIElements.Main
-		if typeof(main) ~= "Instance" then
+		local root
+		local ok, holder = pcall(gethui)
+		if ok and typeof(holder) == "Instance" then
+			root = holder:FindFirstChild("WindUI")
+		end
+		if not root then
+			local robloxGui = CoreGui:FindFirstChild("RobloxGui")
+			root = robloxGui and robloxGui:FindFirstChild("WindUI")
+		end
+		if typeof(root) ~= "Instance" then
 			return
 		end
 		local function walk(node)
-			if node:IsA("ScrollingFrame") and node.Parent and node.Parent.Parent == main then
+			if node:IsA("ScrollingFrame") and node.Parent and node.Parent.Parent and node.Parent.Parent.Name == "Main" then
 				node.Active = true
 				node.ScrollingEnabled = true
 				node.ScrollBarThickness = math.max(node.ScrollBarThickness, 6)
@@ -5206,7 +5214,7 @@ local function installHub()
 				walk(child)
 			end
 		end
-		walk(main)
+		walk(root)
 	end
 	fixTabList()
 	for _, delay in ipairs({ 0.4, 1.2 }) do
@@ -5431,7 +5439,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.14"
+STATE.version = "1.3.15"
 
 if running() then
 	elevate()
