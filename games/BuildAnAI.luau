@@ -1626,7 +1626,7 @@ end
 -- when its circuit draws too much. So the hub only adds a PC or a part when
 -- the room can stay cool and a socket's breaker has the watts to spare.
 local Core = {}
-for _, name in ipairs({ "Heat", "Premises", "Moving", "Power", "Contractor" }) do
+for _, name in ipairs({ "Heat", "Premises", "Moving", "Power", "Contractor", "Build", "Architect" }) do
 	local ok, mod = pcall(function()
 		return require(ReplicatedStorage.Balancing.Core[name])
 	end)
@@ -5243,6 +5243,150 @@ local function growServers(lot, d, cash, room)
 	return tidyUp(lot)
 end
 
+-- Desert land, then the architect, then the crew. The street warehouse keeps
+-- earning the whole time. Nothing here runs until Frontier has shipped and
+-- the cash for the next payment is actually there.
+local function stepDesert(lot, d, cashNow)
+	local rules = Core.Build
+	local land = type(rules) == "table" and rules.Land
+	if type(land) ~= "table" then
+		return
+	end
+	if tierName(d, lot) ~= (land.NeedsPremises or "BigWarehouse") then
+		return
+	end
+	local gen = tonumber(d.Training and d.Training.Gen) or 0
+	if gen < (tonumber(land.NeedsGen) or 7) then
+		return
+	end
+	local site = type(d.Sites) == "table" and type(d.Sites.Desert) == "table" and d.Sites.Desert or {}
+	local owned = site.Owned == true or (tonumber(site.Owned) or 0) > 0
+	local function lately(seconds)
+		return os.clock() - (move.desertAt or 0) < seconds
+	end
+	local function stamp()
+		move.desertAt = os.clock()
+	end
+	if not owned then
+		local price = tonumber(land.Price) or 0
+		if cashNow < price then
+			move.planText = string.format("Saving for the desert land ($%s of $%s)", shortNumber(cashNow), shortNumber(price))
+			return
+		end
+		if lately(30) then
+			return
+		end
+		stamp()
+		local ok, reply, why = invoke("BuildIntent", "BuyLand")
+		local text = tostring(why or reply or ok)
+		if ok == true or string.find(string.lower(text), "yours", 1, true) then
+			move.lastText = "Bought the desert land"
+			noteActivity(move.lastText)
+			notify("Desert land", "The land is yours. The architect is next")
+		else
+			move.lastText = "Desert land: " .. text
+		end
+		return
+	end
+	local plans = type(site.Plans) == "table" and site.Plans or {}
+	local hired = plans.Hired == true or (tonumber(plans.Hired) or 0) > 0
+	local blueprints = plans.Done == true or (tonumber(plans.Done) or 0) > 0
+	if not hired then
+		local fee = tonumber(Core.Architect and Core.Architect.Fee) or 0
+		if cashNow < fee then
+			move.planText = string.format("Next: the desert architect ($%s)", shortNumber(fee))
+			return
+		end
+		if lately(30) then
+			return
+		end
+		stamp()
+		local ok, reply, why = invoke("ArchitectIntent", "Hire")
+		if ok ~= true and string.find(string.lower(tostring(why or reply or "")), "table", 1, true) then
+			local drawing = lot:FindFirstChild("ArchitectTable", true)
+			if drawing then
+				walkNear(drawing, 6)
+				ok, reply, why = invoke("ArchitectIntent", "Hire")
+			end
+		end
+		if ok == true then
+			move.lastText = "Hired the desert architect"
+			noteActivity(move.lastText)
+			notify("Architect", "Arlo is drawing the desert hall")
+		else
+			move.lastText = "Architect: " .. tostring(why or reply or ok)
+		end
+		return
+	end
+	if not blueprints then
+		local pending = plans.Decision
+		if type(pending) ~= "string" or pending == "" then
+			local attr = LocalPlayer:GetAttribute("PlansDecision")
+			pending = type(attr) == "string" and attr or nil
+		end
+		if type(pending) ~= "string" or pending == "" or lately(20) then
+			return
+		end
+		if type(Core.ArchitectChoices) ~= "table" then
+			local okMod, mod = pcall(function()
+				return require(ReplicatedStorage.Balancing.Core.ArchitectChoices)
+			end)
+			Core.ArchitectChoices = okMod and type(mod) == "table" and mod or nil
+		end
+		local choices = Core.ArchitectChoices
+		local dec = choices and choices.Decisions and choices.Decisions[pending]
+		local option = dec and type(dec.Options) == "table" and dec.Options[1]
+		local pick = type(option) == "table" and option.Id or nil
+		if not pick then
+			return
+		end
+		stamp()
+		local ok, reply, why = invoke("ArchitectIntent", "Decide", pending, pick)
+		move.lastText = ok == true and ("Blueprint: " .. tostring(option.Name or pick)) or ("Blueprint: " .. tostring(why or reply or ok))
+		if ok == true then
+			noteActivity(move.lastText)
+		end
+		return
+	end
+	local job = type(site.Build) == "table" and site.Build or {}
+	if job.Paused == "Cash" then
+		move.planText = "Desert crew paused until wages are covered. The warehouse keeps earning"
+		return
+	end
+	local phases = type(rules.Phases) == "table" and rules.Phases or {}
+	local count = #phases
+	local phase = tonumber(job.Phase) or 0
+		if phase > 0 and phase <= count then
+			local minutes = tonumber(phases[phase].CrewMinutes) or 0
+			if job.Paused ~= "Cash" and (tonumber(job.Work) or 0) < minutes then
+				return
+			end
+		end
+	if phase >= count and phase > 0 then
+		return
+	end
+	local nxt = phases[phase + 1]
+	local materials = nxt and tonumber(nxt.Materials) or 0
+	if cashNow < materials then
+		move.planText = string.format("Next desert phase needs $%s in materials", shortNumber(materials))
+		return
+	end
+	if lately(45) then
+		return
+	end
+	stamp()
+	local crew = tonumber(rules.Crew and rules.Crew.Min) or 4
+	local ok, reply, why = invoke("BuildIntent", "Start", crew)
+	local name = nxt and nxt.Name or "the desert hall"
+	if ok == true then
+		move.lastText = "Desert crew started: " .. name
+		noteActivity(move.lastText)
+		notify("Desert hall", "The crew started " .. name .. ". The warehouse keeps running")
+	else
+		move.lastText = "Desert build: " .. tostring(why or reply or ok)
+	end
+end
+
 -- The brain -----------------------------------------------------------------------
 -- One thing at a time, every 20 s:
 -- 1. finish a PC that's missing parts or cables,
@@ -5272,6 +5416,9 @@ local function stepRig()
 	local room = roomInfo(lot, d)
 	rig.busy = true
 	local ok, err = pcall(function()
+		if STATE.autoBuild == true or STATE.autoMove == true then
+			stepDesert(lot, d, cash)
+		end
 		if STATE.autoRig == true or STATE.autoBuild == true then
 			coolRoom(lot, room)
 			local woke = 0
@@ -7274,7 +7421,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.27"
+STATE.version = "1.3.28"
 
 if running() then
 	elevate()
