@@ -3223,13 +3223,8 @@ local function followGoal(lot, cash)
 		step = "GoalOrder"
 	end
 	if step ~= "GoalOrder" or type(arg) ~= "string" or arg == "" then
-		local line = LocalPlayer:GetAttribute("GuideLine")
-		if type(line) == "string" and line ~= "" and step ~= "GoalSave" and step ~= "GoalGen" and step ~= "GoalMove" then
-			move.planText = "Next goal: " .. line
-			build.planText = move.planText
-			move.lastText = move.planText
-			return true
-		end
+		-- A menu goal ("Open Browser, then Electrician") has no remote the hub
+		-- can fire. Standing on that line was freezing the racks.
 		return false
 	end
 	local name = partName(arg)
@@ -3619,6 +3614,13 @@ local function plugEnd(lot, plug, host, port)
 		-- Hands full (an empty box) and the lead can't be picked up.
 		emptyHands(lot)
 		walkNear(plug, 4)
+		invoke("PowerIntent", "Take", plug:GetAttribute("Uid"))
+		task.wait(0.4)
+	end
+	if plug:GetAttribute("State") ~= "Held" then
+		-- A lead that fell under a rack: stand just in front of it.
+		local at = plug:GetPivot().Position
+		walkNear(Vector3.new(at.X, at.Y, at.Z + 3), 1.5)
 		invoke("PowerIntent", "Take", plug:GetAttribute("Uid"))
 		task.wait(0.4)
 	end
@@ -4068,13 +4070,16 @@ local function rackSpot(lot, mark)
 	return mark:GetPivot() * CFrame.new(0, 3.19, 0.5) * CFrame.Angles(0, math.pi, 0)
 end
 
--- A PC standing in the bay moves out into the aisle, its leads plugged back in.
+-- A PC standing in the bay, or just beside it, moves out into the aisle.
+-- A rack is about 4 studs across. A PC 5 studs from the mark still sits under
+-- a foot, and the game then says "Not steady there".
 local function clearBay(lot, mark)
 	local center = mark:GetPivot().Position
+	local clear = 6.5
 	for _, machine in ipairs(machines(lot)) do
 		local model = machine.model
 		local uid = model:GetAttribute("Uid")
-		if model:GetAttribute("PartId") ~= "NodeN4" and model:GetAttribute("Rail") == nil and flat(model:GetPivot().Position, center) < 3.6 then
+		if model:GetAttribute("PartId") ~= "NodeN4" and model:GetAttribute("Rail") == nil and flat(model:GetPivot().Position, center) < clear then
 			-- Picking it up pulls both ends of its leads: note where each went.
 			local leads = {}
 			for _, cable in ipairs(lot.Cables:GetChildren()) do
@@ -4106,7 +4111,7 @@ local function clearBay(lot, mark)
 			local front = back.Magnitude > 0.1 and -back.Unit or Vector3.new(0, 0, -1)
 			local side = Vector3.new(-front.Z, 0, front.X)
 			local spots = {}
-			for _, ahead in ipairs({ 5.5, 7.5, 9.5 }) do
+			for _, ahead in ipairs({ 8, 10.5, 13 }) do
 				for _, across in ipairs({ 0, 3, -3, 6, -6 }) do
 					local at = center + front * ahead + side * across
 					table.insert(spots, Vector3.new(at.X, base.Position.Y, at.Z))
@@ -4149,12 +4154,38 @@ local function clearBay(lot, mark)
 			if model:GetAttribute("State") == "Held" then
 				emptyHands(lot)
 			end
-			if model:GetAttribute("State") == "Held" or flat(model:GetPivot().Position, center) < 3.6 then
+			if model:GetAttribute("State") == "Held" or flat(model:GetPivot().Position, center) < clear then
 				return false, "No room to move the PC out of the bay"
 			end
 			emptyHands(lot)
 			powerOn(machine)
 			noteActivity("Moved a PC out of rack bay " .. string.sub(mark.Name, 5))
+		end
+	end
+	-- A spare splitter or lead lying in the bay makes the rack "not steady".
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		if cable:GetAttribute("Fixed") ~= true and flat(cable:GetPivot().Position, center) < clear then
+			local plugged = false
+			for _, plug in ipairs(cable:GetDescendants()) do
+				if plug:GetAttribute("Kind") == "Plug" and plug:GetAttribute("State") == "Plugged" then
+					plugged = true
+				end
+			end
+			if not plugged then
+				local uid = cable:GetAttribute("Uid")
+				local base = cable:GetPivot()
+				emptyHands(lot)
+				walkNear(cable, 4)
+				invoke("PowerIntent", "Take", uid)
+				task.wait(0.4)
+				if cable:GetAttribute("State") == "Held" then
+					local at = center + Vector3.new(0, 0, -9)
+					walkNear(at, 2)
+					invoke("PowerIntent", "PutDown", uid, CFrame.new(at.X, base.Position.Y, at.Z) * base.Rotation)
+					task.wait(0.4)
+				end
+				emptyHands(lot)
+			end
 		end
 	end
 	return true
@@ -4306,14 +4337,111 @@ local function setUpRack(lot, d, counter)
 			return false, "No free network port for the rack (router and rack switches are full)"
 		end
 		counter.lastText = "Linking the rack to the network"
-		local lead, leadWhy = getPatch(lot, "NetLead", counter)
-		if not lead then
-			return false, leadWhy
+		local function socketPos(model, name)
+			for _, child in ipairs(model:GetDescendants()) do
+				if child.Name == "Port_" .. tostring(name) then
+					return child.WorldPosition
+				end
+			end
+			return model:GetPivot().Position
 		end
-		local okA, whyA = plugEnd(lot, lead:FindFirstChild("EndA"), rack, "Up1")
-		local okB, whyB = false, "rack end didn't go in"
-		if okA then
-			okB, whyB = plugEnd(lot, lead:FindFirstChild("EndB"), host, port)
+		-- Up1 already has a lead and the other end is loose (a new lead
+		-- can't go in the same socket). A short lead from the far bay
+		-- doesn't reach the router: pull it and use a long one.
+		local hanging, upUid, upPos
+		for _, child in ipairs(rack:GetDescendants()) do
+			if child.Name == "Port_Up1" then
+				upUid = child:GetAttribute("Plugged")
+				upPos = child.WorldPosition
+			end
+		end
+		local need = ((upPos or rack:GetPivot().Position) - socketPos(host, port)).Magnitude + 1
+		local hungCable
+		if upUid then
+			for _, cable in ipairs(lot.Cables:GetChildren()) do
+				local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+				if a and b and (a:GetAttribute("Uid") == upUid or b:GetAttribute("Uid") == upUid) then
+					hungCable = cable
+					hanging = a:GetAttribute("State") ~= "Plugged" and a or b:GetAttribute("State") ~= "Plugged" and b or nil
+				end
+			end
+		end
+		if hungCable and (tonumber(hungCable:GetAttribute("Length")) or 0) + 0.25 < need then
+			walkNear(rack, 5)
+			invoke("PowerIntent", "Unplug", upUid)
+			task.wait(0.4)
+			hanging = nil
+		end
+		local okA, whyA = true, nil
+		local okB, whyB
+		if hanging then
+			okB, whyB = plugEnd(lot, hanging, host, port)
+		else
+			-- A lead lying under a rack can't be picked up. Try the ones in
+			-- the open, shortest first, and buy a long one only if none fit.
+			local failed = {}
+			local function candidates()
+				local list = {}
+				for _, cable in ipairs(lot.Cables:GetChildren()) do
+					local id = cable:GetAttribute("CableId")
+					local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+					local size = tonumber(cable:GetAttribute("Length")) or 0
+					if not failed[cable] and (id == "NetLead" or id == "NetLeadLong") and a and b and a:GetAttribute("State") ~= "Plugged" and b:GetAttribute("State") ~= "Plugged" and size + 0.25 >= need then
+						local buried = false
+						for _, plug in ipairs({ a, b }) do
+							local at = plug:GetPivot().Position
+							if at.Y < 1.2 then
+								for _, other in ipairs(boltedRacks(lot)) do
+									if flat(at, other:GetPivot().Position) < 3 then
+										buried = true
+									end
+								end
+							end
+						end
+						if not buried then
+							table.insert(list, cable)
+						end
+					end
+				end
+				table.sort(list, function(p, q)
+					return (tonumber(p:GetAttribute("Length")) or 0) < (tonumber(q:GetAttribute("Length")) or 0)
+				end)
+				return list
+			end
+			local lead
+			for _, cable in ipairs(candidates()) do
+				local trial, trialWhy = plugEnd(lot, cable:FindFirstChild("EndA"), rack, "Up1")
+				if trial then
+					lead = cable
+					okA = true
+					break
+				end
+				failed[cable] = true
+				whyA = trialWhy
+				emptyHands(lot)
+			end
+			if not lead then
+				local bought, buyWhy = buy("NetLeadLong")
+				if not bought then
+					return false, "Couldn't buy a lead: " .. tostring(buyWhy)
+				end
+				counter.spent = (counter.spent or 0) + 14
+				lead = waitFor(function()
+					return candidates()[1]
+				end, 120, counter, "Waiting for the lead to arrive")
+				if not lead then
+					return false, "The lead didn't arrive"
+				end
+				okA, whyA = plugEnd(lot, lead:FindFirstChild("EndA"), rack, "Up1")
+			end
+			whyB = "rack end didn't go in"
+			if okA and lead then
+				okB, whyB = plugEnd(lot, lead:FindFirstChild("EndB"), host, port)
+				if not okB and lead:FindFirstChild("EndA"):GetAttribute("State") == "Plugged" then
+					invoke("PowerIntent", "Unplug", lead.EndA:GetAttribute("Uid"))
+					task.wait(0.3)
+				end
+			end
 		end
 		emptyHands(lot)
 		if not okA or not okB then
@@ -4322,6 +4450,252 @@ local function setUpRack(lot, d, counter)
 		task.wait(1)
 	end
 	return rackReady(rack), "The rack isn't live yet"
+end
+
+-- The top-level thing in Cables or Objects a plug belongs to (a lead, a splitter, an AC).
+local function ownerOf(lot, item)
+	local node = item
+	while node and node.Parent and node.Parent ~= lot.Cables and node.Parent ~= lot.Objects do
+		node = node.Parent
+	end
+	return node and node.Parent and node or nil
+end
+
+-- A row A bay with no rack whose drop only feeds floor PCs (a drop splitter or
+-- a PC lead): what's on it is worth far less than a rack of server nodes.
+local function crowdedBay(lot)
+	local paint = lot.Building:FindFirstChild("FloorPaint", true)
+	local outlets = lot.Building:FindFirstChild("Outlets")
+	local marks = {}
+	for _, mark in ipairs(paint and paint:GetChildren() or {}) do
+		if string.match(mark.Name, "^Bay_A%d+$") then
+			table.insert(marks, mark)
+		end
+	end
+	table.sort(marks, function(a, b)
+		return a.Name < b.Name
+	end)
+	for _, mark in ipairs(marks) do
+		local bay = string.sub(mark.Name, 5)
+		local drop = outlets and outlets:FindFirstChild("Drop" .. bay)
+		local taken = drop == nil
+		for _, rack in ipairs(boltedRacks(lot)) do
+			if rack:GetAttribute("Bay") == bay or flat(rack:GetPivot().Position, mark:GetPivot().Position) < 3 then
+				taken = true
+			end
+		end
+		if not taken then
+			local splitters, pcs, ok = {}, {}, true
+			for _, plug in ipairs(lot:GetDescendants()) do
+				local port = plug:GetAttribute("Kind") == "Plug" and plug:GetAttribute("State") == "Plugged" and plug:GetAttribute("Port")
+				if type(port) == "string" and string.sub(port, 1, #drop.Name + 1) == drop.Name .. "/" then
+					local owner = ownerOf(lot, plug)
+					if owner and owner:GetAttribute("HostKind") == "DropSplitter" then
+						splitters[owner] = true
+					elseif owner and owner:GetAttribute("CableId") ~= "RackCord" then
+						-- A PC lead straight into the drop: the PC is at its other end.
+						for _, other in ipairs({ owner:FindFirstChild("EndA"), owner:FindFirstChild("EndB") }) do
+							local at = other ~= plug and other:GetAttribute("Port")
+							local uid = type(at) == "string" and string.match(at, "^([^/]+)/Power$")
+							if uid and lot.Objects:FindFirstChild(uid) then
+								pcs[lot.Objects[uid]] = true
+							end
+						end
+					else
+						ok = false
+					end
+				end
+			end
+			for splitter in pairs(splitters) do
+				for _, plug in ipairs(cordEnds(lot)) do
+					local port = plug:GetAttribute("Port")
+					if type(port) == "string" and string.sub(port, 1, #splitter.Name + 1) == splitter.Name .. "/" then
+						local owner = ownerOf(lot, plug)
+						for _, other in ipairs({ owner and owner:FindFirstChild("EndA"), owner and owner:FindFirstChild("EndB") }) do
+							local at = other and other ~= plug and other:GetAttribute("Port")
+							local uid = type(at) == "string" and string.match(at, "^([^/]+)/Power$")
+							if uid and lot.Objects:FindFirstChild(uid) then
+								pcs[lot.Objects[uid]] = true
+							end
+						end
+					end
+				end
+			end
+			for pc in pairs(pcs) do
+				if pc:GetAttribute("PartId") == "NodeN4" or pc:GetAttribute("Rail") ~= nil then
+					ok = false
+				end
+			end
+			if ok and (next(splitters) or next(pcs)) then
+				return { mark = mark, drop = drop, splitters = splitters, pcs = pcs }
+			end
+		end
+	end
+	return nil
+end
+
+-- Sells the floor PCs and splitters on a bay's drop so a rack can go there.
+local function freeDrop(lot, crowd)
+	local tf, sold = 0, 0
+	for pc in pairs(crowd.pcs) do
+		tf += tonumber(pc:GetAttribute("ComputeTF")) or 0
+		local uid = pc:GetAttribute("Uid")
+		emptyHands(lot)
+		walkNear(pc, 4)
+		-- The shop says "Switch it off and unplug it first".
+		if pc:GetAttribute("Running") == true then
+			invoke("PartIntent", "Power", uid)
+			task.wait(1)
+		end
+		for _, plug in ipairs(cordEnds(lot)) do
+			local port = plug:GetAttribute("Port")
+			if plug:GetAttribute("State") == "Plugged" and type(port) == "string" and string.sub(port, 1, #uid + 1) == uid .. "/" then
+				walkNear(pc, 4)
+				invoke("PowerIntent", "Unplug", plug:GetAttribute("Uid"))
+				task.wait(0.4)
+				emptyHands(lot)
+			end
+		end
+		walkNear(pc, 4)
+		local _, value = invoke("ShopIntent", "Sell", uid)
+		task.wait(0.6)
+		if pc.Parent then
+			return false, "Couldn't sell a PC in the way"
+		end
+		sold += tonumber(value) or 0
+	end
+	for splitter in pairs(crowd.splitters) do
+		walkNear(splitter, 4)
+		local _, value = invoke("ShopIntent", "Sell", splitter:GetAttribute("Uid"))
+		task.wait(0.6)
+		if splitter.Parent then
+			-- Still on the drop: unplug it, then sell it.
+			local plug = splitter:FindFirstChild("EndA", true)
+			if plug then
+				walkNear(crowd.drop, 4)
+				invoke("PowerIntent", "Unplug", plug:GetAttribute("Uid"))
+				task.wait(0.5)
+				emptyHands(lot)
+			end
+			walkNear(splitter, 4)
+			_, value = invoke("ShopIntent", "Sell", splitter:GetAttribute("Uid"))
+			task.wait(0.6)
+		end
+		if splitter.Parent then
+			return false, "Couldn't take the drop splitter down"
+		end
+		sold += tonumber(value) or 0
+	end
+	rig.sold += sold
+	noteActivity(string.format("Sold the floor PCs on rack drop %s (%d TF, $%s) to make room for a rack", string.sub(crowd.mark.Name, 5), tf, shortNumber(sold)))
+	return true
+end
+
+-- Once every rack bay is full, the leftover floor PCs are worth far less than
+-- the servers. Sell one per pass so the room ends up as racks only.
+local function sellSparePc(lot)
+	for _, machine in ipairs(machines(lot)) do
+		local model = machine.model
+		if model:GetAttribute("PartId") ~= "NodeN4" and model:GetAttribute("Rail") == nil then
+			local uid = model:GetAttribute("Uid")
+			local tf = tonumber(model:GetAttribute("ComputeTF")) or 0
+			emptyHands(lot)
+			walkNear(model, 4)
+			if model:GetAttribute("Running") == true then
+				invoke("PartIntent", "Power", uid)
+				task.wait(1)
+			end
+			for _, plug in ipairs(cordEnds(lot)) do
+				local port = plug:GetAttribute("Port")
+				if plug:GetAttribute("State") == "Plugged" and type(port) == "string" and string.sub(port, 1, #uid + 1) == uid .. "/" then
+					walkNear(model, 4)
+					invoke("PowerIntent", "Unplug", plug:GetAttribute("Uid"))
+					task.wait(0.4)
+					emptyHands(lot)
+				end
+			end
+			walkNear(model, 4)
+			local _, value = invoke("ShopIntent", "Sell", uid)
+			task.wait(0.6)
+			if model.Parent then
+				return false, "Couldn't sell the floor PC"
+			end
+			rig.sold += tonumber(value) or 0
+			noteActivity(string.format("Sold a floor PC (%d TF, $%s)", tf, shortNumber(tonumber(value) or 0)))
+			return true
+		end
+	end
+	return false
+end
+
+-- Tidy floor: empty boxes, spare PC leads and scrap cards go in the recycle bin.
+-- Only once you run server racks (the floor PC builder wants spare leads).
+local tidyAt = 0
+local function tidyUp(lot)
+	local bin = lot.Building:FindFirstChild("RecycleBin")
+	if not bin or #boltedRacks(lot) == 0 or os.clock() - tidyAt < 120 then
+		return false
+	end
+	tidyAt = os.clock()
+	recycleBoxes(lot)
+	local binned = 0
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+		local id = cable:GetAttribute("CableId")
+		local spare = a and b and cable:GetAttribute("Fixed") ~= true and a:GetAttribute("State") == "Loose" and b:GetAttribute("State") == "Loose"
+		if spare and (id == "PowerLead" or id == "PowerLeadLong" or id == "NetLead" or id == "NetLeadLong") and running() then
+			emptyHands(lot)
+			walkNear(a, 3)
+			invoke("PowerIntent", "Take", a:GetAttribute("Uid"))
+			task.wait(0.3)
+			walkNear(bin, 5)
+			invoke("PowerIntent", "Recycle", a:GetAttribute("Uid"))
+			task.wait(0.5)
+			if cable.Parent then
+				emptyHands(lot)
+			else
+				binned += 1
+			end
+		end
+	end
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		local def = partById[item:GetAttribute("PartId")]
+		local scrap = item:GetAttribute("State") == "Loose" and def and def.Kind == "Gpu" and (tonumber(def.Price) or 0) <= 0
+		if scrap and running() then
+			emptyHands(lot)
+			walkNear(item, 3)
+			invoke("PartIntent", "Take", item:GetAttribute("Uid"))
+			task.wait(0.4)
+			walkNear(bin, 5)
+			invoke("PartIntent", "Recycle", item:GetAttribute("Uid"))
+			task.wait(0.5)
+			if item.Parent then
+				emptyHands(lot)
+			else
+				binned += 1
+			end
+		end
+	end
+	if binned > 0 then
+		build.lastText = string.format("Tidied up: %d spare lead%s and scrap in the bin", binned, binned == 1 and "" or "s")
+		noteActivity(build.lastText)
+	end
+	return binned > 0
+end
+
+-- A full node's parts, at shop prices.
+local function nodePrice(lot)
+	local best = 0
+	for _, machine in ipairs(machines(lot)) do
+		if machine.model:GetAttribute("PartId") == "NodeN4" and machine.model:GetAttribute("Running") == true then
+			local cost = tonumber(partById.NodeN4 and partById.NodeN4.Price) or 0
+			for _, part in ipairs(machineParts(machine.tree)) do
+				cost += tonumber(partById[part.id] and partById[part.id].Price) or 0
+			end
+			best = math.max(best, cost)
+		end
+	end
+	return best
 end
 
 local function bestNodeWatts(lot)
@@ -4431,15 +4805,45 @@ local function growServers(lot, d, cash, room)
 		return true
 	end
 	-- Every rack full: another rack in a free bay.
+	local price = (tonumber(partById.RackR4 and partById.RackR4.Price) or 8000) + 200
 	if not railFree and freeBay(lot) then
-		local price = (tonumber(partById.RackR4 and partById.RackR4.Price) or 8000) + 200
 		if cash < price + NODE_SAVINGS then
 			build.planText = string.format("Next: another server rack ($%s)", shortNumber(price))
 			return false
 		end
 		return doRack()
 	end
-	return false
+	-- No free bay: floor PCs on a rack drop make way for a rack (a rack of
+	-- nodes is worth far more), once you can afford the rack and its nodes.
+	if not railFree then
+		local crowd = crowdedBay(lot)
+		if crowd then
+			local need = price + 4 * nodePrice(lot) + NODE_SAVINGS
+			if cash < need then
+				build.planText = string.format("Next: swap the floor PCs on drop %s for a server rack ($%s)", string.sub(crowd.mark.Name, 5), shortNumber(need))
+				return false
+			end
+			build.planText = string.format("Now: swapping the floor PCs on drop %s for a server rack", string.sub(crowd.mark.Name, 5))
+			local ok, why = freeDrop(lot, crowd)
+			if not ok then
+				build.lastText = "Swap stopped: " .. tostring(why)
+				rig.nextAt = os.clock() + 60
+				return true
+			end
+			return doRack()
+		end
+		build.planText = "Now: selling the last floor PCs"
+		local sold, why = sellSparePc(lot)
+		if sold then
+			build.lastText = "Sold a floor PC"
+			return true
+		elseif why then
+			build.lastText = "Sell stopped: " .. tostring(why)
+			rig.nextAt = os.clock() + 60
+			return true
+		end
+	end
+	return tidyUp(lot)
 end
 
 -- The brain -----------------------------------------------------------------------
@@ -4614,8 +5018,10 @@ local function stepRig()
 			end
 		end
 
-		-- 3. Another PC.
-		local spec = designPC(d, have)
+		-- 3. Another PC. Not once you run server racks: a node is cheaper per TF,
+		-- and floor PCs on rack drops are what the rack swap clears away.
+		local racksIn = #boltedRacks(lot) > 0
+		local spec = not racksIn and designPC(d, have) or nil
 		-- A half-built PC of the hub's already counts in the room's watts.
 		local resume = unfinishedCase(lot)
 		local resumeTree = resume and caseTree(resume)
@@ -4624,7 +5030,9 @@ local function stepRig()
 		local fits = spec ~= nil and roomWatts + spec.watts <= room.cap and slot ~= nil and freeRouterPort(lot, d) ~= nil
 		build.full = not fits
 		if STATE.autoBuild == true then
-			if not spec then
+			if racksIn then
+				build.planText = build.planText ~= "" and build.planText or "Your server racks are full and the room is tidy"
+			elseif not spec then
 				build.planText = "No PC to build with the parts you can buy here"
 			elseif not fits then
 				if roomWatts + spec.watts > room.cap then
@@ -6446,7 +6854,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.17"
+STATE.version = "1.3.18"
 
 if running() then
 	elevate()
