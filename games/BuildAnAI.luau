@@ -4228,8 +4228,8 @@ local function installHub()
 		Theme = themeName,
 		Resizable = true,
 		SideBarWidth = small and 150 or 190,
-		HideSearchBar = false,
-		ScrollBarEnabled = not small,
+		HideSearchBar = small,
+		ScrollBarEnabled = true,
 		AutoScale = true,
 		ToggleKey = Enum.KeyCode[STATE.toggleKey] or Enum.KeyCode.RightControl,
 		User = { Enabled = true, Anonymous = false },
@@ -5188,6 +5188,35 @@ local function installHub()
 		end)
 	end
 
+	-- On a phone the tab list is shorter than the five tabs, and WindUI leaves
+	-- that list unable to scroll. Dragging it does nothing, so the lower tabs
+	-- never open. Force the list to scroll.
+	local function fixTabList()
+		local main = Window.UIElements and Window.UIElements.Main
+		if typeof(main) ~= "Instance" then
+			return
+		end
+		local function walk(node)
+			if node:IsA("ScrollingFrame") and node.Parent and node.Parent.Parent == main then
+				node.Active = true
+				node.ScrollingEnabled = true
+				node.ScrollBarThickness = math.max(node.ScrollBarThickness, 6)
+			end
+			for _, child in ipairs(node:GetChildren()) do
+				walk(child)
+			end
+		end
+		walk(main)
+	end
+	fixTabList()
+	for _, delay in ipairs({ 0.4, 1.2 }) do
+		task.delay(delay, function()
+			if running() and not windowGone then
+				fixTabList()
+			end
+		end)
+	end
+
 	pcall(Window.SelectTab, Window, 1)
 	for _, delay in ipairs({ 0.2, 0.6, 1.5 }) do
 		task.delay(delay, reflowShown)
@@ -5402,7 +5431,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.13"
+STATE.version = "1.3.14"
 
 if running() then
 	elevate()
