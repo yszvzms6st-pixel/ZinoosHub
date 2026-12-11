@@ -1653,6 +1653,20 @@ local function roomInfo(lot, d)
 		end
 	end
 	info.cap = info.shed + info.all
+	-- A roof chiller raises the live cooling. The parts list does not, so trust
+	-- the thermometer when the building is ahead of it. Same for the heat it
+	-- is actually holding, so a new server is not added into an overheat.
+	local thermo = lot.Building:FindFirstChild("Thermometer", true)
+	if thermo then
+		local cool = tonumber(thermo:GetAttribute("CoolWatts"))
+		local heat = tonumber(thermo:GetAttribute("HeatWatts"))
+		if cool and cool > info.cap then
+			info.cap = cool
+		end
+		if heat and heat > info.watts then
+			info.watts = heat
+		end
+	end
 	return info
 end
 
@@ -4906,7 +4920,85 @@ local function growServers(lot, d, cash, room)
 		local price = tonumber(Core.Shop and Core.Shop.Prices and Core.Shop.Prices.RoomAC) or 45000
 		if not pad then
 			if #acPads(lot) == 0 then
-				build.planText = "The room can't cool another server. A roof chiller is the next cooling"
+				local jobs = Core.Contractor and Core.Contractor.Jobs or {}
+				local function crewOwns(id)
+					local raw = LocalPlayer:GetAttribute("ContractorOwned")
+					if type(raw) == "string" then
+						for piece in string.gmatch(raw, "[^,]+") do
+							if piece == id then
+								return true
+							end
+						end
+					end
+					local owned = d.Premises and d.Premises.Upgrades
+					if type(owned) == "table" then
+						for _, item in pairs(owned) do
+							if item == id then
+								return true
+							end
+						end
+					end
+					return false
+				end
+				local active = LocalPlayer:GetAttribute("ContractorJob")
+				if type(active) == "string" and active ~= "" then
+					local busy = jobs[active]
+					build.planText = "Waiting for " .. (busy and busy.Name or "Brightwire") .. " before adding a server"
+					return true
+				end
+				-- Owned is set when the van is booked, and the extra cooling
+				-- arrives when the crew finishes. Don't book the next one early.
+				local ownedCount = 0
+				for index = 1, 4 do
+					if crewOwns("Chiller" .. index) then
+						ownedCount += 1
+					end
+				end
+				local rooms = type(Core.Heat.Rooms) == "table" and Core.Heat.Rooms or {}
+				local shed = tonumber(rooms[tierDef(d, lot).Room or ""] and rooms[tierDef(d, lot).Room or ""].Shed) or 0
+				local removes = tonumber(Core.Heat.Cooling and Core.Heat.Cooling.RoofChiller and Core.Heat.Cooling.RoofChiller.Removes) or 200000
+				local thermo = lot.Building:FindFirstChild("Thermometer", true)
+				local coolNow = thermo and tonumber(thermo:GetAttribute("CoolWatts")) or 0
+				if ownedCount > 0 and coolNow < shed + ownedCount * removes - 1000 then
+					build.planText = "Waiting for the roof chiller to start cooling"
+					return true
+				end
+				for index = 1, 4 do
+					local id = "Chiller" .. index
+					local job = jobs[id]
+					local ready = job ~= nil and not crewOwns(id) and (not job.Premises or tierName(d, lot) == job.Premises)
+					if ready then
+						for _, need in ipairs(type(job.Requires) == "table" and job.Requires or {}) do
+							if not crewOwns(need) then
+								ready = false
+							end
+						end
+					end
+					if ready then
+						local price = tonumber(job.Price) or 0
+						local name = job.Name or id
+						if cash < price then
+							build.planText = string.format("Next: %s so the room doesn't overheat ($%s)", name, shortNumber(price))
+							return true
+						end
+						if os.clock() - (goalOrderedAt[id] or -math.huge) < 45 then
+							build.planText = "Waiting for " .. name
+							return true
+						end
+						build.planText = "Now: hiring " .. name .. " (+200k W of cooling)"
+						local ok, reply, why = invoke("ContractorIntent", "Order", id)
+						goalOrderedAt[id] = os.clock()
+						if ok == true then
+							build.lastText = "Hired " .. name
+							noteActivity(build.lastText)
+							notify("Roof chiller", name .. " is on the way. No new servers until it is cooling")
+						else
+							build.lastText = "Chiller: " .. tostring(why or reply)
+						end
+						return true
+					end
+				end
+				build.planText = "The room can't cool another server"
 			else
 				build.planText = "The room can't cool another server, and every cooling pad has an AC"
 			end
@@ -7022,7 +7114,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.22"
+STATE.version = "1.3.23"
 
 if running() then
 	elevate()
