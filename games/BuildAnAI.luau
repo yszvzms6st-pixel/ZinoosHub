@@ -1116,9 +1116,11 @@ local function walkNear(model, gap)
 	if STATE.fastMoves == true and (typeof(model) == "Vector3" or model.Parent) then
 		local target = typeof(model) == "Vector3" and model or model:GetPivot().Position
 		local away = (Vector3.new(target.X, 0, target.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
+		local up = math.abs(root.Position.Y - target.Y)
 		local kind = typeof(model) == "Instance" and (model:GetAttribute("HostKind") or model:GetAttribute("Kind")) or nil
 		local facing = kind == "Outlet" and model:GetPivot().LookVector or nil
-		if away <= gap + 1 or teleportNear(target, gap, facing) then
+		-- Standing on a rack or the roof is close on the flat but too far to plug.
+		if (away <= gap + 1 and up <= 6) or teleportNear(target, gap, facing) then
 			return true
 		end
 	end
@@ -1329,9 +1331,12 @@ local function emptyHands(lot)
 			local uid = item:GetAttribute("Uid")
 			local spot = floorSpot(item)
 			if item:GetAttribute("Kind") == "Plug" then
-				-- A cord end: let go of it.
+				-- A cord end: stand on the floor, then let go of it.
 				local intent = item:GetAttribute("Intent")
 				intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent"
+				if spot then
+					walkNear(spot.Position, 3)
+				end
 				invoke(intent, "PutDown", uid, spot)
 				task.wait(0.3)
 				if item:GetAttribute("State") == "Held" then
@@ -3061,8 +3066,19 @@ local function followGoal(lot, cash)
 		move.planText = "Next goal: " .. (type(line) == "string" and line ~= "" and line or "putting it down")
 		build.planText = move.planText
 		emptyHands(lot)
+		local still
+		for _, item in ipairs(lot:GetDescendants()) do
+			if item:GetAttribute("State") == "Held" then
+				still = item
+			end
+		end
+		if still then
+			move.lastText = "Couldn't put it down"
+			rig.nextAt = os.clock() + 5
+			return true
+		end
 		move.lastText = "Put it down"
-		return true
+		return false
 	end
 	if step == "Seat" then
 		local host = goalModel(lot)
@@ -3174,21 +3190,49 @@ local function followGoal(lot, cash)
 				end
 			end
 		end
-		local rack, node
-		for _, item in ipairs(lot.Objects:GetChildren()) do
-			if item:GetAttribute("Kind") == "Rack" and item:GetAttribute("Bolted") == true then
-				rack = item
-			elseif item:GetAttribute("Kind") == "Case" and item:GetAttribute("Rail") ~= nil then
-				node = item
-			end
-		end
 		local a, b = cable and cable:FindFirstChild("EndA"), cable and cable:FindFirstChild("EndB")
-		if not a or not b or not rack or not node then
+		if not a or not b then
 			move.lastText = "Waiting for the patch lead"
 			return true
 		end
 		local portType = cable:GetAttribute("PortType")
 		local used = usedPorts(lot)
+		local pluggedPort = (a:GetAttribute("State") == "Plugged" and a:GetAttribute("Port")) or (b:GetAttribute("State") == "Plugged" and b:GetAttribute("Port"))
+		local rackUid = type(pluggedPort) == "string" and string.match(pluggedPort, "^([^/]+)/")
+		local rack, node
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			if item:GetAttribute("Kind") == "Rack" and (not rackUid or item:GetAttribute("Uid") == rackUid or item.Name == rackUid) then
+				rack = item
+			end
+		end
+		local need = portType == "Power" and "Power" or "Net"
+		if rack then
+			for _, item in ipairs(lot.Objects:GetChildren()) do
+				if item:GetAttribute("On") == rack:GetAttribute("Uid") and item:GetAttribute("Rail") ~= nil and not used[item:GetAttribute("Uid") .. "/" .. need] then
+					node = item
+					break
+				end
+			end
+		end
+		if a:GetAttribute("State") == "Plugged" and b:GetAttribute("State") == "Plugged" then
+			move.lastText = "The patch lead is already in"
+			return false
+		end
+		if not rack or not node then
+			for _, plug in ipairs({ a, b }) do
+				if plug:GetAttribute("State") == "Plugged" and plug:GetAttribute("State") ~= "Held" then
+					local port = plug:GetAttribute("Port")
+					local feedsNode = type(port) == "string" and string.find(port, "/Net", 1, true) == nil and string.find(port, "Switch", 1, true) == nil
+					if not feedsNode then
+						invoke("PowerIntent", "Unplug", plug:GetAttribute("Uid"))
+						task.wait(0.3)
+					end
+				end
+			end
+			emptyHands(lot)
+			move.lastText = "Nothing needed that lead"
+			return false
+		end
 		local function freePort(host, role)
 			for _, child in ipairs(host:GetDescendants()) do
 				if string.sub(child.Name, 1, 5) == "Port_" and child:GetAttribute("PortType") == portType and (not role or child:GetAttribute("PortRole") == role) then
@@ -3709,7 +3753,12 @@ local function plugEnd(lot, plug, host, port)
 	end
 	walkNear(host, 4)
 	local _, code, why = invoke("PowerIntent", "Plug", plug:GetAttribute("Uid"), host, port)
-	task.wait(0.5)
+	task.wait(0.4)
+	if plug:GetAttribute("State") ~= "Plugged" and string.find(string.lower(tostring(why or code)), "far", 1, true) then
+		walkNear(host, 2)
+		_, code, why = invoke("PowerIntent", "Plug", plug:GetAttribute("Uid"), host, port)
+		task.wait(0.4)
+	end
 	return plug:GetAttribute("State") == "Plugged", tostring(why or code)
 end
 
@@ -7114,7 +7163,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.23"
+STATE.version = "1.3.24"
 
 if running() then
 	elevate()
