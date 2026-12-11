@@ -1368,10 +1368,12 @@ local function buy(id)
 		if ok == true then
 			return true
 		end
-		if reply ~= "Busy" then
+		-- The warehouse shop caps orders in flight: wait for some to land.
+		local full = string.find(tostring(why), "Too many orders", 1, true) ~= nil
+		if reply ~= "Busy" and not full then
 			return false, tostring(why or reply)
 		end
-		task.wait(2.5)
+		task.wait(full and 10 or 2.5)
 	end
 	return false, "The shop is busy"
 end
@@ -2180,7 +2182,8 @@ local function unfinishedCase(lot)
 		local need = item:GetAttribute("Need")
 		local tree = caseTree(item)
 		local built = tree and machineTF(tree) > 0 and (need == "NoPower" or need == "NoNetwork")
-		if item:GetAttribute("HostKind") == "Machine" and item:GetAttribute("State") == "Loose" and type(need) == "string" and need ~= "" and not built then
+		local server = partById[item:GetAttribute("PartId")] and partById[item:GetAttribute("PartId")].Form == "Server"
+		if item:GetAttribute("HostKind") == "Machine" and item:GetAttribute("State") == "Loose" and type(need) == "string" and need ~= "" and not built and not server then
 			if need ~= "NoBoard" then
 				return item
 			end
@@ -2705,6 +2708,7 @@ local function goalModel(lot)
 	return nil
 end
 
+local goalOrderedAt = {}
 local function followGoal(lot, cash)
 	local step = LocalPlayer:GetAttribute("GuideStep")
 	local arg = LocalPlayer:GetAttribute("GuideArg")
@@ -3218,6 +3222,20 @@ local function followGoal(lot, cash)
 	end
 	local name = partName(arg)
 	local loose, boxed = countPart(lot, arg)
+	-- Warehouse deliveries take a while to land on the dock. Count boxes
+	-- anywhere on the lot, and never order the same part again until the
+	-- last one has had time to arrive (it ordered 12 boards this way).
+	for _, item in ipairs(lot:GetDescendants()) do
+		if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Contains") == arg and item:GetAttribute("Open") ~= true and not table.find(boxed, item) then
+			table.insert(boxed, item)
+		end
+	end
+	local orderedAt = goalOrderedAt[arg]
+	if orderedAt and os.clock() - orderedAt < 180 then
+		move.planText = "Next goal: " .. name .. " is already on the way"
+		build.planText = move.planText
+		return true
+	end
 	local holding = false
 	for _, item in ipairs(lot.Objects:GetChildren()) do
 		if item:GetAttribute("PartId") == arg and item:GetAttribute("State") == "Held" then
@@ -3239,6 +3257,7 @@ local function followGoal(lot, cash)
 	build.planText = move.planText
 	local bought, why = buy(arg)
 	if bought then
+		goalOrderedAt[arg] = os.clock()
 		move.lastText = "Ordered " .. name
 		noteActivity("Ordered " .. name .. " (next goal)")
 		notify("Ordered", name)
@@ -3263,7 +3282,18 @@ local function planRack(lot, roomLeft)
 		end
 		local ok, tree = pcall(HttpService.JSONDecode, HttpService, raw)
 		if ok and type(tree) == "table" and type(tree.Case) == "table" then
-			machine = { model = item, tree = tree }
+			-- With several nodes: the racked (or held) one with the fewest
+			-- cards. A half-built node on the floor is the node builder's.
+			local cards = 0
+			for _, slot in ipairs(machineParts(tree)) do
+				if string.match(slot.path, "^Gpu") then
+					cards += 1
+				end
+			end
+			local racked = item:GetAttribute("Rail") ~= nil or item:GetAttribute("State") == "Held"
+			if racked and (not machine or cards < machine.cards) then
+				machine = { model = item, tree = tree, cards = cards }
+			end
 		end
 	end
 	for _, item in ipairs(machines(lot)) do
@@ -3375,6 +3405,24 @@ local function planRack(lot, roomLeft)
 end
 
 -- Parts only seat while the node is out of the rack. Pull it, fit, slide it back.
+-- The first rail on the rack with no node on it.
+local function freeRail(lot, rack)
+	local def = partById[rack:GetAttribute("PartId")]
+	local taken = {}
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		local rail = tonumber(item:GetAttribute("Rail"))
+		if rail and item:GetAttribute("On") == rack:GetAttribute("Uid") then
+			taken[rail] = true
+		end
+	end
+	for rail = 1, tonumber(def and def.Rails) or 4 do
+		if not taken[rail] then
+			return rail
+		end
+	end
+	return nil
+end
+
 local function slideOut(machine)
 	local case = machine.model
 	if case:GetAttribute("Rail") == nil and case:GetAttribute("State") ~= "Held" then
@@ -3405,8 +3453,41 @@ local function slideOut(machine)
 		invoke("PartIntent", "PutDown", case:GetAttribute("Uid"), spot)
 		task.wait(0.5)
 	end
+	-- Still in your hands: it only rests about 0.75 studs above a clear
+	-- patch of hall floor. Try a ring of spots around you, then by the rack.
+	if case:GetAttribute("State") == "Held" and root then
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { LocalPlayer.Character, case }
+		local centres = { root.Position }
+		for _, item in ipairs(case.Parent and case.Parent:GetChildren() or {}) do
+			if item:GetAttribute("Kind") == "Rack" then
+				table.insert(centres, item:GetPivot().Position)
+			end
+		end
+		for _, centre in ipairs(centres) do
+			for angle = 0, 315, 45 do
+				for _, reach in ipairs({ 7, 11 }) do
+					if case:GetAttribute("State") ~= "Held" then
+						break
+					end
+					local at = centre + Vector3.new(math.cos(math.rad(angle)) * reach, 0, math.sin(math.rad(angle)) * reach)
+					local hit = Workspace:Raycast(Vector3.new(at.X, centre.Y + 8, at.Z), Vector3.new(0, -40, 0), params)
+					if hit and string.find(hit.Instance.Name, "Floor", 1, true) then
+						walkNear(hit.Position, 3)
+						for _, lift in ipairs({ 0.75, 0.65, 0.85 }) do
+							if case:GetAttribute("State") == "Held" then
+								invoke("PartIntent", "PutDown", case:GetAttribute("Uid"), CFrame.new(hit.Position + Vector3.new(0, lift, 0)))
+								task.wait(0.4)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
 	if case:GetAttribute("Rail") ~= nil or case:GetAttribute("State") == "Held" then
-		return false, "The node is still in the rack"
+		return false, "Couldn't set the node down"
 	end
 	return true
 end
@@ -3431,7 +3512,7 @@ local function slideIn(lot, machine)
 		task.wait(0.4)
 	end
 	walkNear(rack, 4)
-	invoke("PartIntent", "Rack", case:GetAttribute("Uid"), rack:GetAttribute("Uid"), 1)
+	invoke("PartIntent", "Rack", case:GetAttribute("Uid"), rack:GetAttribute("Uid"), freeRail(lot, rack) or 1)
 	task.wait(0.8)
 	if case:GetAttribute("Rail") == nil then
 		return false, "Couldn't slide the node back in"
@@ -3467,6 +3548,261 @@ local function replugNode(lot, node)
 			end
 		end
 	end
+end
+
+-- More server nodes ------------------------------------------------------------
+-- The rack holds four nodes and the guide only walks you through the first.
+-- Each extra node is a copy of your best one, part for part (about +1,600 TF
+-- for $130K), while the rack's breaker and the room can take one more.
+local function freeRackPort(rack, prefix)
+	for _, child in ipairs(rack:GetDescendants()) do
+		if child:IsA("Attachment") and string.match(child.Name, "^Port_" .. prefix .. "%d+$") and child:GetAttribute("Plugged") == nil then
+			return string.sub(child.Name, 6)
+		end
+	end
+	return nil
+end
+
+local function getPatch(lot, id, counter)
+	local function find()
+		for _, cable in ipairs(lot.Cables:GetChildren()) do
+			local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+			if cable:GetAttribute("CableId") == id and a and b and a:GetAttribute("State") ~= "Plugged" and b:GetAttribute("State") ~= "Plugged" then
+				return cable
+			end
+		end
+		return nil
+	end
+	local cable = find()
+	if cable then
+		return cable
+	end
+	local ok, why = buy(id)
+	if not ok then
+		return nil, "Couldn't buy a patch lead: " .. tostring(why)
+	end
+	local started = os.clock()
+	while os.clock() - started < 150 and running() do
+		cable = find()
+		if cable then
+			return cable
+		end
+		counter.lastText = "Waiting for the patch lead"
+		task.wait(1)
+	end
+	return nil, "The patch lead didn't arrive"
+end
+
+local function plugEnd(lot, plug, host, port)
+	if plug:GetAttribute("State") == "Plugged" then
+		return true
+	end
+	if plug:GetAttribute("State") ~= "Held" then
+		-- Hands full (an empty box) and the lead can't be picked up.
+		emptyHands(lot)
+		walkNear(plug, 4)
+		invoke("PowerIntent", "Take", plug:GetAttribute("Uid"))
+		task.wait(0.4)
+	end
+	if plug:GetAttribute("State") ~= "Held" then
+		return false, "couldn't pick the lead up"
+	end
+	walkNear(host, 4)
+	local _, code, why = invoke("PowerIntent", "Plug", plug:GetAttribute("Uid"), host, port)
+	task.wait(0.5)
+	return plug:GetAttribute("State") == "Plugged", tostring(why or code)
+end
+
+local function nodePlan(lot, room)
+	local rack, template, building
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		if item:GetAttribute("Kind") == "Rack" and item:GetAttribute("Bolted") == true then
+			rack = item
+		end
+	end
+	if not rack then
+		return nil
+	end
+	for _, machine in ipairs(machines(lot)) do
+		local model = machine.model
+		if model:GetAttribute("PartId") == "NodeN4" then
+			if model:GetAttribute("Rail") ~= nil and model:GetAttribute("Running") ~= true and machineTF(machine.tree) > 0 then
+				-- Racked and built but not plugged in or switched on: finish it first.
+				building = machine
+			elseif model:GetAttribute("Rail") ~= nil and model:GetAttribute("Running") == true then
+				if not template or machineTF(machine.tree) > machineTF(template.tree) then
+					template = machine
+				end
+			elseif model:GetAttribute("Rail") == nil and (model:GetAttribute("State") == "Loose" or model:GetAttribute("State") == "Held") then
+				building = machine
+			end
+		end
+	end
+	if not template then
+		return nil
+	end
+	if not building and not freeRail(lot, rack) then
+		return nil, "The server rack is full"
+	end
+	local steps = {}
+	for _, part in ipairs(machineParts(template.tree)) do
+		table.insert(steps, { path = part.path, id = part.id })
+	end
+	local watts = machineWatts(template.tree)
+	local circuit = tonumber(rack:GetAttribute("PduCircuit"))
+	local loads = circuitLoads(lot)
+	local circuitLeft = circuit and breakerCapacity(lot, circuit) - (loads[circuit] or 0) or 0
+	local roomWatts = room.watts - (building and machineWatts(building.tree) or 0)
+	if circuitLeft < watts and not (building and building.model:GetAttribute("Rail") ~= nil) then
+		return nil, string.format("The rack's breaker is full (a node needs %d W)", watts)
+	end
+	if not building and roomWatts + watts > room.cap then
+		return nil, string.format("Room is full: %s of %s W it can cool (a node needs %d W)", shortNumber(roomWatts), shortNumber(room.cap), watts)
+	end
+	if not freeRackPort(rack, "Pdu") or not freeRackPort(rack, "Net") then
+		return nil, "No free power or network port on the rack"
+	end
+	local filled = {}
+	if building then
+		for _, part in ipairs(machineParts(building.tree)) do
+			filled[part.path] = true
+		end
+	end
+	local wanted = {}
+	for _, step in ipairs(steps) do
+		if not filled[step.path] then
+			wanted[step.id] = (wanted[step.id] or 0) + 1
+		end
+	end
+	if not building then
+		wanted.NodeN4 = 1
+	end
+	local cost = 9
+	for id, need in pairs(wanted) do
+		local loose, boxed = countPart(lot, id)
+		cost += math.max(0, need - loose - #boxed) * (tonumber(partById[id] and partById[id].Price) or 0)
+	end
+	return { rack = rack, steps = steps, wanted = wanted, building = building and building.model, watts = watts, tf = machineTF(template.tree), cost = cost }
+end
+
+local function buildNode(lot, plan)
+	build.lastText = "Tidying up the empty boxes"
+	emptyHands(lot)
+	recycleBoxes(lot)
+	build.lastText = "Buying the server parts"
+	local bought, why = buyMissing(lot, plan.wanted, build)
+	if not bought then
+		return false, why
+	end
+	-- The node's own box last: opening it puts the node in your hands, and
+	-- full hands can't open the other boxes.
+	local parts = table.clone(plan.wanted)
+	parts.NodeN4 = nil
+	unpackParts(lot, parts, build)
+	if plan.wanted.NodeN4 then
+		unpackParts(lot, { NodeN4 = plan.wanted.NodeN4 }, build)
+	end
+	local node = plan.building
+	if not node then
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			local state = item:GetAttribute("State")
+			if item:GetAttribute("PartId") == "NodeN4" and item:GetAttribute("Rail") == nil and (state == "Loose" or state == "Held") then
+				node = item
+				break
+			end
+		end
+	end
+	if not node then
+		return false, "The server node didn't arrive"
+	end
+	-- Opening its big box puts the node in your hands: set it on the floor.
+	if node:GetAttribute("State") == "Held" then
+		local down, downWhy = slideOut({ model = node })
+		if not down then
+			return false, downWhy
+		end
+	end
+	-- Board, then what sits on it, then the cards, power, drive and fans.
+	local order = { Motherboard = 1, Cpu = 2, Cooler = 3, Ram = 4, Gpu = 5, Psu = 6, Storage = 7, Fan = 8 }
+	local steps = table.clone(plan.steps)
+	for index, step in ipairs(steps) do
+		step.rank = (order[partById[step.id] and partById[step.id].Kind or ""] or 9) * 100 + index
+	end
+	table.sort(steps, function(a, b)
+		return a.rank < b.rank
+	end)
+	local machine = { model = node }
+	for _, step in ipairs(steps) do
+		local done = false
+		for _, part in ipairs(machineParts(caseTree(node) or { Case = {} })) do
+			if part.path == step.path then
+				done = true
+			end
+		end
+		if not done then
+			build.lastText = "Fitting the " .. partName(step.id) .. " into the server"
+			local ok, err = installStep(lot, machine, step)
+			if not ok then
+				return false, err
+			end
+		end
+	end
+	-- Into the rack.
+	local uid = node:GetAttribute("Uid")
+	local rail = node:GetAttribute("Rail") == nil and freeRail(lot, plan.rack)
+	if node:GetAttribute("Rail") == nil and not rail then
+		return false, "The server rack is full"
+	end
+	if node:GetAttribute("Rail") == nil then
+		build.lastText = "Sliding the server into the rack"
+		if node:GetAttribute("State") ~= "Held" then
+			emptyHands(lot)
+			walkNear(node, 4)
+			invoke("PartIntent", "Take", uid)
+			task.wait(0.5)
+		end
+		if node:GetAttribute("State") ~= "Held" then
+			return false, "Couldn't pick the server up"
+		end
+		walkNear(plan.rack, 4)
+		local _, code, err = invoke("PartIntent", "Rack", uid, plan.rack:GetAttribute("Uid"), rail)
+		task.wait(0.8)
+		if node:GetAttribute("Rail") == nil then
+			emptyHands(lot)
+			return false, "Couldn't slide it into the rack: " .. tostring(err or code)
+		end
+	end
+	-- Patch leads: rack power strip and switch to the node.
+	local used = usedPorts(lot)
+	for _, lead in ipairs({ { id = "PatchPower", rack = "Pdu", node = "Power" }, { id = "PatchNet", rack = "Net", node = "Net" } }) do
+		if not used[uid .. "/" .. lead.node] then
+			build.lastText = "Plugging the server into the rack"
+			local cable, leadWhy = getPatch(lot, lead.id, build)
+			if not cable then
+				return false, leadWhy
+			end
+			local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+			local source = a:GetAttribute("Fits") == "Sink" and b or a
+			local sink = source == a and b or a
+			local port = freeRackPort(plan.rack, lead.rack)
+			if not port then
+				return false, "No free " .. lead.rack .. " port on the rack"
+			end
+			local okA, whyA = plugEnd(lot, source, plan.rack, port)
+			local okB, whyB = false, "rack end didn't go in"
+			if okA then
+				okB, whyB = plugEnd(lot, sink, node, lead.node)
+			end
+			if not okA or not okB then
+				emptyHands(lot)
+				return false, "The patch lead didn't fit: " .. tostring(okA and whyB or whyA)
+			end
+		end
+	end
+	emptyHands(lot)
+	powerOn(machine)
+	recycleBoxes(lot)
+	return node:GetAttribute("Running") == true, "It didn't switch on"
 end
 
 -- The brain -----------------------------------------------------------------------
@@ -3520,7 +3856,8 @@ local function stepRig()
 			local unplugged = false
 			for _, machine in ipairs(machines(lot)) do
 				local uid = machine.model:GetAttribute("Uid")
-				if machine.model:GetAttribute("State") == "Loose" and (danglingNet(lot, uid) or (machineTF(machine.tree) > 0 and (not used[uid .. "/Power"] or not used[uid .. "/Net"]))) then
+				local server = machine.model:GetAttribute("PartId") == "NodeN4"
+				if not server and machine.model:GetAttribute("State") == "Loose" and (danglingNet(lot, uid) or (machineTF(machine.tree) > 0 and (not used[uid .. "/Power"] or not used[uid .. "/Net"]))) then
 					unplugged = true
 				end
 			end
@@ -3604,6 +3941,32 @@ local function stepRig()
 				rig.planText = "Next: " .. describePlan(next)
 			elseif #machines(lot) > 0 then
 				rig.planText = "Your PCs have the best parts the room and power can take here"
+			end
+		end
+
+		-- 2b. Another server node in the rack (worth ~15 floor PCs).
+		if STATE.autoBuild == true then
+			local plan, planWhy = nodePlan(lot, room)
+			if plan and cash >= plan.cost then
+				build.planText = string.format("Now: building another server node (+%d TF, $%s)", plan.tf, shortNumber(plan.cost))
+				build.busy = true
+				local done, why = buildNode(lot, plan)
+				build.busy = false
+				if done then
+					build.built += 1
+					build.lastText = string.format("Built a server node (+%d TF)", plan.tf)
+					notify("New server node", string.format("+%d TF", plan.tf))
+					noteActivity(build.lastText)
+				else
+					build.lastText = "Server build stopped: " .. tostring(why)
+					rig.nextAt = os.clock() + 60
+				end
+				return
+			elseif plan then
+				build.planText = string.format("Next: a server node (+%d TF) for $%s", plan.tf, shortNumber(plan.cost))
+				build.serverNext = true
+			elseif planWhy then
+				build.serverWhy = planWhy
 			end
 		end
 
@@ -5439,7 +5802,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.15"
+STATE.version = "1.3.16"
 
 if running() then
 	elevate()
