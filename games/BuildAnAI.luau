@@ -1044,26 +1044,33 @@ local function teleportNear(target, gap, facing)
 	overlap.FilterType = Enum.RaycastFilterType.Exclude
 	overlap.FilterDescendantsInstances = skip
 	overlap.RespectCanCollide = true
-	-- The floor you can stand on and still reach it. A ray that starts under
-	-- the warehouse floor misses it, and one from the sky hits the pod roof.
+	-- Stand where your hands can actually reach it. The pod roof is only a
+	-- few studs above a rack, so "any floor within 8 studs" puts you on the
+	-- roof and every plug says too far away. Pick the surface where your
+	-- feet leave you closest to the target.
+	local hip = humanoid.HipHeight + root.Size.Y / 2
 	local under
-	local originY = target.Y + 16
-	for _ = 1, 5 do
-		local hit = Workspace:Raycast(Vector3.new(target.X, originY, target.Z), Vector3.new(0, -28, 0), params)
+	local bestGap = 9
+	local originY = math.max(target.Y, root.Position.Y) + 30
+	for _ = 1, 6 do
+		local hit = Workspace:Raycast(Vector3.new(target.X, originY, target.Z), Vector3.new(0, -50, 0), params)
 		if not hit or hit.Normal.Y < 0.7 then
 			break
 		end
-		if hit.Position.Y <= target.Y + 8 then
+		local gap = math.abs(hit.Position.Y + hip - target.Y)
+		if gap < bestGap then
 			under = hit
-			break
+			bestGap = gap
 		end
 		originY = hit.Position.Y - 0.5
+		if originY < target.Y - 20 then
+			break
+		end
 	end
 	if not under then
 		return false
 	end
 	local floorY = under.Position.Y
-	local hip = humanoid.HipHeight + root.Size.Y / 2
 	local flatTarget = Vector3.new(target.X, 0, target.Z)
 	local me = Vector3.new(root.Position.X, 0, root.Position.Z)
 	local toMe = (me - flatTarget).Magnitude > 0.1 and (me - flatTarget).Unit or Vector3.new(1, 0, 0)
@@ -3228,17 +3235,19 @@ local function followGoal(lot, cash)
 		local used = usedPorts(lot)
 		local pluggedPort = (a:GetAttribute("State") == "Plugged" and a:GetAttribute("Port")) or (b:GetAttribute("State") == "Plugged" and b:GetAttribute("Port"))
 		local rackUid = type(pluggedPort) == "string" and string.match(pluggedPort, "^([^/]+)/")
+		local need = portType == "Power" and "Power" or "Net"
 		local rack, node
 		for _, item in ipairs(lot.Objects:GetChildren()) do
-			if item:GetAttribute("Kind") == "Rack" and (not rackUid or item:GetAttribute("Uid") == rackUid or item.Name == rackUid) then
-				rack = item
-			end
-		end
-		local need = portType == "Power" and "Power" or "Net"
-		if rack then
-			for _, item in ipairs(lot.Objects:GetChildren()) do
-				if item:GetAttribute("On") == rack:GetAttribute("Uid") and item:GetAttribute("Rail") ~= nil and not used[item:GetAttribute("Uid") .. "/" .. need] then
-					node = item
+			if item:GetAttribute("Rail") ~= nil and not used[tostring(item:GetAttribute("Uid")) .. "/" .. need] then
+				local hostUid = item:GetAttribute("On")
+				for _, host in ipairs(lot.Objects:GetChildren()) do
+					if host:GetAttribute("Kind") == "Rack" and (host:GetAttribute("Uid") == hostUid or host.Name == hostUid) then
+						if not rackUid or host:GetAttribute("Uid") == rackUid or host.Name == rackUid then
+							rack, node = host, item
+						end
+					end
+				end
+				if node then
 					break
 				end
 			end
@@ -7192,7 +7201,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.25"
+STATE.version = "1.3.26"
 
 if running() then
 	elevate()
