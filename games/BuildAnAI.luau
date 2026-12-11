@@ -1585,7 +1585,7 @@ end
 -- when its circuit draws too much. So the hub only adds a PC or a part when
 -- the room can stay cool and a socket's breaker has the watts to spare.
 local Core = {}
-for _, name in ipairs({ "Heat", "Premises", "Moving", "Power" }) do
+for _, name in ipairs({ "Heat", "Premises", "Moving", "Power", "Contractor" }) do
 	local ok, mod = pcall(function()
 		return require(ReplicatedStorage.Balancing.Core[name])
 	end)
@@ -2726,6 +2726,69 @@ local goalOrderedAt = {}
 local function followGoal(lot, cash)
 	local step = LocalPlayer:GetAttribute("GuideStep")
 	local arg = LocalPlayer:GetAttribute("GuideArg")
+	-- "Open Browser, then Electrician" is a Brightwire job (the liquid loop,
+	-- a roof chiller, a pod). The browser is only the menu. The remote is
+	-- ContractorIntent Order.
+	local jobs = Core.Contractor and Core.Contractor.Jobs
+	local job = type(arg) == "string" and type(jobs) == "table" and jobs[arg] or nil
+	if job and step ~= "GoalOrder" and step ~= "GoalRackBuild" and step ~= "Order" and step ~= "OrderGpu" then
+		local function crewDone(id)
+			local raw = LocalPlayer:GetAttribute("ContractorOwned")
+			if type(raw) == "string" then
+				for piece in string.gmatch(raw, "[^,]+") do
+					if piece == id then
+						return true
+					end
+				end
+			end
+			local saved = data()
+			local owned = saved and saved.Premises and saved.Premises.Upgrades
+			if type(owned) == "table" then
+				for _, item in pairs(owned) do
+					if item == id then
+						return true
+					end
+				end
+			end
+			return false
+		end
+		local active = LocalPlayer:GetAttribute("ContractorJob")
+		local needs
+		for _, earlier in ipairs(type(job.Requires) == "table" and job.Requires or {}) do
+			if not crewDone(earlier) then
+				needs = earlier
+			end
+		end
+		local price = tonumber(job.Price) or 0
+		local name = job.Name or arg
+		if type(active) == "string" and active ~= "" then
+			if active == arg then
+				move.planText = "Next goal: Brightwire is on the " .. name
+				build.planText = move.planText
+			end
+		elseif crewDone(arg) or (job.Premises and tierName(data(), lot) ~= job.Premises) then
+			-- Already in, or this building can't take it.
+		elseif needs then
+			local earlier = jobs[needs]
+			move.planText = "Next goal: " .. name .. " needs " .. (earlier and earlier.Name or needs) .. " first"
+			build.planText = move.planText
+		elseif cash < price then
+			move.planText = string.format("Next goal: %s, saving ($%s of $%s)", name, shortNumber(cash), shortNumber(price))
+			build.planText = move.planText
+		elseif os.clock() - (goalOrderedAt[arg] or -math.huge) > 45 then
+			move.planText = "Next goal: hiring " .. name
+			build.planText = move.planText
+			local ok, reply, why = invoke("ContractorIntent", "Order", arg)
+			goalOrderedAt[arg] = os.clock()
+			if ok == true then
+				move.lastText = "Hired Brightwire: " .. name
+				noteActivity(move.lastText)
+				notify("Electrician", name .. " is on the way")
+			else
+				move.lastText = "Electrician: " .. tostring(why or reply)
+			end
+		end
+	end
 	if step == "GoalRackUplink" then
 		move.planText = "Next goal: linking the rack to the router"
 		build.planText = move.planText
@@ -3226,8 +3289,8 @@ local function followGoal(lot, cash)
 		step = "GoalOrder"
 	end
 	if step ~= "GoalOrder" or type(arg) ~= "string" or arg == "" then
-		-- A menu goal ("Open Browser, then Electrician") has no remote the hub
-		-- can fire. Standing on that line was freezing the racks.
+		-- Electrician jobs are hired above. Anything left has no remote, and
+		-- standing on that line was freezing the racks.
 		return false
 	end
 	local name = partName(arg)
@@ -6959,7 +7022,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.21"
+STATE.version = "1.3.22"
 
 if running() then
 	elevate()
