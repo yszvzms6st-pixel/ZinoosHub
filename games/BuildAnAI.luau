@@ -1044,8 +1044,21 @@ local function teleportNear(target, gap, facing)
 	overlap.FilterType = Enum.RaycastFilterType.Exclude
 	overlap.FilterDescendantsInstances = skip
 	overlap.RespectCanCollide = true
-	-- The floor under the target.
-	local under = Workspace:Raycast(target + Vector3.new(0, 1, 0), Vector3.new(0, -12, 0), params)
+	-- The floor you can stand on and still reach it. A ray that starts under
+	-- the warehouse floor misses it, and one from the sky hits the pod roof.
+	local under
+	local originY = target.Y + 16
+	for _ = 1, 5 do
+		local hit = Workspace:Raycast(Vector3.new(target.X, originY, target.Z), Vector3.new(0, -28, 0), params)
+		if not hit or hit.Normal.Y < 0.7 then
+			break
+		end
+		if hit.Position.Y <= target.Y + 8 then
+			under = hit
+			break
+		end
+		originY = hit.Position.Y - 0.5
+	end
 	if not under then
 		return false
 	end
@@ -1072,7 +1085,11 @@ local function teleportNear(target, gap, facing)
 				if #body == 0 and not wall then
 					-- Keep the way you're looking. This game is first person, so
 					-- turning the body to face the target yanks the camera.
-					character:PivotTo(CFrame.new(stand) * (root.CFrame - root.CFrame.Position))
+					local standFrame = CFrame.new(stand) * (root.CFrame - root.CFrame.Position)
+					character:PivotTo(standFrame)
+					if (root.Position - stand).Magnitude > 2 then
+						root.CFrame = standFrame
+					end
 					root.AssemblyLinearVelocity = Vector3.zero
 					humanoid:MoveTo(stand)
 					-- Give the server a moment to see you there (it checks reach).
@@ -1119,9 +1136,17 @@ local function walkNear(model, gap)
 		local up = math.abs(root.Position.Y - target.Y)
 		local kind = typeof(model) == "Instance" and (model:GetAttribute("HostKind") or model:GetAttribute("Kind")) or nil
 		local facing = kind == "Outlet" and model:GetPivot().LookVector or nil
-		-- Standing on a rack or the roof is close on the flat but too far to plug.
-		if (away <= gap + 1 and up <= 6) or teleportNear(target, gap, facing) then
+		-- Standing on the pod roof is close on the flat but too far to pick a lead up.
+		if away <= gap + 1 and up <= 8 then
 			return true
+		end
+		if teleportNear(target, gap, facing) then
+			local now = typeof(model) == "Vector3" and model or model:GetPivot().Position
+			local upNow = math.abs(root.Position.Y - now.Y)
+			local awayNow = (Vector3.new(now.X, 0, now.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
+			if awayNow <= gap + 1 and upNow <= 8 then
+				return true
+			end
 		end
 	end
 	do
@@ -1151,9 +1176,13 @@ local function walkNear(model, gap)
 		local me = Vector3.new(root.Position.X, 0, root.Position.Z)
 		local there = Vector3.new(target.X, 0, target.Z)
 		local dist = (there - me).Magnitude
-		if dist <= gap + 1 then
+		local up = math.abs(root.Position.Y - target.Y)
+		if dist <= gap + 1 and up <= 8 then
 			humanoid:MoveTo(root.Position)
 			return true
+		end
+		if dist <= gap + 1 then
+			return false
 		end
 		if dist < best - 0.5 then
 			best, bestAt = dist, os.clock()
@@ -7163,7 +7192,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.24"
+STATE.version = "1.3.25"
 
 if running() then
 	elevate()
