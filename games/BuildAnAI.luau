@@ -4639,22 +4639,30 @@ local function tidyUp(lot)
 	tidyAt = os.clock()
 	recycleBoxes(lot)
 	local binned = 0
+	-- The bin says "Not possible" for a lead. Selling the plug clears it,
+	-- including one still stuck in the wall after its PC was sold.
+	local spareLead = { PowerLead = true, PowerLeadLong = true, NetLead = true, NetLeadLong = true }
 	for _, cable in ipairs(lot.Cables:GetChildren()) do
 		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
 		local id = cable:GetAttribute("CableId")
-		local spare = a and b and cable:GetAttribute("Fixed") ~= true and a:GetAttribute("State") == "Loose" and b:GetAttribute("State") == "Loose"
-		if spare and (id == "PowerLead" or id == "PowerLeadLong" or id == "NetLead" or id == "NetLeadLong") and running() then
-			emptyHands(lot)
-			walkNear(a, 3)
-			invoke("PowerIntent", "Take", a:GetAttribute("Uid"))
-			task.wait(0.3)
-			walkNear(bin, 5)
-			invoke("PowerIntent", "Recycle", a:GetAttribute("Uid"))
-			task.wait(0.5)
+		local dangling = a and b and (a:GetAttribute("State") ~= "Plugged" or b:GetAttribute("State") ~= "Plugged")
+		if dangling and spareLead[id] and cable:GetAttribute("Fixed") ~= true and running() then
+			for _, plug in ipairs({ a, b }) do
+				if plug:GetAttribute("State") == "Plugged" then
+					walkNear(plug, 4)
+					invoke("PowerIntent", "Unplug", plug:GetAttribute("Uid"))
+					task.wait(0.3)
+				end
+			end
+			local plug = a:GetAttribute("State") ~= "Held" and a or b
+			walkNear(plug, 4)
+			local _, value = invoke("ShopIntent", "Sell", plug:GetAttribute("Uid"))
+			task.wait(0.4)
 			if cable.Parent then
 				emptyHands(lot)
 			else
 				binned += 1
+				rig.sold += tonumber(value) or 0
 			end
 		end
 	end
@@ -4670,6 +4678,11 @@ local function tidyUp(lot)
 			invoke("PartIntent", "Recycle", item:GetAttribute("Uid"))
 			task.wait(0.5)
 			if item.Parent then
+				walkNear(item, 4)
+				invoke("ShopIntent", "Sell", item:GetAttribute("Uid"))
+				task.wait(0.4)
+			end
+			if item.Parent then
 				emptyHands(lot)
 			else
 				binned += 1
@@ -4677,7 +4690,7 @@ local function tidyUp(lot)
 		end
 	end
 	if binned > 0 then
-		build.lastText = string.format("Tidied up: %d spare lead%s and scrap in the bin", binned, binned == 1 and "" or "s")
+		build.lastText = string.format("Tidied up %d spare lead%s", binned, binned == 1 and "" or "s")
 		noteActivity(build.lastText)
 	end
 	return binned > 0
@@ -6854,7 +6867,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.18"
+STATE.version = "1.3.19"
 
 if running() then
 	elevate()
