@@ -282,10 +282,33 @@ local function invoke(name, ...)
 	end
 	local result = table.pack(pcall(remote.InvokeServer, remote, ...))
 	elevate()
+	-- After a short teleport the server can keep seeing you at the old spot until
+	-- you take a real step: step to one side, then the other.
+	for try = 1, 2 do
+		if result[1] and result[3] == "TooFar" and STATE.fastMoves == true then
+			local character = LocalPlayer.Character
+			local root = character and character:FindFirstChild("HumanoidRootPart")
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			if root and humanoid then
+				humanoid:MoveTo(root.Position + Vector3.new(try == 1 and 1.2 or -1.5, 0, 0))
+			end
+			task.wait(0.35)
+			result = table.pack(pcall(remote.InvokeServer, remote, ...))
+			elevate()
+		end
+	end
 	if not result[1] then
 		return false, tostring(result[2])
 	end
 	return result[2], result[3], result[4]
+end
+
+-- Waits until something has happened, instead of a fixed pause every time.
+function STATE.settle(done, seconds)
+	local started = os.clock()
+	while not done() and os.clock() - started < seconds do
+		task.wait()
+	end
 end
 
 local Balancing = {}
@@ -1107,7 +1130,7 @@ local function teleportNear(target, gap, facing)
 					root.AssemblyLinearVelocity = Vector3.zero
 					humanoid:MoveTo(stand)
 					-- Give the server a moment to see you there (it checks reach).
-					task.wait(0.6)
+					task.wait(0.3)
 					return true
 				end
 			end
@@ -1410,14 +1433,14 @@ end
 
 -- The shop allows a handful of orders in a row, then says "Slow down".
 local lastBuy = 0
-local function buy(id)
+local function buy(id, amount)
 	for _ = 1, 6 do
-		local gap = 1.2 - (os.clock() - lastBuy)
+		local gap = 0.7 - (os.clock() - lastBuy)
 		if gap > 0 then
 			task.wait(gap)
 		end
 		lastBuy = os.clock()
-		local ok, reply, why = invoke("ShopIntent", "Buy", id, 1, LocalPlayer.UserId)
+		local ok, reply, why = invoke("ShopIntent", "Buy", id, amount or 1, LocalPlayer.UserId)
 		if ok == true then
 			return true
 		end
@@ -1490,25 +1513,60 @@ local function recycleBoxes(lot)
 	if not bin then
 		return
 	end
-	for _, item in ipairs(lot.Objects:GetChildren()) do
-		local uid = item:GetAttribute("Uid")
-		local covered = false
-		for _, other in ipairs(lot.Objects:GetChildren()) do
-			if other:GetAttribute("On") == uid then
-				covered = true
+	-- They get stacked: each round takes the top ones.
+	for _ = 1, 4 do
+		local covered = {}
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			local on = item:GetAttribute("On")
+			if on then
+				covered[on] = true
 			end
 		end
-		if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") == true and not covered and running() then
-			walkNear(item, 3)
-			invoke("PartIntent", "Take", uid)
-			task.wait(0.4)
-			-- Not too close: walking right up to the bin climbs onto it.
-			walkNear(bin, 5)
-			invoke("PartIntent", "Recycle", uid)
-			task.wait(0.5)
-			if item.Parent then
-				emptyHands(lot)
+		local rest, binned = false, 0
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			local uid = item:GetAttribute("Uid")
+			local leads = item:GetAttribute("PartId") == "Box_LeadBox" and (tonumber(item:GetAttribute("Count")) or 0) > 0
+			if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") == true and not leads and running() then
+				if covered[uid] then
+					rest = true
+				else
+					walkNear(item, 3)
+					-- A pallet is too heavy to carry until it's broken into boards.
+					if item:GetAttribute("PartId") == "Box_Pallet" then
+						local boards
+						local watch = lot.Objects.ChildAdded:Connect(function(new)
+							boards = boards or new
+						end)
+						invoke("PartIntent", "Flatten", uid)
+						STATE.settle(function()
+							return boards ~= nil and boards:GetAttribute("PartId") == "Box_PalletFlat"
+						end, 1)
+						watch:Disconnect()
+						item = boards and boards:GetAttribute("PartId") == "Box_PalletFlat" and boards or nil
+						uid = item and item:GetAttribute("Uid")
+					end
+					if item then
+						invoke("PartIntent", "Take", uid)
+						STATE.settle(function()
+							return item:GetAttribute("State") == "Held"
+						end, 0.4)
+						-- Not too close: walking right up to the bin climbs onto it.
+						walkNear(bin, 5)
+						invoke("PartIntent", "Recycle", uid)
+						STATE.settle(function()
+							return item.Parent == nil
+						end, 0.5)
+						if item.Parent then
+							emptyHands(lot)
+						else
+							binned += 1
+						end
+					end
+				end
 			end
+		end
+		if not rest or binned == 0 or not running() then
+			break
 		end
 	end
 end
@@ -1519,7 +1577,9 @@ local function powerOn(machine)
 		-- The button only works from close up ("Too far away").
 		walkNear(case, 4)
 		invoke("PartIntent", "Power", case:GetAttribute("Uid"))
-		task.wait(1)
+		STATE.settle(function()
+			return case:GetAttribute("Running") == true
+		end, 1.2)
 	end
 end
 
@@ -2104,6 +2164,31 @@ end
 -- for it, a board with room for a second card later (Auto Upgrade Rig fills
 -- it when the room and breaker allow), and the cheapest of everything else.
 local build = { busy = false, built = 0, spent = 0, lastText = "", planText = "", full = false }
+-- How many of something the van is bringing.
+function build.pending(id)
+	local d = data()
+	local count = 0
+	for _, order in pairs(d and d.Economy and type(d.Economy.Orders) == "table" and d.Economy.Orders or {}) do
+		if type(order) == "table" and order.Id == id then
+			count += tonumber(order.Count) or 1
+		end
+	end
+	return count
+end
+
+-- A box of leads with some left in it, and how many there are in all the boxes.
+function build.leadBox(lot, id)
+	local best, count = nil, 0
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		local left = tonumber(item:GetAttribute("Count")) or 0
+		if item:GetAttribute("PartId") == "Box_LeadBox" and item:GetAttribute("Contains") == id and left > 0 then
+			best = best or item
+			count += left
+		end
+	end
+	return best, count
+end
+
 -- A server chassis (air or liquid cooled), not a floor PC.
 function build.isServer(model)
 	local def = partById[model:GetAttribute("PartId")]
@@ -3765,15 +3850,39 @@ local function getPatch(lot, id, counter)
 				return cable
 			end
 		end
+		-- Bought in bulk they come in one box: lift one out.
+		local box = build.leadBox(lot, id)
+		if box then
+			emptyHands(lot)
+			walkNear(box, 4)
+			invoke("PowerIntent", "TakeFrom", box:GetAttribute("Uid"))
+			local taken
+			STATE.settle(function()
+				for _, cable in ipairs(lot.Cables:GetChildren()) do
+					if cable:GetAttribute("CableId") == id then
+						for _, name in ipairs({ "EndA", "EndB" }) do
+							local plug = cable:FindFirstChild(name)
+							if plug and plug:GetAttribute("State") == "Held" and plug:GetAttribute("Holder") == LocalPlayer.UserId then
+								taken = cable
+							end
+						end
+					end
+				end
+				return taken ~= nil
+			end, 0.8)
+			return taken
+		end
 		return nil
 	end
 	local cable = find()
 	if cable then
 		return cable
 	end
-	local ok, why = buy(id)
-	if not ok then
-		return nil, "Couldn't buy a patch lead: " .. tostring(why)
+	if build.pending(id) == 0 then
+		local ok, why = buy(id)
+		if not ok then
+			return nil, "Couldn't buy a patch lead: " .. tostring(why)
+		end
 	end
 	local started = os.clock()
 	while os.clock() - started < 150 and running() do
@@ -3782,12 +3891,17 @@ local function getPatch(lot, id, counter)
 			return cable
 		end
 		counter.lastText = "Waiting for the patch lead"
-		task.wait(1)
+		task.wait(0.2)
 	end
 	return nil, "The patch lead didn't arrive"
 end
 
 local function plugEnd(lot, plug, host, port)
+	local function is(state)
+		STATE.settle(function()
+			return plug:GetAttribute("State") == state
+		end, 0.4)
+	end
 	if plug:GetAttribute("State") == "Plugged" then
 		return true
 	end
@@ -3796,25 +3910,37 @@ local function plugEnd(lot, plug, host, port)
 		emptyHands(lot)
 		walkNear(plug, 4)
 		invoke("PowerIntent", "Take", plug:GetAttribute("Uid"))
-		task.wait(0.4)
+		is("Held")
 	end
 	if plug:GetAttribute("State") ~= "Held" then
 		-- A lead that fell under a rack: stand just in front of it.
 		local at = plug:GetPivot().Position
 		walkNear(Vector3.new(at.X, at.Y, at.Z + 3), 1.5)
 		invoke("PowerIntent", "Take", plug:GetAttribute("Uid"))
-		task.wait(0.4)
+		is("Held")
 	end
 	if plug:GetAttribute("State") ~= "Held" then
 		return false, "couldn't pick the lead up"
 	end
 	walkNear(host, 4)
 	local _, code, why = invoke("PowerIntent", "Plug", plug:GetAttribute("Uid"), host, port)
-	task.wait(0.4)
+	is("Plugged")
 	if plug:GetAttribute("State") ~= "Plugged" and string.find(string.lower(tostring(why or code)), "far", 1, true) then
 		walkNear(host, 2)
 		_, code, why = invoke("PowerIntent", "Plug", plug:GetAttribute("Uid"), host, port)
-		task.wait(0.4)
+		is("Plugged")
+	end
+	-- The game hands you the lead's other end: let that land before using it.
+	local lead = plug.Parent
+	if plug:GetAttribute("State") == "Plugged" and lead then
+		for _, name in ipairs({ "EndA", "EndB" }) do
+			local other = lead:FindFirstChild(name)
+			if other and other ~= plug and other:GetAttribute("State") ~= "Plugged" then
+				STATE.settle(function()
+					return other:GetAttribute("State") == "Held"
+				end, 0.35)
+			end
+		end
 	end
 	return plug:GetAttribute("State") == "Plugged", tostring(why or code)
 end
@@ -3932,10 +4058,12 @@ local function nodePlan(lot, room)
 end
 
 local function buildNode(lot, plan)
-	build.lastText = "Tidying up the empty boxes"
 	emptyHands(lot)
-	recycleBoxes(lot)
-	build.lastText = "Buying the server parts"
+	if next(plan.wanted) then
+		build.lastText = "Tidying up the empty boxes"
+		recycleBoxes(lot)
+		build.lastText = "Buying the server parts"
+	end
 	local bought, why = buyMissing(lot, plan.wanted, build)
 	if not bought then
 		return false, why
@@ -4006,14 +4134,18 @@ local function buildNode(lot, plan)
 			emptyHands(lot)
 			walkNear(node, 4)
 			invoke("PartIntent", "Take", uid)
-			task.wait(0.5)
+			STATE.settle(function()
+				return node:GetAttribute("State") == "Held"
+			end, 0.5)
 		end
 		if node:GetAttribute("State") ~= "Held" then
 			return false, "Couldn't pick the server up"
 		end
 		walkNear(plan.rack, 4)
 		local _, code, err = invoke("PartIntent", "Rack", uid, plan.rack:GetAttribute("Uid"), rail)
-		task.wait(0.8)
+		STATE.settle(function()
+			return node:GetAttribute("Rail") ~= nil and node:GetAttribute("State") ~= "Held"
+		end, 0.8)
 		if node:GetAttribute("Rail") == nil then
 			emptyHands(lot)
 			return false, "Couldn't slide it into the rack: " .. tostring(err or code)
@@ -4067,7 +4199,9 @@ local function buildNode(lot, plan)
 	end
 	emptyHands(lot)
 	powerOn(machine)
-	recycleBoxes(lot)
+	if next(plan.wanted) then
+		recycleBoxes(lot)
+	end
 	return node:GetAttribute("Running") == true, "It didn't switch on"
 end
 
@@ -4085,7 +4219,7 @@ local function waitFor(find, seconds, counter, text)
 			return found
 		end
 		counter.lastText = text
-		task.wait(1)
+		task.wait(0.2)
 	end
 	return nil
 end
@@ -4504,7 +4638,6 @@ local function setUpRack(lot, d, counter, kind)
 			emptyHands(lot)
 			walkNear(crate, 4)
 			invoke("PartIntent", "OpenBox", crate:GetAttribute("Uid"))
-			task.wait(1.2)
 		end
 		rack = waitFor(function()
 			return looseRack(lot)
@@ -4531,14 +4664,23 @@ local function setUpRack(lot, d, counter, kind)
 		emptyHands(lot)
 		walkNear(rack, 5)
 		invoke("PartIntent", "Take", uid)
-		task.wait(0.5)
+		STATE.settle(function()
+			return rack:GetAttribute("State") == "Held"
+		end, 0.5)
 		if rack:GetAttribute("State") ~= "Held" then
 			return false, "Couldn't take hold of the rack"
 		end
 		local spot = rackSpot(lot, mark)
-		walkNear(spot.Position + spot.LookVector * 5, 1)
-		local _, code, why = invoke("PartIntent", "PutDown", uid, spot)
-		task.wait(1)
+		local code, why
+		for _, gap in ipairs({ 5, 4, 6.5 }) do
+			if rack:GetAttribute("Bolted") ~= true and rack:GetAttribute("State") == "Held" then
+				walkNear(spot.Position + spot.LookVector * gap, 1)
+				_, code, why = invoke("PartIntent", "PutDown", uid, spot)
+				STATE.settle(function()
+					return rack:GetAttribute("Bolted") == true
+				end, 1)
+			end
+		end
 		if rack:GetAttribute("Bolted") ~= true then
 			emptyHands(lot)
 			return false, "The rack didn't bolt in: " .. tostring(why or code)
@@ -4565,7 +4707,8 @@ local function setUpRack(lot, d, counter, kind)
 				local ea, eb = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
 				for _, plug in ipairs({ ea, eb }) do
 					local port = plug and plug:GetAttribute("Port")
-					if type(port) == "string" and string.find(port, uid .. "/Pdu/PduIn", 1, true) then
+					-- Or a cut-off build left it in the feed with the rack end loose.
+					if type(port) == "string" and (string.find(port, uid .. "/Pdu/PduIn", 1, true) or string.find(port, feed.Name .. "/", 1, true)) then
 						cord = cable
 					end
 				end
@@ -4590,7 +4733,9 @@ local function setUpRack(lot, d, counter, kind)
 		if not okA or not okB then
 			return false, "The rack cord didn't fit: " .. tostring(okA and whyB or whyA)
 		end
-		task.wait(1)
+		STATE.settle(function()
+			return rack:GetAttribute("PduLive") == true
+		end, 1.5)
 	end
 	if rack:GetAttribute("Uplinked") ~= true then
 		local host, port = uplinkTarget(lot, d, rack)
@@ -4682,7 +4827,10 @@ local function setUpRack(lot, d, counter, kind)
 				emptyHands(lot)
 			end
 			if not lead then
-				local bought, buyWhy = buy("NetLeadLong")
+				local bought, buyWhy = true, nil
+				if build.pending("NetLeadLong") == 0 then
+					bought, buyWhy = buy("NetLeadLong")
+				end
 				if not bought then
 					return false, "Couldn't buy a lead: " .. tostring(buyWhy)
 				end
@@ -4708,7 +4856,9 @@ local function setUpRack(lot, d, counter, kind)
 		if not okA or not okB then
 			return false, "The rack's network lead didn't fit: " .. tostring(okA and whyB or whyA)
 		end
-		task.wait(1)
+		STATE.settle(function()
+			return rack:GetAttribute("Uplinked") == true
+		end, 1.5)
 	end
 	return rackReady(rack), "The rack isn't live yet"
 end
@@ -5376,7 +5526,9 @@ do
 					if plug and plug:GetAttribute("State") == "Plugged" and running() then
 						walkNear(plug, 4)
 						invoke("PowerIntent", "Unplug", plug:GetAttribute("Uid"))
-						task.wait(0.3)
+						STATE.settle(function()
+							return plug:GetAttribute("State") ~= "Plugged"
+						end, 0.3)
 					end
 				end
 				emptyHands(lot)
@@ -5386,38 +5538,22 @@ do
 		return pulled
 	end
 
-	-- The hose, cord and leads a new rack needs, ordered with it so nothing is
-	-- waited for twice.
-	local function orderLeads(lot)
-		local free = {}
-		for _, cable in ipairs(lot.Cables:GetChildren()) do
-			local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
-			local id = cable:GetAttribute("CableId")
-			if type(id) == "string" and a and b and a:GetAttribute("State") ~= "Plugged" and b:GetAttribute("State") ~= "Plugged" then
-				free[id] = (free[id] or 0) + 1
-			end
-		end
-		for _, want in ipairs({ { "RackCord", 1 }, { "NetLeadLong", 1 }, { "CoolantHose", 1 }, { "PatchPower", 4 }, { "PatchNet", 4 } }) do
-			for _ = 1, want[2] - (free[want[1]] or 0) do
-				if not running() or not buy(want[1]) then
-					break
-				end
-			end
-		end
-	end
-
 	local function sellNode(lot, node)
 		local uid = node:GetAttribute("Uid")
 		emptyHands(lot)
 		walkNear(node, 4)
 		if node:GetAttribute("Running") == true then
 			invoke("PartIntent", "Power", uid)
-			task.wait(1)
+			STATE.settle(function()
+				return node:GetAttribute("Running") ~= true
+			end, 1)
 		end
 		unplugAll(lot, uid)
 		walkNear(node, 4)
 		local _, value, why = invoke("ShopIntent", "Sell", uid)
-		task.wait(0.5)
+		STATE.settle(function()
+			return node.Parent == nil
+		end, 0.6)
 		if node.Parent then
 			return false, "Couldn't sell the old server: " .. tostring(why or value)
 		end
@@ -5496,19 +5632,34 @@ do
 		if not okA or not okB then
 			return false, "The coolant hose didn't fit: " .. tostring(okA and whyB or whyA)
 		end
-		task.wait(1)
+		STATE.settle(function()
+			return rack:GetAttribute("CoolantLive") == true
+		end, 1.5)
 		return rack:GetAttribute("CoolantLive") == true, "The coolant isn't flowing yet"
 	end
 
 	-- A ready-built (or half-built) liquid node that isn't in a rack, or is but is off.
 	local function waitingNode(lot)
+		-- On a pallet they're stacked: only the top one comes off.
+		local covered = {}
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			local on = item:GetAttribute("On")
+			if on and item:GetAttribute("Rail") == nil then
+				covered[on] = true
+			end
+		end
+		local best
 		for _, machine in ipairs(machines(lot)) do
 			local model = machine.model
 			if model:GetAttribute("PartId") == NODE and model:GetAttribute("Running") ~= true then
-				return model
+				if model:GetAttribute("Rail") ~= nil then
+					return model
+				elseif not covered[model:GetAttribute("Uid")] then
+					best = best or model
+				end
 			end
 		end
-		return nil
+		return best
 	end
 
 	local function builtBoxes(lot)
@@ -5533,22 +5684,17 @@ do
 		return count
 	end
 
-	local orderedAt = -math.huge
 	local function orderNodes(lot, cash, siteLeft, want)
 		local each = nodeCost() * 1.3
-		local many = math.min(want - arrived(lot), math.floor(cash / each), math.floor(siteLeft / nodeDraw()))
-		if many <= 0 or os.clock() - orderedAt < 100 then
+		local many = math.min(want - arrived(lot) - build.pending(BUILT), math.floor(cash / each), math.floor(siteLeft / nodeDraw()), 8)
+		if many <= 0 then
 			return true
 		end
-		build.planText = string.format("Now: ordering %d ready-built liquid server%s", many, many == 1 and "" or "s")
-		for _ = 1, many do
-			local ok, why = buy(BUILT)
-			if not ok then
-				return false, "Couldn't buy a liquid server: " .. tostring(why)
-			end
-			build.spent = (build.spent or 0) + nodeCost() * 1.25
+		local ok, why = buy(BUILT, many)
+		if not ok then
+			return false, "Couldn't buy a liquid server: " .. tostring(why)
 		end
-		orderedAt = os.clock()
+		build.spent = (build.spent or 0) + nodeCost() * 1.25 * many
 		return true
 	end
 
@@ -5587,10 +5733,110 @@ do
 		return sold > 0
 	end
 
+	local failed = 0
 	local function stop(text, seconds)
 		build.lastText = text
-		liquid.waitUntil = os.clock() + (seconds or 30)
+		failed += 1
+		liquid.waitUntil = os.clock() + (seconds or math.min(4 * failed, 60))
 		return true
+	end
+
+	-- Works out what the racks still to come need and keeps about two racks' worth
+	-- on the floor or in the van, so building never stands around for a delivery.
+	local supply = { till = 0, running = false }
+	local function restock()
+		local d, lot = data(), myLot()
+		if not d or not lot or not lot:FindFirstChild("Building") then
+			return
+		end
+		local cash = tonumber(d.Economy and d.Economy.Cash) or 0
+		local rackCost = (priceOf(RACK) + nodeCost() * 4) * 1.3
+		-- Only with money to spare: otherwise racks are bought one at a time.
+		if not handBuilt(d) or cash < rackCost * 3 then
+			return
+		end
+		local crates, openRails, bays = 0, 0, 0
+		local ctaps = lot.Building:FindFirstChild("CTaps")
+		local full = {}
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			if item:GetAttribute("Kind") == "Rack" and item:GetAttribute("PartId") == RACK then
+				if item:GetAttribute("Bolted") == true then
+					full[tostring(item:GetAttribute("Bay"))] = true
+					for _, node in ipairs(lot.Objects:GetChildren()) do
+						if node:GetAttribute("PartId") == NODE and node:GetAttribute("Rail") ~= nil and node:GetAttribute("On") == item:GetAttribute("Uid") then
+							openRails -= 1
+						end
+					end
+					openRails += 4
+				else
+					crates += 1
+				end
+			elseif item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") ~= true and item:GetAttribute("Contains") == RACK then
+				crates += 1
+			end
+		end
+		for _, tap in ipairs(ctaps and ctaps:GetChildren() or {}) do
+			if tap:GetAttribute("Live") == true and not full[tostring(tap:GetAttribute("Bay"))] then
+				bays += 1
+			end
+		end
+		local panel = lot.Building:FindFirstChild("Panel")
+		local siteLeft = breakerCapacity(lot, 1) - (panel and tonumber(panel:GetAttribute("Breaker1Watts")) or 0)
+		if siteLeft < nodeDraw() * 8 then
+			return
+		end
+		local ahead = math.min(2, bays)
+		if crates + build.pending(RACK) < ahead then
+			if buy(RACK) then
+				build.spent = (build.spent or 0) + priceOf(RACK)
+			end
+		end
+		local want = openRails + ahead * 4
+		if want - arrived(lot) - build.pending(BUILT) >= math.min(4, want) then
+			orderNodes(lot, cash, siteLeft, math.min(want, 12))
+		end
+		local free = {}
+		for _, cable in ipairs(lot.Cables:GetChildren()) do
+			local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+			local id = cable:GetAttribute("CableId")
+			if type(id) == "string" and a and b and a:GetAttribute("State") ~= "Plugged" and b:GetAttribute("State") ~= "Plugged" then
+				free[id] = (free[id] or 0) + 1
+			end
+		end
+		-- Patch leads come 24 to a box, which is one order instead of 24 of them.
+		local toCome = openRails + bays * 4
+		for _, id in ipairs({ "PatchPower", "PatchNet" }) do
+			local _, boxed = build.leadBox(lot, id)
+			local have = (free[id] or 0) + boxed + build.pending(id)
+			if have < math.min(toCome, 12) and not buy(id, math.min(toCome - have, 24)) then
+				return
+			end
+		end
+		for _, id in ipairs({ "NetLeadLong", "CoolantHose", "RackCord" }) do
+			for _ = 1, ahead - (free[id] or 0) - build.pending(id) do
+				if not running() or not buy(id) then
+					return
+				end
+			end
+		end
+	end
+
+	local function keepStocked()
+		supply.till = os.clock() + 90
+		if supply.running then
+			return
+		end
+		supply.running = true
+		task.spawn(function()
+			while running() and STATE.autoBuild == true and os.clock() < supply.till do
+				local ok, err = pcall(restock)
+				if not ok then
+					STATE.lastError = tostring(err)
+				end
+				task.wait(2)
+			end
+			supply.running = false
+		end)
 	end
 
 	-- A place for one more liquid node: a hosed liquid rack with a free rail and
@@ -5617,6 +5863,23 @@ do
 		bookCrew(lot, d, cash)
 		if not crewOwns(d, "Loop1") then
 			return false
+		end
+		keepStocked()
+		-- Empty pallets and flat boxes pile up where the van unloads, and then
+		-- nothing more can land.
+		local rubbish, blocked = 0, false
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") == true and (item:GetAttribute("Flat") == true or item:GetAttribute("Items") == 0) then
+				rubbish += 1
+			end
+		end
+		for _, order in pairs(type(d.Economy.Orders) == "table" and d.Economy.Orders or {}) do
+			blocked = blocked or type(order) == "table" and order.Wait == "Floor"
+		end
+		if rubbish >= 4 or rubbish > 0 and blocked then
+			build.planText = "Now: clearing the empty pallets and boxes"
+			emptyHands(lot)
+			recycleBoxes(lot)
 		end
 		local racks = boltedRacks(lot)
 		-- 1. A liquid rack with no hose.
@@ -5645,6 +5908,11 @@ do
 			end
 		end
 		if half and (half:GetAttribute("Bolted") == true or freeBay(lot, true)) then
+			-- Empty crates, pallets and boxes from the last one.
+			if half:GetAttribute("Kind") == "Box" then
+				emptyHands(lot)
+				recycleBoxes(lot)
+			end
 			build.planText = "Now: setting up a liquid rack"
 			local ok, why = setUpRack(lot, d, build, RACK)
 			if not ok then
@@ -5740,6 +6008,7 @@ do
 				return stop("Liquid server stopped: " .. tostring(why))
 			end
 			build.built += 1
+			failed = 0
 			build.lastText = "Liquid server running in rack " .. tostring(rack:GetAttribute("Bay")) .. " (+12,800 TF)"
 			notify("Liquid server", "+12,800 TF")
 			noteActivity(build.lastText)
@@ -5769,10 +6038,12 @@ do
 			if handBuilt(d) and cash >= (priceOf(RACK) + cost * 4) * 1.3 then
 				orderNodes(lot, cash, siteLeft, 4)
 			end
-			if not half then
-				orderLeads(lot)
-			end
 			build.planText = "Now: setting up a liquid rack"
+			if build.pending(RACK) > 0 then
+				waitFor(function()
+					return crateOf(lot, RACK) or looseRack(lot)
+				end, 90, build, "Waiting for the rack")
+			end
 			local ok, why = setUpRack(lot, d, build, RACK)
 			if not ok then
 				return stop(why and "Liquid rack stopped: " .. tostring(why) or "Waiting for the liquid rack")
@@ -5800,6 +6071,16 @@ do
 			end
 		end
 		-- 7. Every bay that can be liquid is: spare leads and empty boxes go.
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			if item:GetAttribute("PartId") == "Box_LeadBox" and item:GetAttribute("State") == "Loose" and running() then
+				emptyHands(lot)
+				walkNear(item, 4)
+				invoke("ShopIntent", "Sell", item:GetAttribute("Uid"))
+				STATE.settle(function()
+					return item.Parent == nil
+				end, 0.6)
+			end
+		end
 		return tidyUp(lot)
 	end
 end
@@ -6010,7 +6291,13 @@ local function stepRig()
 		-- Liquid servers first: each is worth eight air-cooled ones.
 		if STATE.autoBuild == true then
 			build.busy = true
-			local did = build.liquid.step(lot, d, cash)
+			-- Straight on to the next job, without going round the whole loop each time.
+			local did, started = false, os.clock()
+			repeat
+				local again = build.liquid.step(lot, data() or d, cash)
+				did = did or again
+				cash = tonumber(d.Economy and d.Economy.Cash) or cash
+			until not again or STATE.autoBuild ~= true or not running() or os.clock() - started > 60 or os.clock() < build.liquid.waitUntil
 			build.busy = false
 			if did then
 				rig.nextAt = math.max(os.clock() + 1, build.liquid.waitUntil or 0)
@@ -7993,7 +8280,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.29"
+STATE.version = "1.3.30"
 
 if running() then
 	elevate()
