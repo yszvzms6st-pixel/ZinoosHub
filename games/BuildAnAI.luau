@@ -339,7 +339,9 @@ local function genName(gen)
 end
 
 local function myLot()
-	local lots = Workspace:FindFirstChild("Street") and Workspace.Street:FindFirstChild("Lots")
+	-- The one you're at: your street place, or your desert hall.
+	local site = Workspace:FindFirstChild(LocalPlayer:GetAttribute("SiteLive") == "Desert" and "Desert" or "Street")
+	local lots = site and site:FindFirstChild("Lots")
 	if not lots then
 		return nil
 	end
@@ -565,6 +567,25 @@ local function stepDaily()
 		daily.claimed += 1
 		daily.lastText = "Claimed the free daily crate"
 		notify("Daily crate", "Claimed")
+		-- The screen showing what you won waits for a press on Done.
+		task.spawn(function()
+			local started = os.clock()
+			while running() and os.clock() - started < 25 do
+				local gui = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("CrateReveal")
+				local done = gui and gui:FindFirstChild("Done", true)
+				if done and done:IsA("GuiButton") and done.Visible then
+					-- Long enough to see what it was.
+					task.wait(2.5)
+					pcall(function()
+						for _, connection in ipairs(getconnections(done.Activated)) do
+							connection:Fire()
+						end
+					end)
+					return
+				end
+				task.wait(0.3)
+			end
+		end)
 	elseif type(reply) == "table" and reply.Code then
 		daily.lastText = "Daily crate: " .. tostring(reply.Code)
 	end
@@ -1398,8 +1419,8 @@ local function emptyHands(lot)
 		if item:GetAttribute("State") == "Held" and type(item:GetAttribute("Uid")) == "string" then
 			local uid = item:GetAttribute("Uid")
 			local spot = floorSpot(item)
-			if item:GetAttribute("Kind") == "Plug" then
-				-- A cord end: stand on the floor, then let go of it.
+			if item:GetAttribute("Kind") == "Plug" or item:GetAttribute("Kind") == "Mug" then
+				-- A cord end or a mug: stand on the floor, then let go of it.
 				local intent = item:GetAttribute("Intent")
 				intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent"
 				if spot then
@@ -4155,7 +4176,7 @@ local function buildNode(lot, plan)
 	for _, cable in ipairs(lot.Cables:GetChildren()) do
 		local id = cable:GetAttribute("CableId")
 		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
-		if (id == "PatchPower" or id == "PatchNet") and a and b and (a:GetAttribute("State") == "Plugged") ~= (b:GetAttribute("State") == "Plugged") then
+		if (id == "PatchPower" or id == "PatchNet" or id == "FiberLead") and a and b and (a:GetAttribute("State") == "Plugged") ~= (b:GetAttribute("State") == "Plugged") then
 			local stuck = a:GetAttribute("State") == "Plugged" and a or b
 			emptyHands(lot)
 			walkNear(stuck, 4)
@@ -4166,7 +4187,17 @@ local function buildNode(lot, plan)
 	end
 	-- Patch leads: rack power strip and switch to the node.
 	local used = usedPorts(lot)
-	for _, lead in ipairs({ { id = "PatchPower", rack = "Pdu", node = "Power" }, { id = "PatchNet", rack = "Net", node = "Net" } }) do
+	-- Next-gen servers take a fiber lead from the drop over their bay instead.
+	local links = { { id = "PatchPower", rack = "Pdu", node = "Power", host = plan.rack }, { id = "PatchNet", rack = "Net", node = "Net", host = plan.rack } }
+	if plan.fiber then
+		local drops = lot.Building:FindFirstChild("FiberDrops")
+		local drop = drops and drops:FindFirstChild("FDrop" .. tostring(plan.rack:GetAttribute("Bay")))
+		if not drop then
+			return false, "No fiber drop over the bay"
+		end
+		links[2] = { id = "FiberLead", rack = "", node = "Net", host = drop }
+	end
+	for _, lead in ipairs(links) do
 		if not used[uid .. "/" .. lead.node] then
 			build.lastText = "Plugging the server into the rack"
 			local cable, leadWhy = getPatch(lot, lead.id, build)
@@ -4177,11 +4208,11 @@ local function buildNode(lot, plan)
 			local source = a:GetAttribute("Fits") == "Sink" and b or a
 			local sink = source == a and b or a
 			local socket = node:FindFirstChild("Port_" .. lead.node, true)
-			local port = freeRackPort(plan.rack, lead.rack, socket and socket:IsA("Attachment") and socket.WorldPosition or nil)
+			local port = freeRackPort(lead.host, lead.rack, socket and socket:IsA("Attachment") and socket.WorldPosition or nil)
 			if not port then
-				return false, "No free " .. lead.rack .. " port on the rack"
+				return false, "No free " .. lead.id .. " port for the server"
 			end
-			local okA, whyA = plugEnd(lot, source, plan.rack, port)
+			local okA, whyA = plugEnd(lot, source, lead.host, port)
 			local okB, whyB = false, "rack end didn't go in"
 			if okA then
 				okB, whyB = plugEnd(lot, sink, node, lead.node)
@@ -4359,7 +4390,7 @@ local function freeBay(lot, liquid)
 	local marks = {}
 	local taps = lot.Building:FindFirstChild("Taps")
 	for _, mark in ipairs(paint and paint:GetChildren() or {}) do
-		if string.match(mark.Name, "^Bay_[A-F]%d+$") then
+		if string.match(mark.Name, "^Bay_[A-L]%d+$") then
 			table.insert(marks, mark)
 		end
 	end
@@ -5638,6 +5669,8 @@ do
 		return rack:GetAttribute("CoolantLive") == true, "The coolant isn't flowing yet"
 	end
 
+	liquid.hose, liquid.coolTap = hose, coolTap
+
 	-- A ready-built (or half-built) liquid node that isn't in a rack, or is but is off.
 	local function waitingNode(lot)
 		-- On a pallet they're stacked: only the top one comes off.
@@ -6071,6 +6104,7 @@ do
 			end
 		end
 		-- 7. Every bay that can be liquid is: spare leads and empty boxes go.
+		build.planText = "Every rack bay is full of liquid servers"
 		for _, item in ipairs(lot.Objects:GetChildren()) do
 			if item:GetAttribute("PartId") == "Box_LeadBox" and item:GetAttribute("State") == "Loose" and running() then
 				emptyHands(lot)
@@ -6083,6 +6117,644 @@ do
 		end
 		return tidyUp(lot)
 	end
+end
+
+-- The desert hall -----------------------------------------------------------------
+-- What the desert needs beyond the rack builder: a big enough building crew, coffee
+-- for the architect, the drive out, fiber for every row, one server built by hand
+-- (which unlocks technicians), then rack orders for the technicians.
+build.hall = { waitUntil = 0, away = 0, laid = 0, ordered = 0, taken = {}, idleAt = nil }
+do
+	local hall = build.hall
+	local RACK = "RackR4L"
+	local ROWS = { "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L" }
+
+	local function me(name)
+		return LocalPlayer:GetAttribute(name)
+	end
+	local function num(name)
+		return tonumber(me(name)) or 0
+	end
+	local function stop(text, seconds)
+		build.lastText = text
+		move.lastText = text
+		hall.waitUntil = os.clock() + (seconds or 30)
+		return false
+	end
+
+	-- The biggest crew whose wages still leave money coming in. A crew of 32 works
+	-- about five times as fast as a crew of 4.
+	function hall.crewSize(cashNow)
+		local rules = Core.Build and Core.Build.Crew or {}
+		local wage = tonumber(rules.WagePerWorkerPerMin) or 1000000
+		local income = num("IncomePerMin")
+		local best = tonumber(rules.Min) or 4
+		for _, size in ipairs(type(rules.Steps) == "table" and rules.Steps or {}) do
+			-- Or enough cash to cover the wages for an hour.
+			if size > best and (size * wage <= income * 0.6 or cashNow >= size * wage * 60) then
+				best = size
+			end
+		end
+		return best
+	end
+
+	-- Changes the crew while a phase is going, when your income has changed.
+	function hall.setCrew(job, cashNow)
+		local now = num("BuildCrew")
+		if now <= 0 then
+			now = tonumber(job.Crew) or 0
+		end
+		local want = hall.crewSize(cashNow)
+		local rules = Core.Build and Core.Build.Crew or {}
+		local wage = now * (tonumber(rules.WagePerWorkerPerMin) or 1000000)
+		-- Only smaller when the wages are really eating the cash.
+		local broke = wage > num("IncomePerMin") and cashNow < wage * 3
+		if now <= 0 or want == now or (want < now and not broke) or os.clock() - (hall.crewAt or -math.huge) < 60 then
+			return
+		end
+		hall.crewAt = os.clock()
+		local ok, reply, why = invoke("BuildIntent", "Crew", want)
+		if ok == true then
+			move.lastText = string.format("Desert crew: %d builders now", want)
+			noteActivity(move.lastText)
+		else
+			move.lastText = "Desert crew: " .. tostring(why or reply or ok)
+		end
+	end
+
+	-- Coffee ----------------------------------------------------------------------
+	local function kitchen(lot)
+		local folder = lot:FindFirstChild("Coffee")
+		return folder, folder and folder:FindFirstChild("Machine")
+	end
+	local function fullMug(lot)
+		local folder = kitchen(lot)
+		local best
+		for _, item in ipairs(folder and folder:GetChildren() or {}) do
+			if item:GetAttribute("Kind") == "Mug" and (tonumber(item:GetAttribute("Fill")) or 0) >= 1 then
+				if item:GetAttribute("State") == "Held" then
+					if item:GetAttribute("Holder") == LocalPlayer.UserId then
+						return item, true
+					end
+				else
+					best = best or item
+				end
+			end
+		end
+		return best, false
+	end
+	-- Brews one if there isn't a full mug about, and picks it up.
+	function hall.getCoffee(lot)
+		local mug, held = fullMug(lot)
+		if held then
+			return mug
+		end
+		emptyHands(lot)
+		local _, machine = kitchen(lot)
+		if not mug then
+			if not machine then
+				return nil, "no coffee machine"
+			end
+			walkNear(machine, 4)
+			if machine:GetAttribute("State") == "Idle" then
+				local ok, reply, why = invoke("CoffeeIntent", "Brew")
+				if ok ~= true then
+					return nil, tostring(why or reply)
+				end
+			end
+			STATE.settle(function()
+				mug = fullMug(lot)
+				return mug ~= nil
+			end, 12)
+			if not mug then
+				return nil, "the coffee didn't brew"
+			end
+		end
+		walkNear(mug, 4)
+		local _, reply, why = invoke("CoffeeIntent", "Take", mug:GetAttribute("Uid"))
+		STATE.settle(function()
+			return mug:GetAttribute("State") == "Held"
+		end, 1)
+		if mug:GetAttribute("State") ~= "Held" then
+			return nil, tostring(why or reply or "couldn't pick the mug up")
+		end
+		return mug
+	end
+	-- A full mug makes the architect draw twice as fast for two minutes.
+	function hall.coffee(lot)
+		local names = Core.Architect and type(Core.Architect.Attributes) == "table" and Core.Architect.Attributes or {}
+		local left = tonumber(me(names.SecondsLeft or "PlansSecondsLeft"))
+		local till = num(names.CoffeeUntil or "PlansCoffeeUntil")
+		if me(names.Done or "PlansDone") == true or (left and left < 40) or till > Workspace:GetServerTimeNow() or os.clock() < (hall.coffeeAt or 0) then
+			return false
+		end
+		local drawing = lot.Building:FindFirstChild("ArchitectTable", true)
+		if not drawing then
+			return false
+		end
+		move.planText = "Now: taking the architect a coffee"
+		local mug, why = hall.getCoffee(lot)
+		if not mug then
+			hall.coffeeAt = os.clock() + 60
+			move.lastText = "Coffee for the architect: " .. tostring(why)
+			return false
+		end
+		walkNear(drawing, 5)
+		local ok, reply, text = invoke("ArchitectIntent", "Coffee")
+		task.wait(0.3)
+		emptyHands(lot)
+		if ok == true then
+			hall.coffeeAt = os.clock() + 20
+			move.lastText = "Gave the architect a coffee: twice as fast for 2 minutes"
+			noteActivity(move.lastText)
+			return true
+		end
+		hall.coffeeAt = os.clock() + 45
+		move.lastText = "Coffee for the architect: " .. tostring(text or reply or ok)
+		return false
+	end
+
+	-- The drive out -----------------------------------------------------------------
+	-- Puts you on the ground at a point far away, once that bit of the map has loaded.
+	local function standAt(point)
+		local root, humanoid, character = rootPart()
+		if not root then
+			return false
+		end
+		pcall(function()
+			LocalPlayer:RequestStreamAroundAsync(point, 6)
+		end)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { character }
+		params.RespectCanCollide = true
+		local hit
+		STATE.settle(function()
+			hit = Workspace:Raycast(point + Vector3.new(0, 8, 0), Vector3.new(0, -30, 0), params)
+			return hit ~= nil
+		end, 8)
+		if not hit then
+			return false
+		end
+		if STATE.fastMoves == true then
+			character:PivotTo(CFrame.new(hit.Position + Vector3.new(0, humanoid.HipHeight + root.Size.Y / 2 + 0.2, 0)) * root.CFrame.Rotation)
+			root.AssemblyLinearVelocity = Vector3.zero
+			task.wait(0.5)
+			return true
+		end
+		return followPath(hit.Position, 5)
+	end
+	local function inDesert()
+		local root = rootPart()
+		return root ~= nil and root.Position.Z < 0
+	end
+	-- Through the road tunnel, the way the game means you to. It carries you across
+	-- itself once you walk past the middle.
+	function hall.drive(site)
+		local toDesert = site == "Desert"
+		if not Core.Sites then
+			local ok, mod = pcall(function()
+				return require(ReplicatedStorage.Balancing.Core.Sites)
+			end)
+			elevate()
+			Core.Sites = ok and type(mod) == "table" and mod or {}
+		end
+		local sites = Core.Sites.Sites
+		local tunnel = type(sites) == "table" and sites.Desert and sites.Desert.Tunnel
+		if not tunnel then
+			return false, "no tunnel"
+		end
+		if inDesert() == toDesert then
+			return true
+		end
+		local from = toDesert and sites.Street.Center or sites.Desert.Center
+		local pivot = Vector3.new(from.X + (toDesert and tunnel.TownPivotX or tunnel.DesertPivotX), 0, from.Z)
+		local way = toDesert and 1 or -1
+		if not standAt(pivot - Vector3.new(24 * way, 0, 0)) then
+			return false, "couldn't get to the tunnel"
+		end
+		-- The other half has to load before it lets you across.
+		pcall(function()
+			LocalPlayer:RequestStreamAroundAsync(pivot + Vector3.new(tunnel.Offset.X, 0, tunnel.Offset.Z) * way, 6)
+		end)
+		local root, humanoid = rootPart()
+		local started = os.clock()
+		while root and running() and inDesert() ~= toDesert and os.clock() - started < 25 do
+			humanoid:MoveTo(Vector3.new(pivot.X + 20 * way, root.Position.Y, pivot.Z))
+			task.wait(0.2)
+			root, humanoid = rootPart()
+		end
+		if humanoid and root then
+			humanoid:MoveTo(root.Position)
+		end
+		task.wait(0.5)
+		return inDesert() == toDesert, "the tunnel didn't let me across"
+	end
+	-- The hall is built: go and work there. Your warehouse keeps earning.
+	function hall.go()
+		if os.clock() < hall.waitUntil then
+			return false
+		end
+		move.planText = "Now: going out to the desert hall"
+		emptyHands(myLot())
+		local ok, why = hall.drive("Desert")
+		if ok then
+			standAt(Vector3.new(0, 2, -6000))
+			STATE.settle(function()
+				local lot = me("SiteLive") == "Desert" and myLot()
+				return lot and lot:FindFirstChild("Building") and lot.Building:FindFirstChild("Taps")
+			end, 60)
+			local lot = me("SiteLive") == "Desert" and myLot()
+			if lot and lot:FindFirstChild("Building") then
+				local spawn = lot.Building:FindFirstChild("Spawn")
+				if spawn then
+					standAt(spawn:GetPivot().Position + Vector3.new(0, 2, 0))
+				end
+				move.lastText = "At the desert hall"
+				noteActivity(move.lastText)
+				return true
+			end
+			why = "the hall didn't load"
+			hall.drive("Street")
+		end
+		hall.away += 1
+		return stop("Going to the desert hall: " .. tostring(why), math.min(120 * hall.away, 900))
+	end
+
+	-- Fiber -------------------------------------------------------------------------
+	local function rowOf(lot, letter)
+		local runs = lot.Building:FindFirstChild("FiberRuns")
+		return runs and runs:FindFirstChild("Row" .. letter)
+	end
+	local function isLaid(lot, d, letter)
+		local row = rowOf(lot, letter)
+		if row and (row:GetAttribute("Laid") == true or row:GetAttribute("Lit") == true) then
+			return true
+		end
+		local site = type(d.Sites) == "table" and type(d.Sites.Desert) == "table" and d.Sites.Desert or {}
+		return string.find(tostring(site.FiberRows or ""), letter, 1, true) ~= nil
+	end
+	local function findDrum(lot)
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			if item:GetAttribute("PartId") == "FiberDrum" and item:GetAttribute("Kind") ~= "Box" then
+				return item
+			end
+		end
+		return nil
+	end
+	-- Carries a drum to the row's head panel, clips it in, walks the fiber to the
+	-- far end and clips it in there.
+	function hall.layRow(lot, d, letter, rowsLeft)
+		local row = rowOf(lot, letter)
+		local head, finish = row and row:FindFirstChild("Head"), row and row:FindFirstChild("End")
+		if not head or not finish then
+			return false, "row " .. letter .. " has no panels"
+		end
+		build.planText = "Now: laying the fiber for row " .. letter
+		local drum = findDrum(lot)
+		if not drum then
+			local box = closedBox(lot, "FiberDrum")
+			if not box and build.pending("FiberDrum") == 0 then
+				local ok, why = buy("FiberDrum", math.clamp(rowsLeft, 1, 3))
+				if not ok then
+					return false, "couldn't buy a fiber drum: " .. tostring(why)
+				end
+			end
+			waitFor(function()
+				return findDrum(lot) or closedBox(lot, "FiberDrum")
+			end, 150, build, "Waiting for the fiber drum")
+			box = closedBox(lot, "FiberDrum")
+			if not findDrum(lot) and box then
+				emptyHands(lot)
+				walkNear(box, 4)
+				invoke("PartIntent", "OpenBox", box:GetAttribute("Uid"))
+				task.wait(0.8)
+			end
+			drum = findDrum(lot)
+			if not drum then
+				return false, "the fiber drum didn't arrive"
+			end
+		end
+		local uid = drum:GetAttribute("Uid")
+		if drum:GetAttribute("State") ~= "Held" then
+			emptyHands(lot)
+			walkNear(drum, 4)
+			invoke("PartIntent", "Take", uid)
+			STATE.settle(function()
+				return drum:GetAttribute("State") == "Held"
+			end, 1)
+			if drum:GetAttribute("State") ~= "Held" then
+				return false, "couldn't pick the fiber drum up"
+			end
+		end
+		-- Two rows share an aisle, with a panel at each end of it: down its middle is
+		-- a straight walk with no racks in the way.
+		local from, goal = head:GetPivot().Position, finish:GetPivot().Position
+		local middle = from.Z
+		for _, other in ipairs(ROWS) do
+			local pair = other ~= letter and rowOf(lot, other)
+			local at = pair and pair:FindFirstChild("Head") and pair.Head:GetPivot().Position
+			if at and math.abs(at.X - from.X) < 2 and math.abs(at.Z - from.Z) < 8 then
+				middle = (at.Z + from.Z) / 2
+			end
+		end
+		if not standAt(Vector3.new(from.X, from.Y, middle)) then
+			walkNear(head, 5)
+		end
+		local ok, reply, why = invoke("FiberIntent", "Start", uid, letter)
+		if ok ~= true then
+			emptyHands(lot)
+			return false, tostring(why or reply)
+		end
+		-- The fiber pays out behind you, so this part is always on foot.
+		local root, humanoid = rootPart()
+		local target = Vector3.new(goal.X, from.Y, middle)
+		local started, best, bestAt = os.clock(), math.huge, os.clock()
+		while root and running() and flat(root.Position, target) > 2.5 and os.clock() - started < 25 do
+			humanoid:MoveTo(Vector3.new(target.X, root.Position.Y, target.Z))
+			local left = flat(root.Position, target)
+			if left < best - 0.5 then
+				best, bestAt = left, os.clock()
+			elseif os.clock() - bestAt > 2 then
+				followPath(Vector3.new(target.X, root.Position.Y, target.Z), 2)
+				bestAt = os.clock()
+			end
+			task.wait(0.15)
+			root, humanoid = rootPart()
+		end
+		ok, reply, why = invoke("FiberIntent", "Finish", uid, letter)
+		if ok ~= true then
+			invoke("FiberIntent", "Cancel")
+			emptyHands(lot)
+			return false, tostring(why or reply)
+		end
+		hall.laid += 1
+		build.lastText = "Fiber laid for row " .. letter
+		noteActivity(build.lastText)
+		return true
+	end
+
+	-- The server you have to build yourself -------------------------------------------
+	local function kinds()
+		if not Core.Staff then
+			local ok, mod = pcall(function()
+				return require(ReplicatedStorage.Balancing.Core.Staff)
+			end)
+			elevate()
+			Core.Staff = ok and type(mod) == "table" and mod or {}
+		end
+		return type(Core.Staff.Kinds) == "table" and Core.Staff.Kinds or {}
+	end
+	local CLASS = { GenA = "GenANode", GenB = "GenBNode" }
+	local function recipe(kind)
+		local class = Core.Machines and type(Core.Machines.Classes) == "table" and Core.Machines.Classes[CLASS[kind]]
+		return type(class) == "table" and type(class.Parts) == "table" and class.Parts or nil
+	end
+	local function nodeCost(kind)
+		local def = kinds()[kind]
+		local cost = def and tonumber(partById[def.Chassis] and partById[def.Chassis].Price) or 0
+		for _, part in ipairs(recipe(kind) or {}) do
+			cost += tonumber(partById[part.Part] and partById[part.Part].Price) or 0
+		end
+		return cost
+	end
+	local function genReady(kind, d)
+		local card = partById[kind == "GenB" and "GpuGenB" or "GpuGenA"]
+		local need = card and type(card.Unlock) == "table" and tonumber(card.Unlock.Gen) or 0
+		return card ~= nil and (tonumber(d.Training and d.Training.Gen) or 0) >= need
+	end
+	local function handBuilt(kind, d)
+		return type(d.HandBuilt) == "table" and d.HandBuilt[CLASS[kind]] ~= nil
+	end
+	-- Builds one next-gen server by hand, in the first rack.
+	function hall.byHand(lot, d, cash, kind)
+		local def, parts = kinds()[kind], recipe(kind)
+		if not def or not parts then
+			return false, "the game has no " .. kind .. " server"
+		end
+		local rack
+		for _, item in ipairs(boltedRacks(lot)) do
+			if item:GetAttribute("PartId") == RACK and rackReady(item) and item:GetAttribute("CoolantLive") == true and freeRail(lot, item) then
+				rack = rack or item
+			end
+		end
+		if not rack then
+			-- A rack that's in but has no hose yet.
+			for _, item in ipairs(boltedRacks(lot)) do
+				local tap = build.liquid.coolTap(lot, item)
+				if item:GetAttribute("PartId") == RACK and item:GetAttribute("CoolantLive") ~= true and rackReady(item) and tap then
+					build.planText = "Now: plugging the coolant hose into rack " .. tostring(item:GetAttribute("Bay"))
+					return build.liquid.hose(lot, item, tap)
+				end
+			end
+			build.planText = "Now: setting up the first desert rack"
+			local ok, why = setUpRack(lot, d, build, RACK)
+			return ok, why or "waiting for the rack"
+		end
+		local node
+		for _, machine in ipairs(machines(lot)) do
+			if machine.model:GetAttribute("PartId") == def.Chassis and machine.model:GetAttribute("Running") ~= true then
+				node = node or machine.model
+			end
+		end
+		local plan = { rack = rack, steps = {}, wanted = {}, nodeId = def.Chassis, building = node, fiber = true }
+		local filled = {}
+		for _, part in ipairs(node and machineParts(caseTree(node) or { Case = {} }) or {}) do
+			filled[part.path] = true
+		end
+		for _, part in ipairs(parts) do
+			table.insert(plan.steps, { path = part.Socket, id = part.Part })
+			if not filled[part.Socket] then
+				plan.wanted[part.Part] = (plan.wanted[part.Part] or 0) + 1
+			end
+		end
+		if not node then
+			plan.wanted[def.Chassis] = 1
+			if cash < nodeCost(kind) * 1.1 then
+				build.planText = string.format("Next: the first %s server by hand ($%s)", tostring(def.NodeName), shortNumber(nodeCost(kind) * 1.1))
+				return nil
+			end
+		end
+		build.planText = "Now: building the first " .. tostring(def.NodeName) .. " by hand"
+		local done, why = buildNode(lot, plan)
+		if done then
+			build.built += 1
+			build.lastText = "First " .. tostring(def.NodeName) .. " running"
+			noteActivity(build.lastText)
+		end
+		return done, why
+	end
+
+	-- Technicians ---------------------------------------------------------------------
+	local function crew(d)
+		local list = {}
+		local staff = type(d.Staff) == "table" and d.Staff or {}
+		for _, person in pairs(type(staff.Crew) == "table" and staff.Crew or {}) do
+			if type(person) == "table" and person.Role == "Technician" then
+				table.insert(list, person)
+			end
+		end
+		return list
+	end
+	local function activeOrders(d)
+		local count = 0
+		local staff = type(d.Staff) == "table" and d.Staff or {}
+		for _, order in pairs(type(staff.Orders) == "table" and staff.Orders or {}) do
+			if type(order) == "table" and order.State ~= "Done" then
+				count += 1
+			end
+		end
+		return count
+	end
+	local function ask(action, what)
+		local reply, code, text = invoke("StaffIntent", action, what)
+		if type(reply) == "table" then
+			return reply.Ok == true, tostring(reply.Code or ""), tostring(reply.Text or reply.Code or "no")
+		end
+		return reply == true, tostring(code or ""), tostring(text or code or "no")
+	end
+	-- Orders the best racks you can pay for in rows with fiber, keeps just enough
+	-- technicians for them, and lets them go when there's nothing left to build.
+	function hall.staff(lot, d, cash)
+		if me("StaffUnlocked") ~= true or os.clock() < (hall.staffAt or 0) then
+			return
+		end
+		hall.staffAt = os.clock() + 5
+		local kind = genReady("GenB", d) and handBuilt("GenB", d) and "GenB" or handBuilt("GenA", d) and "GenA" or "Liquid"
+		local def = kinds()[kind]
+		if not def then
+			return
+		end
+		local rackTF = tonumber(def.TF) or 0
+		local each = kind == "Liquid" and 1300000 or nodeCost(kind) * 1.3
+		local price = each * (tonumber(def.Nodes) or 4) + 50000
+		local rules = type(Core.Staff.Wage) == "table" and Core.Staff.Wage or {}
+		local wage = tonumber(rules.PerMinute) or 2000000
+		local active, hired = activeOrders(d), crew(d)
+		-- Enough for what you're training now: more than that earns nothing.
+		local gen = tonumber(d.Training and d.Training.Gen) or 0
+		local aim = genDef(gen + 1) or genDef(gen)
+		local goal = aim and tonumber(aim.DemandCap) or math.huge
+		local have = num("SiteCompute") + num("AwayCompute") + active * rackTF
+		local short, placed = false, 0
+		for _, letter in ipairs(ROWS) do
+			for number = 1, 10 do
+				local bay = letter .. number
+				if def.Fiber ~= true or isLaid(lot, d, letter) then
+					if not hall.taken[bay] and placed < 8 and active < (tonumber(Core.Staff.MaxOrders) or 24) and have < goal and running() then
+						if cash < price + wage * 4 * 10 then
+							short = true
+						else
+							local ok, code, text = ask("Order", { Bay = bay, Kind = kind })
+							if ok then
+								placed += 1
+								active += 1
+								have += rackTF
+								cash -= price
+								hall.ordered += 1
+								hall.taken[bay] = true
+							elseif code == "BayTaken" or code == "BayOrdered" or code == "RackFull" or code == "WrongRack" then
+								hall.taken[bay] = true
+							elseif code == "CantAfford" or code == "TooMany" then
+								short = true
+							elseif code ~= "Busy" then
+								build.lastText = "Rack order for " .. bay .. ": " .. text
+								hall.staffAt = os.clock() + 60
+								short = true
+							end
+							task.wait(0.35)
+						end
+					end
+				end
+				if short then
+					break
+				end
+			end
+			if short then
+				break
+			end
+		end
+		if placed > 0 then
+			build.lastText = string.format("Ordered %d %s%s from the technicians", placed, tostring(def.Name), placed == 1 and "" or "s")
+			noteActivity(build.lastText)
+		end
+		if active > 0 then
+			hall.idleAt = nil
+			build.planText = string.format("Technicians are building %d rack%s at the desert hall", active, active == 1 and "" or "s")
+			local want = math.min(active, 4)
+			for _ = #hired + 1, want do
+				local ok, _, text = ask("HireApplicant", "Technician:1")
+				if not ok then
+					build.lastText = "Hiring a technician: " .. text
+					break
+				end
+				noteActivity("Hired a technician for the desert hall")
+				task.wait(0.4)
+			end
+		elseif #hired > 0 then
+			-- They get paid even when there's nothing to do. Ones you paid a fee for stay.
+			hall.idleAt = hall.idleAt or os.clock()
+			if os.clock() - hall.idleAt > 120 then
+				for _, person in ipairs(hired) do
+					if person.Trait == nil or person.Trait == "Plain" then
+						ask("LetGo", person.Id)
+						task.wait(0.4)
+					end
+				end
+				hall.idleAt = nil
+				noteActivity("Let the technicians go: nothing left to build")
+			end
+		elseif short then
+			build.planText = string.format("Saving for the next desert rack ($%s)", shortNumber(price))
+		else
+			build.planText = "The desert hall has all the racks your AI can use right now"
+		end
+	end
+
+	-- One round of work at the hall.
+	function hall.step(lot, d, cash)
+		if STATE.autoBuild ~= true then
+			return
+		end
+		for _, machine in ipairs(machines(lot)) do
+			local model = machine.model
+			if build.isServer(model) and model:GetAttribute("Rail") ~= nil and model:GetAttribute("Running") ~= true and machineTF(machine.tree) > 0 then
+				powerOn(machine)
+			end
+		end
+		hall.staff(lot, d, cash)
+		if os.clock() < hall.waitUntil then
+			return
+		end
+		local todo = {}
+		for _, letter in ipairs(ROWS) do
+			if rowOf(lot, letter) and not isLaid(lot, d, letter) then
+				table.insert(todo, letter)
+			end
+		end
+		-- Row A's fiber, then the first server by hand, then the other rows.
+		local byHand = not handBuilt("GenA", d) and "GenA" or genReady("GenB", d) and not handBuilt("GenB", d) and "GenB" or nil
+		local ok, why
+		if todo[1] == "A" or (todo[1] and not byHand) then
+			ok, why = hall.layRow(lot, d, todo[1], #todo)
+		elseif byHand and (byHand == "GenA" or freeBay(lot, true) or crateOf(lot, RACK)) then
+			ok, why = hall.byHand(lot, d, cash, byHand)
+		elseif me("StaffUnlocked") ~= true and byHand == nil then
+			build.planText = "Waiting for the game to unlock technicians"
+			return
+		else
+			return
+		end
+		if ok == true then
+			hall.failed = 0
+			rig.nextAt = os.clock() + 1
+			recycleBoxes(lot)
+		elseif ok == false then
+			hall.failed = (hall.failed or 0) + 1
+			stop("Desert hall: " .. tostring(why), math.min(10 * hall.failed, 120))
+		end
+	end
+	STATE.hall = hall
 end
 
 -- Desert land, then the architect, then the crew. The street warehouse keeps
@@ -6166,7 +6838,11 @@ local function stepDesert(lot, d, cashNow)
 			local attr = LocalPlayer:GetAttribute("PlansDecision")
 			pending = type(attr) == "string" and attr or nil
 		end
-		if type(pending) ~= "string" or pending == "" or lately(20) then
+		if type(pending) ~= "string" or pending == "" then
+			build.hall.coffee(lot)
+			return
+		end
+		if lately(20) then
 			return
 		end
 		if type(Core.ArchitectChoices) ~= "table" then
@@ -6190,8 +6866,16 @@ local function stepDesert(lot, d, cashNow)
 		end
 		return
 	end
+	-- Built: the rest happens out there.
+	if LocalPlayer:GetAttribute("BuildOpen") == true then
+		if STATE.autoBuild == true then
+			build.hall.go()
+		end
+		return
+	end
 	local job = type(site.Build) == "table" and site.Build or {}
-	if job.Paused == "Cash" then
+	if job.Paused == "Cash" or LocalPlayer:GetAttribute("BuildPaused") == "Cash" then
+		build.hall.setCrew(job, cashNow)
 		move.planText = "Desert crew paused until wages are covered. The warehouse keeps earning"
 		return
 	end
@@ -6201,6 +6885,9 @@ local function stepDesert(lot, d, cashNow)
 		if phase > 0 and phase <= count then
 			local minutes = tonumber(phases[phase].CrewMinutes) or 0
 			if job.Paused ~= "Cash" and (tonumber(job.Work) or 0) < minutes then
+				build.hall.setCrew(job, cashNow)
+				local left = tonumber(LocalPlayer:GetAttribute("BuildSecondsLeft"))
+				move.planText = string.format("Desert hall: %s, %d of %d%s", tostring(phases[phase].Name or "building"), phase, count, left and string.format(" (%d min left)", math.ceil(left / 60)) or "")
 				return
 			end
 		end
@@ -6217,7 +6904,7 @@ local function stepDesert(lot, d, cashNow)
 		return
 	end
 	stamp()
-	local crew = tonumber(rules.Crew and rules.Crew.Min) or 4
+	local crew = build.hall.crewSize(cashNow - materials)
 	local ok, reply, why = invoke("BuildIntent", "Start", crew)
 	local name = nxt and nxt.Name or "the desert hall"
 	if ok == true then
@@ -6254,6 +6941,17 @@ local function stepRig()
 		return
 	end
 	local cash = tonumber(d.Economy and d.Economy.Cash) or 0
+	-- Out at the desert hall the work is different.
+	if tierName(d, lot) == "DesertHall" then
+		rig.busy, build.busy = true, true
+		local ok, err = pcall(build.hall.step, lot, d, cash)
+		if not ok then
+			STATE.lastError = tostring(err)
+			pcall(emptyHands, lot)
+		end
+		rig.busy, build.busy = false, false
+		return
+	end
 	local have = inventory(lot)
 	local room = roomInfo(lot, d)
 	rig.busy = true
@@ -8280,7 +8978,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.30"
+STATE.version = "1.3.31"
 
 if running() then
 	elevate()
