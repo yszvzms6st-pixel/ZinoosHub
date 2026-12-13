@@ -52,6 +52,8 @@ local STATE = {
 	autoRig = true,
 	autoBuild = true,
 	autoMove = true,
+	autoDecor = false,
+	lightStyle = "Rainbow LED strips",
 	fastMoves = true,
 	noclipWork = true,
 	antiAfk = true,
@@ -119,6 +121,7 @@ local FLAG_KEYS = {
 	AutoRig = "autoRig",
 	AutoBuild = "autoBuild",
 	AutoMove = "autoMove",
+	AutoDecor = "autoDecor",
 	FastMoves = "fastMoves",
 	NoclipWork = "noclipWork",
 	AntiAfk = "antiAfk",
@@ -135,6 +138,7 @@ local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", 
 local CHOICES = {
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	WindTheme = { key = "windTheme" },
+	LightStyle = { key = "lightStyle", options = { "Rainbow LED strips", "White LED strips", "Rainbow racks, white walls", "Rainbow string lights", "Warm string lights" } },
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
 }
 
@@ -7378,6 +7382,582 @@ STATE.pcStatus = function()
 	return { rig = rig.planText, rigLast = rig.lastText, build = build.planText, buildLast = build.lastText, move = move.planText, moveLast = move.lastText, built = build.built, upgrades = rig.upgrades }
 end
 
+-- Lights ------------------------------------------------------------------------------
+-- LED strips and string lights, hung in straight lines that suit any building.
+do
+	local decor = { text = "", hung = 0, nextAt = 0, skip = {}, used = {}, yours = {}, ordered = {} }
+	STATE.decor = decor
+
+	-- Where lights look right in any building: along the top edge of the rack
+	-- pods, then a level line round the walls of each big room. `origin` is the
+	-- lot's CFrame. Returns { A, B, N } pieces, the best spots first.
+	function decor.plan(building, longest)
+		local V = Vector3.new
+		local only = RaycastParams.new()
+		only.FilterType = Enum.RaycastFilterType.Include
+		only.FilterDescendantsInstances = { building }
+		local overlap = OverlapParams.new()
+		overlap.FilterType = Enum.RaycastFilterType.Include
+		overlap.FilterDescendantsInstances = { building }
+		local rays = 0
+		local function cast(from, dir)
+			rays += 1
+			if rays % 400 == 0 then
+				task.wait()
+			end
+			return Workspace:Raycast(from, dir, only)
+		end
+		local function clear(at, size)
+			return #Workspace:GetPartBoundsInBox(CFrame.new(at), V(size, size, size), overlap) == 0
+		end
+		local low, high = V(math.huge, math.huge, math.huge), V(-math.huge, -math.huge, -math.huge)
+		for _, part in ipairs(building:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanQuery and part.CanCollide and part.Transparency < 1 then
+				local half = part.Size / 2
+				local right, up, look = part.CFrame.RightVector, part.CFrame.UpVector, part.CFrame.LookVector
+				local reach = V(
+					math.abs(right.X) * half.X + math.abs(up.X) * half.Y + math.abs(look.X) * half.Z,
+					math.abs(right.Y) * half.X + math.abs(up.Y) * half.Y + math.abs(look.Y) * half.Z,
+					math.abs(right.Z) * half.X + math.abs(up.Z) * half.Y + math.abs(look.Z) * half.Z
+				)
+				low = low:Min(part.Position - reach)
+				high = high:Max(part.Position + reach)
+			end
+		end
+		local runs, pods, info = {}, {}, {}
+
+		-- 1. The long edges of the rack pod roofs.
+		local roofs = building:FindFirstChild("PodRoofs", true)
+		for _, part in ipairs(roofs and roofs:GetChildren() or {}) do
+			if part:IsA("BasePart") and part.CanQuery and part.Transparency < 1 then
+				pods[part] = true
+				local wide = part.Size.X >= part.Size.Z
+				local long, out = wide and V(1, 0, 0) or V(0, 0, 1), wide and V(0, 0, 1) or V(1, 0, 0)
+				local half, thick = math.max(part.Size.X, part.Size.Z) / 2, math.min(part.Size.X, part.Size.Z) / 2
+				for _, side in ipairs({ 1, -1 }) do
+					local edge, from = part.Position + out * side * thick, nil
+					for t = -half, half + 1, 0.5 do
+						if t <= half and clear(edge + long * t + out * side * 0.6, 0.4) then
+							from = from or t
+						elseif from then
+							if t - 0.5 - from >= 3 then
+								table.insert(runs, { A = edge + long * from, B = edge + long * (t - 0.5), N = out * side, weight = 1e6 })
+							end
+							from = nil
+						end
+					end
+				end
+			end
+		end
+
+		-- 2. The rooms: spots next to each other with about the same ceiling above
+		-- them (a sloping roof counts as one ceiling).
+		local grid, spots = {}, {}
+		local wide, deep = math.floor((high.X - low.X) / 2), math.floor((high.Z - low.Z) / 2)
+		for ix = 0, wide do
+			for iz = 0, deep do
+				local x, z = low.X + 1 + ix * 2, low.Z + 1 + iz * 2
+				local y = low.Y + 0.3
+				for _ = 1, 6 do
+					local up = cast(V(x, y, z), V(0, 60, 0))
+					if not up then
+						break
+					end
+					local top = up.Position.Y
+					local down = cast(V(x, top - 0.1, z), V(0, -60, 0))
+					local floor = down and down.Position.Y or y
+					if top - floor >= 7 and not pods[up.Instance] and up.Normal.Y < -0.7 then
+						local spot = { ix = ix, iz = iz, x = x, z = z, top = top, floor = floor }
+						local id = ix * 1000 + iz
+						grid[id] = grid[id] or {}
+						table.insert(grid[id], spot)
+						table.insert(spots, spot)
+					end
+					y = top + 0.75
+					if y > high.Y then
+						break
+					end
+				end
+			end
+		end
+		local rooms, biggest = {}, 0
+		for _, first in ipairs(spots) do
+			if not first.room then
+				local room = { top = first.top, peak = first.top, low = first.floor, cells = {}, tops = {} }
+				first.room = room
+				local queue = { first }
+				while #queue > 0 do
+					local spot = table.remove(queue)
+					table.insert(room.cells, V(spot.x, 0, spot.z))
+					table.insert(room.tops, spot.top)
+					room.peak = math.max(room.peak, spot.top)
+					room.low = math.min(room.low, spot.floor)
+					for _, step in ipairs({ 1000, -1000, 1, -1 }) do
+						for _, near in ipairs(grid[spot.ix * 1000 + spot.iz + step] or {}) do
+							if not near.room and math.abs(near.top - spot.top) < 1 then
+								near.room = room
+								table.insert(queue, near)
+							end
+						end
+					end
+				end
+				-- One low beam or duct doesn't make it a low room.
+				table.sort(room.tops)
+				room.top = room.tops[math.ceil(#room.tops * 0.15)]
+				table.insert(rooms, room)
+				biggest = math.max(biggest, #room.cells)
+			end
+		end
+
+		-- 3. A level line round each big room: look out from every spot in it and
+		-- join up the flat wall it sees.
+		local dirs = { V(1, 0, 0), V(-1, 0, 0), V(0, 0, 1), V(0, 0, -1) }
+		for _, room in ipairs(rooms) do
+			if #room.cells >= 30 and #room.cells >= biggest * 0.04 then
+				local y = room.top - (room.top - room.low > 14 and 4.2 or 1.3)
+				local walls = {}
+				for _, cell in ipairs(room.cells) do
+					for _, dir in ipairs(dirs) do
+						local hit = cast(V(cell.X, y, cell.Z), dir * 120)
+						local above = hit and hit.Instance.Transparency < 0.3 and hit.Normal:Dot(dir) < -0.98 and cast(hit.Position - dir, V(0, 30, 0))
+						if above and above.Position.Y > room.tops[1] - 0.6 and above.Position.Y < room.peak + 0.6 then
+							local depth = hit.Position:Dot(dir)
+							local key = tostring(dir) .. math.floor(depth * 10 + 0.5)
+							walls[key] = walls[key] or { dir = dir, depth = depth, seen = {} }
+							walls[key].seen[math.floor((dir.X ~= 0 and cell.Z or cell.X) * 10 + 0.5) / 10] = true
+						end
+					end
+				end
+				for _, wall in pairs(walls) do
+					local dir = wall.dir
+					local marks = {}
+					for t in pairs(wall.seen) do
+						table.insert(marks, t)
+					end
+					table.sort(marks)
+					local along = dir.X ~= 0 and V(0, 0, 1) or V(1, 0, 0)
+					local base = V(dir.X * wall.depth, y, dir.Z * wall.depth)
+					local function flat(t)
+						local from = base + along * t - dir
+						if not clear(from, 0.1) then
+							return false
+						end
+						local hit = cast(from, dir * 1.5)
+						return hit ~= nil and hit.Instance.Transparency < 0.3 and math.abs(hit.Position:Dot(dir) - wall.depth) < 0.06
+					end
+					local function open(a, b)
+						return not cast(base + along * a - dir * 0.3, along * (b - a)) and not cast(base + along * b - dir * 0.3, along * (a - b))
+					end
+					local index = 1
+					while index <= #marks do
+						local from, to = marks[index], marks[index]
+						while marks[index + 1] and marks[index + 1] - to <= 2.1 and open(to, marks[index + 1]) do
+							index += 1
+							to = marks[index]
+						end
+						for _ = 1, 12 do
+							if not flat(from - 0.2) or not open(from, from - 0.2) then
+								break
+							end
+							from -= 0.2
+						end
+						for _ = 1, 12 do
+							if not flat(to + 0.2) or not open(to, to + 0.2) then
+								break
+							end
+							to += 0.2
+						end
+						if to - from >= 6 then
+							table.insert(runs, { A = base + along * from, B = base + along * to, N = -dir, weight = #room.cells })
+						end
+						index += 1
+					end
+				end
+				table.insert(info, string.format("ceiling %.1f-%.1f floor %.1f cells %d", room.top, room.peak, room.low, #room.cells))
+			end
+		end
+		table.sort(runs, function(a, b)
+			if a.weight ~= b.weight then
+				return a.weight > b.weight
+			end
+			return (a.A - a.B).Magnitude > (b.A - b.B).Magnitude
+		end)
+
+		-- 4. No second line right above or below one that's already there, then cut
+		-- each run into equal pieces. The walls have panelling you can see in front
+		-- of the part the game checks, so lights sit 0.2 off it.
+		local kept, pieces = {}, {}
+		for _, run in ipairs(runs) do
+			local along = (run.B - run.A).Unit
+			local double = false
+			for _, other in ipairs(kept) do
+				if other.N:Dot(run.N) > 0.98 and math.abs((other.A - run.A):Dot(run.N)) < 1 and math.abs(other.A.Y - run.A.Y) < 3 then
+					local a, b = run.A:Dot(along), run.B:Dot(along)
+					local c, e = other.A:Dot(along), other.B:Dot(along)
+					if math.min(math.max(a, b), math.max(c, e)) - math.max(math.min(a, b), math.min(c, e)) > 1 then
+						double = true
+						break
+					end
+				end
+			end
+			if not double then
+				table.insert(kept, run)
+				local length = (run.B - run.A).Magnitude - 0.4
+				local count = math.ceil(length / longest)
+				local start = run.A + along * 0.2 + run.N * 0.2
+				for index = 1, count do
+					table.insert(pieces, { A = start + along * (length * (index - 1) / count), B = start + along * (length * index / count), N = run.N, pod = run.weight == 1e6 })
+				end
+			end
+		end
+		return pieces, info
+	end
+
+	-- Reels -----------------------------------------------------------------------------
+	local LOOKS = {
+		["Rainbow LED strips"] = { wall = "LedStripRgb", pod = "LedStripRgb" },
+		["White LED strips"] = { wall = "LedStrip", pod = "LedStrip" },
+		["Rainbow racks, white walls"] = { wall = "LedStrip", pod = "LedStripRgb" },
+		["Rainbow string lights"] = { wall = "StringLightsRgb", pod = "StringLightsRgb" },
+		["Warm string lights"] = { wall = "StringLights", pod = "StringLights" },
+	}
+	local ON_A_REEL = 3
+	local rules = { max = 60, range = 20 }
+	pcall(function()
+		local set = require(ReplicatedStorage.Balancing.Core.Decor)
+		rules.max = tonumber(set.Rules.MaxPerLot) or rules.max
+		rules.range = tonumber(set.Rules.AimRange) or rules.range
+	end)
+	elevate()
+
+	local function near(a, b)
+		return typeof(a) == "Vector3" and typeof(b) == "Vector3" and (a - b).Magnitude < 0.8
+	end
+	-- The lights already up, split into the hub's (they sit on the plan) and yours.
+	local function sort(lot, plan)
+		local mine, yours = {}, 0
+		local folder = lot:FindFirstChild("Decor")
+		for _, piece in ipairs(folder and folder:GetChildren() or {}) do
+			local a, b = piece:GetAttribute("A"), piece:GetAttribute("B")
+			local spot
+			for index, want in ipairs(plan) do
+				if near(a, want.A) and near(b, want.B) or near(a, want.B) and near(b, want.A) then
+					spot = index
+					break
+				end
+			end
+			if spot and not mine[spot] then
+				mine[spot] = piece
+			else
+				yours += 1
+			end
+		end
+		return mine, yours
+	end
+	local function layout(lot)
+		local building = lot:FindFirstChild("Building")
+		if not building then
+			return nil
+		end
+		local key = tostring(lot:GetAttribute("Premises")) .. tostring(lot:GetAttribute("Site"))
+		if decor.building ~= building or decor.key ~= key then
+			decor.pieces = decor.plan(building, 15.6)
+			if not decor.building then
+				for _, item in ipairs(lot.Objects:GetChildren()) do
+					if item:GetAttribute("Kind") == "Box" then
+						decor.yours[item:GetAttribute("Uid")] = true
+					end
+				end
+			end
+			decor.building, decor.key, decor.skip = building, key, {}
+		end
+		return decor.pieces
+	end
+	local function reels(lot, id)
+		local list = {}
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Contains") == id and item:GetAttribute("Open") ~= true then
+				table.insert(list, item)
+			end
+		end
+		return list
+	end
+	local function say(text)
+		decor.text = text
+	end
+	-- Somewhere you can reach both ends from. Already close enough: stay put.
+	local function standBy(piece)
+		local root = rootPart()
+		if not root then
+			return false
+		end
+		local function reach()
+			local eye = root.Position + Vector3.new(0, 1.5, 0)
+			return math.max((eye - piece.A).Magnitude, (eye - piece.B).Magnitude) < rules.range - 1
+		end
+		if reach() then
+			return true
+		end
+		local middle = (piece.A + piece.B) / 2 + piece.N * 3
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Include
+		params.FilterDescendantsInstances = { decor.building }
+		local floor = Workspace:Raycast(middle, Vector3.new(0, -60, 0), params)
+		walkNear(floor and floor.Position + Vector3.new(0, 3, 0) or middle, 3)
+		return reach()
+	end
+	local function takeDown(lot, piece)
+		standBy({ A = piece:GetAttribute("A"), B = piece:GetAttribute("B"), N = piece:GetAttribute("NA") or Vector3.zero })
+		local uid = piece:GetAttribute("Uid")
+		for _ = 1, 3 do
+			local ok, code = invoke("DecorIntent", "TakeDown", uid)
+			if ok == true then
+				return true
+			end
+			-- It winds onto the reel in your hands, and that holds three.
+			if code == "ReelFull" or code == "HandsFull" then
+				emptyHands(lot)
+			else
+				task.wait(0.5)
+			end
+		end
+		return false
+	end
+	-- Sells the reels left over once the hub is done. The ones you already had
+	-- when it started stay.
+	local function sellReels(lot)
+		local sold = 0
+		for id in pairs(decor.used) do
+			for _, box in ipairs(reels(lot, id)) do
+				local uid = box:GetAttribute("Uid")
+				if not decor.yours[uid] and running() then
+					if box:GetAttribute("State") == "Held" then
+						emptyHands(lot)
+					end
+					walkNear(box, 3)
+					local _, value = invoke("ShopIntent", "Sell", uid)
+					STATE.settle(function()
+						return box.Parent == nil
+					end, 0.6)
+					sold += 1
+					rig.sold += tonumber(value) or 0
+				end
+			end
+		end
+		return sold
+	end
+	local function work(lot, d)
+		local plan = layout(lot)
+		if not plan then
+			return
+		end
+		local look = LOOKS[STATE.lightStyle] or LOOKS["Rainbow LED strips"]
+		local mine, yours = sort(lot, plan)
+		local room = math.max(0, rules.max - yours)
+		local missing, wrong, up = {}, {}, 0
+		local need = {}
+		for index, piece in ipairs(plan) do
+			local id = piece.pod and look.pod or look.wall
+			local there = mine[index]
+			if index <= room then
+				if there and there:GetAttribute("Item") == id then
+					up += 1
+				elseif there then
+					table.insert(wrong, there)
+				elseif (decor.skip[index] or 0) < os.clock() then
+					table.insert(missing, index)
+					need[id] = (need[id] or 0) + 1
+				end
+			end
+		end
+		local total = math.min(#plan, room)
+		if #missing == 0 and #wrong == 0 then
+			if decor.dirty then
+				sellReels(lot)
+				decor.dirty = false
+			end
+			say(string.format("Lights: all %d up", up))
+			decor.nextAt = os.clock() + 60
+			return
+		end
+		local cash = tonumber(d.Economy and d.Economy.Cash) or 0
+		-- Cheap next to a server, a lot when you've just started: wait until it's small change.
+		for id, count in pairs(need) do
+			local price = tonumber(partById[id] and partById[id].Price) or 400
+			local cost = math.ceil(count / ON_A_REEL) * price
+			if cash < cost * 10 then
+				say(string.format("Lights: waiting until you have $%s spare", shortNumber(cost * 10)))
+				decor.nextAt = os.clock() + 30
+				return
+			end
+		end
+		if #wrong > 0 then
+			emptyHands(lot)
+			say("Lights: taking the old ones down")
+			local started = os.clock()
+			for _, piece in ipairs(wrong) do
+				if not running() or STATE.autoDecor ~= true or os.clock() - started > 45 then
+					break
+				end
+				decor.used[piece:GetAttribute("Item")] = true
+				decor.dirty = true
+				takeDown(lot, piece)
+				task.wait(0.25)
+			end
+			emptyHands(lot)
+			if #wrong < 4 then
+				sellReels(lot)
+			end
+			return
+		end
+		-- Enough reels on hand or on the way?
+		local started, acted = os.clock(), false
+		for id, count in pairs(need) do
+			local have = 0
+			for _, box in ipairs(reels(lot, id)) do
+				have += tonumber(box:GetAttribute("Count")) or ON_A_REEL
+			end
+			local waiting = decor.ordered[id]
+			if have == 0 and (not waiting or os.clock() - waiting > 60) then
+				local bought = 0
+				decor.used[id], decor.dirty = true, true
+				for _ = 1, math.min(6, math.ceil(count / ON_A_REEL)) do
+					local ok, why = buy(id)
+					if not ok then
+						say("Lights: " .. tostring(why))
+						break
+					end
+					bought += 1
+					build.spent = (build.spent or 0) + (tonumber(partById[id] and partById[id].Price) or 0)
+				end
+				if bought > 0 then
+					decor.ordered[id] = os.clock()
+					say(string.format("Lights: %d of %d up, more reels on the way", up, total))
+				end
+			end
+		end
+		for _, index in ipairs(missing) do
+			if not running() or STATE.autoDecor ~= true or os.clock() - started > 45 then
+				break
+			end
+			local piece = plan[index]
+			local id = piece.pod and look.pod or look.wall
+			local box
+			for _, reel in ipairs(reels(lot, id)) do
+				if reel:GetAttribute("State") == "Held" or not box then
+					box = reel
+				end
+			end
+			if box then
+				decor.ordered[id] = nil
+				decor.used[id], decor.dirty = true, true
+				local uid = box:GetAttribute("Uid")
+				acted = true
+				if box:GetAttribute("State") ~= "Held" then
+					emptyHands(lot)
+					walkNear(box, 3)
+					invoke("PartIntent", "Take", uid)
+					STATE.settle(function()
+						return box:GetAttribute("State") == "Held"
+					end, 1)
+				end
+				standBy(piece)
+				local before = tonumber(box:GetAttribute("Count")) or ON_A_REEL
+				local ok, code, why = invoke("DecorIntent", "Hang", uid, piece.A, piece.N, piece.B, piece.N)
+				if ok == true then
+					up += 1
+					decor.hung += 1
+					-- The reel goes when its last one is up.
+					STATE.settle(function()
+						return box.Parent == nil or (tonumber(box:GetAttribute("Count")) or 0) < before
+					end, 1)
+					say(string.format("Lights: %d of %d up", up, total))
+				elseif code == "Max" then
+					decor.nextAt = os.clock() + 120
+					break
+				elseif code == "NoAnswer" or code == "Busy" or code == "NotCarried" then
+					task.wait(1)
+				else
+					-- This spot won't take it: try again in a while.
+					decor.skip[index] = os.clock() + 600
+					decor.lastWhy = tostring(why or code)
+				end
+				-- The game takes about four of these a second.
+				task.wait(0.3)
+			end
+		end
+		if acted then
+			emptyHands(lot)
+		end
+	end
+
+	function decor.step()
+		if rig.busy or build.busy or os.clock() < decor.nextAt then
+			return
+		end
+		local d, lot = data(), myLot()
+		if STATE.autoDecor ~= true then
+			-- Reels that were still on the way when you took the lights down.
+			if os.clock() < (decor.clearedAt or -99) + 60 and lot then
+				decor.nextAt = os.clock() + 5
+				rig.busy, build.busy = true, true
+				pcall(sellReels, lot)
+				rig.busy, build.busy = false, false
+			end
+			return
+		end
+		if not d or not lot or not rootPart() or not lot:FindFirstChild("Building") or not lot:FindFirstChild("Objects") then
+			return
+		end
+		-- Not near the end of a run, when a cord can pop out.
+		local run = type(d.Training) == "table" and type(d.Training.Run) == "table" and d.Training.Run or {}
+		if run.Active == true and (tonumber(run.Done) or 0) >= (tonumber(run.Size) or math.huge) * 0.9 then
+			return
+		end
+		decor.nextAt = os.clock() + 3
+		rig.busy, build.busy = true, true
+		local ok, err = pcall(work, lot, d)
+		if not ok then
+			STATE.lastError = tostring(err)
+			decor.nextAt = os.clock() + 30
+			pcall(emptyHands, lot)
+		end
+		rig.busy, build.busy = false, false
+	end
+
+	-- The button: takes down only what the hub put up.
+	function decor.clear()
+		local lot = myLot()
+		if not lot or rig.busy or build.busy then
+			return false, "The hub is busy with a PC right now"
+		end
+		STATE.autoDecor = false
+		rig.busy, build.busy = true, true
+		local count = 0
+		local ok, err = pcall(function()
+			local plan = layout(lot)
+			emptyHands(lot)
+			for _, piece in pairs(plan and sort(lot, plan) or {}) do
+				decor.used[piece:GetAttribute("Item")] = true
+				if running() and takeDown(lot, piece) then
+					count += 1
+				end
+				task.wait(0.25)
+			end
+			emptyHands(lot)
+			sellReels(lot)
+			decor.clearedAt, decor.nextAt, decor.dirty = os.clock(), 0, false
+		end)
+		rig.busy, build.busy = false, false
+		if not ok then
+			STATE.lastError = tostring(err)
+			return false, "Something went wrong"
+		end
+		decor.text = ""
+		return true, count == 0 and "The hub hasn't put any up" or string.format("Took down %d lights", count)
+	end
+end
+
 -- Player helpers.
 -- Roblox kicks you after 20 minutes with no input. Anti AFK clicks off-screen
 -- when that timer fires and nudges the mouse by a pixel or two every 90 s, which
@@ -8709,6 +9289,24 @@ local function installHub()
 			end)
 		end)
 		rigInfo = info(rigBox, "Your PCs", "Loading...")
+
+		local lightBox = section(aiTab, "Lights", "lightbulb")
+		toggle(lightBox, "Auto Decorate", "autoDecor", "Buys LED strips or string lights and hangs them in neat lines round your place: along the top of your server racks, then round the walls of each big room. Works in every building and puts them back up after a move. They cost next to nothing and use no power. Lights you hung yourself are left alone")
+		choice(lightBox, "Light Style", "Change it any time: the hub swaps the ones it put up", CHOICES.LightStyle.options, function()
+			return STATE.lightStyle
+		end, function(option)
+			STATE.lightStyle = option
+			STATE.decor.nextAt = 0
+			saveConfig()
+		end)
+		button(lightBox, "Take My Lights Down", "Only the ones the hub put up", "lightbulb-off", function()
+			task.spawn(function()
+				local ok, why = STATE.decor.clear()
+				saveConfig()
+				notify(ok and "Lights" or "Couldn't do that", tostring(why))
+				rebuildMenu()
+			end)
+		end)
 	end
 
 	do
@@ -9020,7 +9618,7 @@ local function installHub()
 			local doorText = #room.doors > 0 and (room.open > 0 and " (door open)" or " (door shut)") or ""
 			pcRows[#pcRows + 1] = string.format("%s: PCs draw %s W · room cools %s W%s", tierName(d, lot), shortNumber(room.watts), shortNumber(room.cap), doorText)
 		end
-		for _, row in ipairs({ rig.planText, rig.lastText, build.planText, build.lastText, move.planText, move.lastText }) do
+		for _, row in ipairs({ rig.planText, rig.lastText, build.planText, build.lastText, move.planText, move.lastText, STATE.decor.text }) do
 			if row ~= "" then
 				pcRows[#pcRows + 1] = row
 			end
@@ -9059,7 +9657,7 @@ end
 -- Recommended settings = this hub's own defaults, saved before your settings
 -- load. Your sell/keep, walk speed and look settings are never part of it.
 do
-	local personal = { walkSpeed = true, streamerMode = true, hideOnStart = true, notifications = true, fpsBoost = true, disable3d = true, showFps = true, admin = true }
+	local personal = { walkSpeed = true, streamerMode = true, hideOnStart = true, notifications = true, fpsBoost = true, disable3d = true, showFps = true, admin = true, autoDecor = true }
 	local snapshot = {}
 	for key, value in pairs(STATE) do
 		if type(key) == "string" and type(value) == "boolean" and not personal[key] and string.sub(key, 1, 1) ~= "_" then
@@ -9123,7 +9721,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.36"
+STATE.version = "1.3.37"
 
 if running() then
 	elevate()
@@ -9147,7 +9745,7 @@ task.spawn(function()
 			end
 			elevate()
 		end
-		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true
+		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true or STATE.autoDecor == true
 		STATE.status = anyOn and "Running" or "Idle (turn features on)"
 		task.wait(0.5)
 	end
@@ -9162,6 +9760,11 @@ task.spawn(function()
 		if not ok then
 			rig.busy = false
 			build.busy = false
+			STATE.lastError = tostring(err)
+		end
+		elevate()
+		ok, err = pcall(STATE.decor.step)
+		if not ok then
 			STATE.lastError = tostring(err)
 		end
 		elevate()
