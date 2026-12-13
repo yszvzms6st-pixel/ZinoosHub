@@ -275,12 +275,47 @@ local function data()
 end
 STATE.data = data
 
+-- Now and then the game never answers a request. Waiting on it forever would
+-- freeze whatever asked, so give up after 20 s.
+function STATE.ask(remote, ...)
+	local args = table.pack(...)
+	local result
+	local waiting
+	local gaveUp = false
+	task.spawn(function()
+		elevate()
+		local reply = table.pack(pcall(remote.InvokeServer, remote, table.unpack(args, 1, args.n)))
+		if gaveUp then
+			return
+		end
+		result = reply
+		if waiting then
+			local thread = waiting
+			waiting = nil
+			task.spawn(thread)
+		end
+	end)
+	if not result then
+		waiting = coroutine.running()
+		local thread = waiting
+		task.delay(20, function()
+			if waiting == thread then
+				waiting = nil
+				gaveUp = true
+				task.spawn(thread)
+			end
+		end)
+		coroutine.yield()
+	end
+	return result or table.pack(true, false, "NoAnswer", "The game didn't answer")
+end
+
 local function invoke(name, ...)
 	local remote = Net and Net:FindFirstChild("RF/" .. name)
 	if not remote then
 		return false, "NoRemote"
 	end
-	local result = table.pack(pcall(remote.InvokeServer, remote, ...))
+	local result = STATE.ask(remote, ...)
 	elevate()
 	-- After a short teleport the server can keep seeing you at the old spot until
 	-- you take a real step: step to one side, then the other.
@@ -293,7 +328,7 @@ local function invoke(name, ...)
 				humanoid:MoveTo(root.Position + Vector3.new(try == 1 and 1.2 or -1.5, 0, 0))
 			end
 			task.wait(0.35)
-			result = table.pack(pcall(remote.InvokeServer, remote, ...))
+			result = STATE.ask(remote, ...)
 			elevate()
 		end
 	end
@@ -6839,6 +6874,7 @@ local function stepDesert(lot, d, cashNow)
 		local price = tonumber(land.Price) or 0
 		if cashNow < price then
 			move.planText = string.format("Saving for the desert land ($%s of $%s)", shortNumber(cashNow), shortNumber(price))
+			move.desertSeen = os.clock()
 			return
 		end
 		if lately(30) then
@@ -7252,7 +7288,10 @@ local function stepRig()
 			local needed = needRank ~= nil and needRank > rank
 			local price = target and type(Core.Moving.Prices) == "table" and tonumber(Core.Moving.Prices[target]) or nil
 			local here, there = names[tier] or tier, target and (names[target] or target) or ""
-			if not target or not price then
+			local saving = string.find(tostring(move.planText), "desert", 1, true) ~= nil and os.clock() - (move.desertSeen or -99) < 60
+			if saving then
+				-- Keep what the desert step just said.
+			elseif not target or not price then
 				move.planText = move.moved and "Moved to the " .. here or "You live in the " .. here
 			elseif not needed and (anyUpgrade or (STATE.autoBuild == true and not build.full)) then
 				move.planText = string.format("Moving to the %s once the %s is full", there, here)
@@ -9032,7 +9071,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.32"
+STATE.version = "1.3.33"
 
 if running() then
 	elevate()
