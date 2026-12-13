@@ -62,6 +62,8 @@ local STATE = {
 	autoUnlockSlots = true,
 	autoEquipBest = true,
 	autoEquipTrail = true,
+	autoBuyTrail = true,
+	autoPresentShop = true,
 	sellMode = "Junk only",
 	autoClaim = true,
 	autoHatch = true,
@@ -142,6 +144,8 @@ local FLAG_KEYS = {
 	AutoUnlockSlots = "autoUnlockSlots",
 	AutoEquipBest = "autoEquipBest",
 	AutoEquipTrail = "autoEquipTrail",
+	AutoBuyTrail = "autoBuyTrail",
+	AutoPresentShop = "autoPresentShop",
 	AutoClaim = "autoClaim",
 	AutoHatch = "autoHatch",
 	AutoCodes = "autoCodes",
@@ -236,7 +240,7 @@ local function saveConfig()
 end
 STATE.writeConfig = saveConfig
 
-local stats = { tosses = 0, perfects = 0, lucky = 0, skips = 0, bubbles = 0, presents = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, trails = 0, sold = 0, soldCash = 0, claimed = 0, hatched = 0, best = 0, abuseTosses = 0 }
+local stats = { tosses = 0, perfects = 0, lucky = 0, skips = 0, bubbles = 0, presents = 0, benchSeconds = 0, strengthGained = 0, bars = 0, slots = 0, equips = 0, trails = 0, trailsBought = 0, boxes = 0, presentBuys = 0, sold = 0, soldCash = 0, claimed = 0, hatched = 0, best = 0, abuseTosses = 0 }
 STATE.stats = stats
 STATE.activity = {}
 
@@ -830,16 +834,26 @@ local function sellPlan()
 		return ids, total
 	end
 	local ids, total = collect(false)
+	-- A toss can bring back 3 pets, so selling one or two from a full bag isn't
+	-- enough: make room for at least MAKE_ROOM.
+	local MAKE_ROOM = 30
 	local loose = false
-	if #ids == 0 and STATE.sellMode ~= "All but the best" and bagFull() then
-		ids, total = collect(true)
-		loose = true
+	if #ids < MAKE_ROOM and STATE.sellMode ~= "All but the best" and bagFull() then
+		local looseIds, looseTotal = collect(true)
+		if #looseIds > #ids then
+			ids, total = looseIds, looseTotal
+			loose = true
+		end
 	end
 	-- Last resort: the bag is full of keepers too (Diamond and up everywhere).
 	-- Sell the cheapest 100 so tossing never stops. Favourites, the
 	-- pen, the game's best pets and HUGE / COLOSSAL / giants are never sold.
 	local cheapest = false
-	if #ids == 0 and STATE.sellMode ~= "All but the best" and bagFull() then
+	if #ids < MAKE_ROOM and STATE.sellMode ~= "All but the best" and bagFull() then
+		local chosen = {}
+		for _, id in ipairs(ids) do
+			chosen[id] = true
+		end
 		local pool = {}
 		for _, pet in ipairs(plan.pets or {}) do
 			local it = pet.it
@@ -851,7 +865,7 @@ local function sellPlan()
 					local okGiant, giant = pcall(Config.giantClass, w)
 					big = not okClass or not okGiant or giant ~= nil or (class ~= nil and (class.name == "HUGE" or class.name == "COLOSSAL"))
 				end
-				if not big then
+				if not big and not chosen[it.id] then
 					table.insert(pool, pet)
 				end
 			end
@@ -864,7 +878,7 @@ local function sellPlan()
 			table.insert(ids, pool[index].it.id)
 			total += tonumber(pool[index].price) or 0
 		end
-		cheapest = #ids > 0
+		cheapest = count > 0
 	end
 	return { ids = ids, total = total, plan = plan, loose = loose, cheapest = cheapest }
 end
@@ -902,7 +916,7 @@ end
 
 -- Shop: bench bars, pen slots, equip best ---------------------------------------
 
-local shop = { nextBench = 0, nextSlot = 0, nextEquip = 0, nextTrail = 0, lastText = "" }
+local shop: { [string]: any } = { nextBench = 0, nextSlot = 0, nextEquip = 0, nextTrail = 0, nextBuyTrail = 0, lastText = "" }
 local Trails = gameModule(Shared, "Trails")
 
 local function nextBar()
@@ -914,6 +928,183 @@ local function nextBar()
 end
 STATE.nextBar = nextBar
 
+-- Since the 13 Dec update the top bars also need a level (Config.barLocked
+-- returns locked, level). The server refuses them until then.
+function shop.barLock()
+	local d = data()
+	if not d or not Config or type(Config.barLocked) ~= "function" then
+		return false, nil
+	end
+	local ok, locked, level = pcall(Config.barLocked, d, (tonumber(d.Bench) or 0) + 2)
+	if not ok or locked ~= true then
+		return false, nil
+	end
+	local okNow, now = pcall(Config.reachedLevel, d)
+	return true, tonumber(level), okNow and tonumber(now) or nil
+end
+function shop.barText()
+	local bar = nextBar()
+	if not bar then
+		return "Every bar bought"
+	end
+	local locked, level, now = shop.barLock()
+	local text = "Next bar: " .. tostring(bar.name) .. " · $" .. shortNumber(bar.cost)
+	if locked then
+		text = text .. " · needs level " .. tostring(level or "?") .. (now and " (you're " .. tostring(now) .. ")" or "")
+	end
+	return text
+end
+STATE.barText = shop.barText
+
+-- The best trail you can buy with cash right now: open to you, better than every
+-- trail you own. Never sends the Robux flag.
+function shop.trailToBuy(d)
+	if not Trails or type(Trails.List) ~= "table" then
+		return nil
+	end
+	local owned, pick = 0, nil
+	for _, trail in ipairs(Trails.List) do
+		local okOwn, owns = pcall(Trails.owns, d, trail.id)
+		if okOwn and owns then
+			owned = math.max(owned, tonumber(trail.mult) or 0)
+		end
+	end
+	for _, trail in ipairs(Trails.List) do
+		local mult, cost = tonumber(trail.mult) or 0, tonumber(trail.cost)
+		local okOwn, owns = pcall(Trails.owns, d, trail.id)
+		if okOwn and not owns and cost and cost > 0 and cost <= cash() and mult > owned and (not pick or mult > (tonumber(pick.mult) or 0)) then
+			local okOpen, open = true, true
+			if type(Trails.isOpen) == "function" then
+				okOpen, open = pcall(Trails.isOpen, trail, d)
+			end
+			if okOpen and open then
+				pick = trail
+			end
+		end
+	end
+	return pick
+end
+STATE.trailToBuy = function()
+	local d = data()
+	return d and shop.trailToBuy(d)
+end
+
+-- Present Shop (Winter Pass): weekly items and 10 Mystery Boxes a day, paid with
+-- presents you popped. The Robux packs, skips, restock and Gold Pass are never
+-- touched. Saves for the Rainbow Egg, Frozen Pet and Lucky Throws first.
+shop.Winter = gameModule(Shared, "WinterPass")
+shop.presentWait = {}
+function shop.randomAllowed()
+	if shop.randomOk == nil then
+		local ok, info = pcall(function()
+			return game:GetService("PolicyService"):GetPolicyInfoForPlayerAsync(LocalPlayer)
+		end)
+		elevate()
+		if not ok or type(info) ~= "table" then
+			return false
+		end
+		shop.randomOk = info.ArePaidRandomItemsRestricted ~= true
+	end
+	return shop.randomOk
+end
+function shop.wallet()
+	local d = data()
+	local winter = d and d.Winter
+	return type(winter) == "table" and tonumber(winter.Balls) or 0
+end
+function shop.spend(key, label, payload)
+	local before = shop.wallet()
+	act("winter", payload)
+	if waitFor(function()
+		return shop.wallet() < before
+	end, 5) then
+		shop.presentWait[key] = os.clock() + 2
+		noteActivity("Present Shop: " .. label .. " (" .. (before - shop.wallet()) .. " presents)")
+		return true
+	end
+	shop.presentWait[key] = os.clock() + 300
+	return false
+end
+function shop.stepPresents(d)
+	local W = shop.Winter
+	if STATE.autoPresentShop ~= true or not W or type(d.Winter) ~= "table" or type(W.SHOP) ~= "table" then
+		return
+	end
+	local now = workspace:GetServerTimeNow()
+	local okOn, on = pcall(W.shopOn, now)
+	if not okOn or not on then
+		return
+	end
+	local okView, view = pcall(W.view, d.Winter, now)
+	if not okView or type(view) ~= "table" then
+		return
+	end
+	local function buy(id)
+		local item = W.shopById and W.shopById[id]
+		if not item or os.clock() < (shop.presentWait[id] or 0) or (item.random and not shop.randomAllowed()) then
+			return false, false
+		end
+		local okLeft, left = pcall(W.shopLeft, view, id, now)
+		if not okLeft or (tonumber(left) or 0) <= 0 then
+			return false, false
+		end
+		local okRoom, room = pcall(W.needsRoom, item.reward, now)
+		if okRoom and room and bagFull() then
+			return false, false
+		end
+		if shop.wallet() < item.cost then
+			return false, true
+		end
+		local okLabel, label = pcall(W.label, item.reward, now)
+		if shop.spend(id, okLabel and tostring(label) or id, { cmd = "buy", id = id, w = W.weekOf(now) }) then
+			stats.presentBuys += 1
+			return true, false
+		end
+		return false, false
+	end
+	for _, id in ipairs({ "rainbow", "frozen", "lucky" }) do
+		local done, saving = buy(id)
+		if done or saving then
+			return
+		end
+	end
+	if os.clock() >= (shop.presentWait.box or 0) and shop.randomAllowed() then
+		local okLeft, left = pcall(W.boxesLeft, view)
+		left = okLeft and tonumber(left) or 0
+		for _, count in ipairs({ 10, 3, 1 }) do
+			local okPrice, price = pcall(W.presentPrice, view, count)
+			if count <= left and okPrice and type(price) == "number" and price > 0 and price <= shop.wallet() then
+				if shop.spend("box", count .. " Mystery Box" .. (count == 1 and "" or "es"), { cmd = "present", n = count }) then
+					stats.boxes += count
+				end
+				return
+			end
+		end
+	end
+	-- 2x Lift only helps while you're lifting.
+	if benching() and buy("lift") then
+		return
+	end
+	if not buy("cash3") then
+		buy("cash1")
+	end
+end
+function shop.presentText()
+	local W, d = shop.Winter, data()
+	if not W or not d or type(d.Winter) ~= "table" then
+		return "No Present Shop right now"
+	end
+	local now = workspace:GetServerTimeNow()
+	local okOn, on = pcall(W.shopOn, now)
+	if not okOn or not on then
+		return "The Present Shop is closed"
+	end
+	local okView, view = pcall(W.view, d.Winter, now)
+	local okLeft, left = pcall(W.boxesLeft, okView and view or d.Winter)
+	return shortNumber(shop.wallet()) .. " presents · " .. tostring(okLeft and left or "?") .. " Mystery Boxes left today"
+end
+STATE.presentText = shop.presentText
+
 local function stepShop()
 	local d = data()
 	if not d or tossInProgress() then
@@ -922,7 +1113,7 @@ local function stepShop()
 	-- Bench bars: more Strength every lift. Paid with cash ("upgrade", "Bench").
 	local bar = nextBar()
 	if STATE.autoUpgradeBench and bar and type(bar.cost) == "number" and os.clock() >= shop.nextBench then
-		if cash() >= bar.cost then
+		if cash() >= bar.cost and not shop.barLock() then
 			local before = tonumber(d.Bench) or 0
 			act("upgrade", "Bench")
 			shop.nextBench = os.clock() + 2
@@ -936,7 +1127,7 @@ local function stepShop()
 				shop.nextBench = os.clock() + 60
 			end
 		end
-		shop.lastText = bar and ("Next bar: " .. tostring(bar.name) .. " $" .. shortNumber(bar.cost)) or "All bars bought"
+		shop.lastText = shop.barText()
 	elseif not bar then
 		shop.lastText = "All bars bought"
 	end
@@ -977,6 +1168,25 @@ local function stepShop()
 			shop.nextEquip = os.clock() + 90
 		end
 	end
+	-- Buy a better trail with cash, after the next bar if that one is in reach.
+	if STATE.autoBuyTrail and Trails and os.clock() >= shop.nextBuyTrail then
+		shop.nextBuyTrail = os.clock() + 10
+		local trail = shop.trailToBuy(d)
+		if trail then
+			act("trail", { id = trail.id })
+			if waitFor(function()
+				local now = data()
+				local ok, owns = pcall(Trails.owns, now or d, trail.id)
+				return ok and owns == true
+			end, 5) then
+				stats.trailsBought += 1
+				shop.nextTrail = 0
+				notify("New trail", (trail.name == "???" and "The secret top trail" or tostring(trail.name)) .. " (x" .. shortNumber(trail.mult) .. " Strength) for $" .. shortNumber(trail.cost))
+			else
+				shop.nextBuyTrail = os.clock() + 120
+			end
+		end
+	end
 	-- Best trail: the owned trail with the biggest x Strength. The game's trail
 	-- button takes off the one you're wearing, so only send it for a different
 	-- trail, and only for one you own (on a trail you don't own it buys it).
@@ -993,10 +1203,11 @@ local function stepShop()
 		if best and d.Trail ~= best.id then
 			act("trail", { id = best.id })
 			stats.trails += 1
-			noteActivity("Put on your best trail: " .. tostring(best.name) .. " (x" .. shortNumber(bestMult) .. ")")
+			noteActivity("Put on your best trail: " .. (best.name == "???" and "the secret top trail" or tostring(best.name)) .. " (x" .. shortNumber(bestMult) .. ")")
 			shop.nextTrail = os.clock() + 30
 		end
 	end
+	shop.stepPresents(d)
 end
 
 -- Free rewards ----------------------------------------------------------------
@@ -1042,9 +1253,29 @@ local function stepHatch(force)
 	return count
 end
 
+-- Like codes: every 10,000 likes the game makes a new one (20KLIKES, 30KLIKES...)
+-- and puts the newest on the LikeCode attribute.
+function claims.allCodes()
+	local list = table.clone(CODES)
+	local newest = workspace:GetAttribute("LikeCode")
+	if type(newest) == "string" and newest ~= "" then
+		local top = tonumber(string.match(newest, "^(%d+)KLIKES$"))
+		for thousands = 10, math.min(top or 0, 1000), 10 do
+			local code = thousands .. "KLIKES"
+			if not table.find(list, code) then
+				table.insert(list, code)
+			end
+		end
+		if not table.find(list, newest) then
+			table.insert(list, newest)
+		end
+	end
+	return list
+end
+
 local function redeemCodes(force)
 	local count = 0
-	for _, code in ipairs(CODES) do
+	for _, code in ipairs(claims.allCodes()) do
 		if force or STATE.codesUsed[code] ~= true then
 			act("code", code)
 			STATE.codesUsed[code] = true
@@ -1315,7 +1546,7 @@ local function throwStuck(d)
 		return "you're max lift"
 	end
 	if not liftHelps(d) then
-		return "your toss is at the top arena's cap (new arena Sun 13 Dec)"
+		return "your toss is at the top arena's cap"
 	end
 	local strengthNow = tonumber(d.Strength) or 0
 	if benching() then
@@ -2984,24 +3215,28 @@ local function installHub()
 		blizzardInfo = info(stormBox, "Storm", "Checking...")
 
 		local newsBox = section(abuseTab, "Update", "newspaper")
-		info(newsBox, "Update 2: Blizzard Part 2", "3 new arenas (Clockwork Heavens, Starlit Garden, Mirror Realm), 18 new pets, 12 new bars, Blizzards, daily quests, Pet Index (up to +100%) and the in-game Auto Toss pass.\nNext: Sunday 13 Dec, The Origin (arena 22), Winter Pass and 6 new bars.")
+		info(newsBox, "13 Dec update", "New top arena, new bars (the top ones need a level too), a new x10,935 trail and the Present Shop: spend the presents you pop on eggs, Lucky Throws and 10 Mystery Boxes a day. The hub does all of it.")
 	end
 
 	local upgradeInfo
 	do
 		local benchBox = section(upgradeTab, "Bench & Pen", "dumbbell")
-		toggle(benchBox, "Auto Buy Bars", "autoUpgradeBench", "Buys the next bench bar as soon as you have the cash (more Strength per lift)")
+		toggle(benchBox, "Auto Buy Bars", "autoUpgradeBench", "Buys the next bench bar as soon as you have the cash and the level (more Strength per lift)")
 		toggle(benchBox, "Auto Buy Pen Slots", "autoUnlockSlots", "Buys pen slots with cash. Robux-only slots are never touched")
 		toggle(benchBox, "Auto Equip Best", "autoEquipBest", "Puts your best pets in the pen when you get a better one")
-		toggle(benchBox, "Auto Equip Best Trail", "autoEquipTrail", "Wears your best trail (biggest x Strength) and puts it back on if it comes off. Only trails you own, never buys one")
+		toggle(benchBox, "Auto Equip Best Trail", "autoEquipTrail", "Wears your best trail (biggest x Strength) and puts it back on if it comes off. Only trails you own")
+		toggle(benchBox, "Auto Buy Best Trail", "autoBuyTrail", "Buys the best trail you can afford with cash when it beats the one you have (more Strength per lift). Never spends Robux")
 		upgradeInfo = info(benchBox, "Next", "Checking...")
+		local presentBox = section(upgradeTab, "Present Shop", "gift")
+		toggle(presentBox, "Auto Spend Presents", "autoPresentShop", "Buys the weekly items (Rainbow Egg, Frozen Pet and Lucky Throws first) and opens your 10 Mystery Boxes a day with the presents you pop. Never spends Robux")
+		STATE.presentInfo = info(presentBox, "Presents", "Checking...")
 	end
 
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
 		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily quests, Pet Index, Xmas Booth, free Forever rewards, playtime gifts and offline cash")
 		toggle(claimBox, "Auto Hatch Pen Eggs", "autoHatch", "Hatches eggs in your pen as soon as they are ready")
-		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Tries every known code once: " .. table.concat(CODES, ", "))
+		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Tries every known code once, and new like codes (like 40KLIKES) as soon as they come out")
 		button(claimBox, "Redeem Codes Again", "Sends every known code again", "ticket", function()
 			task.spawn(function()
 				local count = STATE.redeemCodes(true)
@@ -3242,7 +3477,6 @@ local function installHub()
 		else
 			setInfo(boardModeInfo, "Off")
 		end
-		local bar = STATE.nextBar()
 		local slotText = ""
 		local slots = tonumber(d.Slots) or 0
 		if Config and slots < (tonumber(Config.CASH_SLOTS) or 0) and type(Config.slotCost) == "function" then
@@ -3251,7 +3485,10 @@ local function installHub()
 		else
 			slotText = "\nPen: every cash slot bought"
 		end
-		setInfo(upgradeInfo, (bar and ("Next bar: " .. tostring(bar.name) .. " · $" .. shortNumber(bar.cost)) or "Every bar bought") .. slotText .. "\nYou have $" .. shortNumber(cash()))
+		setInfo(upgradeInfo, STATE.barText() .. slotText .. "\nYou have $" .. shortNumber(cash()))
+		if STATE.presentInfo then
+			setInfo(STATE.presentInfo, STATE.presentText())
+		end
 	end
 
 	task.spawn(function()
@@ -3352,7 +3589,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.0"
+STATE.version = "1.5.0"
 
 if running() then
 	elevate()
