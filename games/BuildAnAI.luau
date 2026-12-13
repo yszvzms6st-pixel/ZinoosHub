@@ -9097,7 +9097,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.34"
+STATE.version = "1.3.35"
 
 if running() then
 	elevate()
@@ -9148,6 +9148,60 @@ task.spawn(function()
 	while running() do
 		pcall(hidePausePopup)
 		task.wait(1)
+	end
+end)
+
+-- Lag fix. A lead pulled out of a box stays tied to that box in the game's own
+-- cable script. When the box or the lead is gone the script never forgets it,
+-- and every frame it searches the whole building for each dead lead's box. A
+-- few hundred of those take the game down to 4 fps, so forget them for it.
+STATE.lag = { cleared = 0 }
+function STATE.clearDeadLeads()
+	local lag = STATE.lag
+	local read = debug.getupvalues or getupvalues
+	if not lag.cords and type(read) == "function" then
+		local script = LocalPlayer.PlayerScripts.Client.Init.Power.CableController
+		for _, fn in pairs(require(script)) do
+			for _, value in pairs(type(fn) == "function" and read(fn) or {}) do
+				if type(value) == "table" and type(rawget(value, "Trailing")) == "table" and type(rawget(value, "Ropes")) == "table" then
+					lag.cords = value
+				end
+			end
+			if lag.cords then
+				break
+			end
+		end
+		elevate()
+	end
+	local trailing = lag.cords and lag.cords.Trailing
+	if type(trailing) ~= "table" then
+		return 0
+	end
+	-- Only what was already gone last time: a new lead can take a moment.
+	local gone, count = {}, 0
+	for item in pairs(trailing) do
+		local model = type(item) == "table" and item.Model
+		if typeof(model) == "Instance" and not model:IsDescendantOf(Workspace) then
+			gone[item] = true
+		end
+	end
+	for item in pairs(gone) do
+		if lag.gone and lag.gone[item] then
+			trailing[item] = nil
+			gone[item] = nil
+			count += 1
+		end
+	end
+	lag.gone = gone
+	lag.cleared += count
+	return count
+end
+task.spawn(function()
+	elevate()
+	task.wait(3)
+	while running() do
+		pcall(STATE.clearDeadLeads)
+		task.wait(5)
 	end
 end)
 
