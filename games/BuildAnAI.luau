@@ -392,6 +392,11 @@ local function myLot()
 	return nil
 end
 STATE.myLot = myLot
+-- The marked rack bays. The desert hall also has a floor mesh with the same name.
+function STATE.floorPaint(lot)
+	local shell = lot.Building:FindFirstChild("Shell")
+	return shell and shell:FindFirstChild("FloorPaint") or lot.Building:FindFirstChild("FloorPaint", true)
+end
 
 local function cash()
 	local d = data()
@@ -2258,7 +2263,9 @@ function build.pending(id)
 	local d = data()
 	local count = 0
 	for _, order in pairs(d and d.Economy and type(d.Economy.Orders) == "table" and d.Economy.Orders or {}) do
-		if type(order) == "table" and order.Id == id then
+		-- Orders wait at the place you bought them for, so only count the ones coming here.
+		local here = type(order) ~= "table" or order.Site == nil or order.Site == (LocalPlayer:GetAttribute("SiteLive") or "Street")
+		if type(order) == "table" and order.Id == id and here then
 			count += tonumber(order.Count) or 1
 		end
 	end
@@ -3225,7 +3232,7 @@ local function followGoal(lot, cash)
 			move.lastText = "Can't see the rack yet"
 			return true
 		end
-		local paint = lot.Building:FindFirstChild("FloorPaint", true)
+		local paint = STATE.floorPaint(lot)
 		local bay
 		for _, mark in ipairs(paint and paint:GetChildren() or {}) do
 			if string.sub(mark.Name, 1, 5) == "Bay_A" then
@@ -4478,7 +4485,7 @@ end
 -- A bay with no rack in it and a live power feed. Row A first, then B, C...
 -- A tap that is not live yet (rows C onward, until the electrician wires the pod) is skipped.
 local function freeBay(lot, liquid)
-	local paint = lot.Building:FindFirstChild("FloorPaint", true)
+	local paint = STATE.floorPaint(lot)
 	local outlets = lot.Building:FindFirstChild("Outlets")
 	local marks = {}
 	local taps = lot.Building:FindFirstChild("Taps")
@@ -4529,7 +4536,7 @@ end
 -- Where a rack stands in its bay: copied from a rack already bolted in (the
 -- game says "Not steady there" half a stud out).
 local function rackSpot(lot, mark)
-	local paint = lot.Building:FindFirstChild("FloorPaint", true)
+	local paint = STATE.floorPaint(lot)
 	for _, rack in ipairs(boltedRacks(lot)) do
 		local own = paint and paint:FindFirstChild("Bay_" .. tostring(rack:GetAttribute("Bay")))
 		if own then
@@ -4999,7 +5006,7 @@ end
 -- A row A bay with no rack whose drop only feeds floor PCs (a drop splitter or
 -- a PC lead): what's on it is worth far less than a rack of server nodes.
 local function crowdedBay(lot)
-	local paint = lot.Building:FindFirstChild("FloorPaint", true)
+	local paint = STATE.floorPaint(lot)
 	local outlets = lot.Building:FindFirstChild("Outlets")
 	local marks = {}
 	for _, mark in ipairs(paint and paint:GetChildren() or {}) do
@@ -6492,6 +6499,20 @@ do
 		if os.clock() < hall.waitUntil then
 			return false
 		end
+		-- Orders only land at the place you bought them for, and they block new ones
+		-- out there. Let them arrive first.
+		local coming, d = 0, data()
+		for _, order in pairs(d and d.Economy and type(d.Economy.Orders) == "table" and d.Economy.Orders or {}) do
+			if type(order) == "table" and (order.Site == nil or order.Site == "Street") then
+				coming += 1
+			end
+		end
+		hall.leaveBy = hall.leaveBy or os.clock() + 180
+		if coming > 0 and os.clock() < hall.leaveBy then
+			move.planText = "The desert hall is ready. Leaving when your last deliveries land"
+			return false
+		end
+		hall.leaveBy = nil
 		move.planText = "Now: going out to the desert hall"
 		emptyHands(myLot())
 		local ok, why = hall.drive("Desert")
@@ -6533,7 +6554,8 @@ do
 	end
 	local function findDrum(lot)
 		for _, item in ipairs(lot.Objects:GetChildren()) do
-			if item:GetAttribute("PartId") == "FiberDrum" and item:GetAttribute("Kind") ~= "Box" then
+			-- Never opened: you carry it as it comes, like a reel of lights.
+			if item:GetAttribute("Contains") == "FiberDrum" or item:GetAttribute("PartId") == "FiberDrum" then
 				return item
 			end
 		end
@@ -6550,23 +6572,15 @@ do
 		build.planText = "Now: laying the fiber for row " .. letter
 		local drum = findDrum(lot)
 		if not drum then
-			local box = closedBox(lot, "FiberDrum")
-			if not box and build.pending("FiberDrum") == 0 then
+			if build.pending("FiberDrum") == 0 then
 				local ok, why = buy("FiberDrum", math.clamp(rowsLeft, 1, 3))
 				if not ok then
 					return false, "couldn't buy a fiber drum: " .. tostring(why)
 				end
 			end
 			waitFor(function()
-				return findDrum(lot) or closedBox(lot, "FiberDrum")
+				return findDrum(lot)
 			end, 150, build, "Waiting for the fiber drum")
-			box = closedBox(lot, "FiberDrum")
-			if not findDrum(lot) and box then
-				emptyHands(lot)
-				walkNear(box, 4)
-				invoke("PartIntent", "OpenBox", box:GetAttribute("Uid"))
-				task.wait(0.8)
-			end
 			drum = findDrum(lot)
 			if not drum then
 				return false, "the fiber drum didn't arrive"
@@ -6598,7 +6612,18 @@ do
 		if not standAt(Vector3.new(from.X, from.Y, middle)) then
 			walkNear(head, 5)
 		end
-		local ok, reply, why = invoke("FiberIntent", "Start", uid, letter)
+		local ok, reply, why
+		for try = 1, 3 do
+			ok, reply, why = invoke("FiberIntent", "Start", uid, letter)
+			-- The server can still think you're back where the drum was.
+			if ok == true or reply ~= "TooFar" then
+				break
+			end
+			if try == 2 then
+				walkNear(head, 3)
+			end
+			task.wait(0.6)
+		end
 		if ok ~= true then
 			emptyHands(lot)
 			return false, tostring(why or reply)
@@ -6722,6 +6747,96 @@ do
 		return done, why
 	end
 
+	-- The electrician ------------------------------------------------------------------
+	-- The hall comes with no power and no coolant. Each pod is two rows: its wiring
+	-- first, then its liquid loop, one job at a time.
+	local function crewDone(d, id)
+		for piece in string.gmatch(tostring(me("ContractorOwned") or ""), "[^,]+") do
+			if piece == id then
+				return true
+			end
+		end
+		for _, place in ipairs({ d.Premises, type(d.Sites) == "table" and d.Sites.Desert }) do
+			for _, item in pairs(type(place) == "table" and type(place.Upgrades) == "table" and place.Upgrades or {}) do
+				if item == id then
+					return true
+				end
+			end
+		end
+		return false
+	end
+	-- Power and coolant both on over a bay.
+	local function bayLive(lot, bay)
+		local taps, ctaps = lot.Building:FindFirstChild("Taps"), lot.Building:FindFirstChild("CTaps")
+		local tap, ctap = taps and taps:FindFirstChild("Tap" .. bay), ctaps and ctaps:FindFirstChild("CTap" .. bay)
+		return tap ~= nil and ctap ~= nil and tap:GetAttribute("Live") == true and ctap:GetAttribute("Live") == true
+	end
+	local function racked(lot)
+		local used = {}
+		for _, rack in ipairs(boltedRacks(lot)) do
+			used[tostring(rack:GetAttribute("Bay"))] = true
+		end
+		return used
+	end
+	function hall.wire(lot, d, cash)
+		local jobs = Core.Contractor and Core.Contractor.Jobs or {}
+		local active = me("ContractorJob")
+		if type(active) == "string" and active ~= "" then
+			hall.wiring = "Brightwire is on the " .. tostring(jobs[active] and jobs[active].Name or active)
+			return
+		end
+		hall.wiring = nil
+		local want
+		local thermo = lot.Building:FindFirstChild("Thermometer", true)
+		if thermo and thermo:GetAttribute("Heat") ~= nil and thermo:GetAttribute("Heat") ~= "Ok" then
+			for number = 5, 8 do
+				want = want or (not crewDone(d, "DesertChiller" .. number) and "DesertChiller" .. number) or nil
+			end
+		end
+		if not want then
+			-- Bays you could fill right now. The next pod waits until they're nearly gone.
+			local open, used = 0, racked(lot)
+			for _, letter in ipairs(ROWS) do
+				for number = 1, 10 do
+					local bay = letter .. number
+					if bayLive(lot, bay) and not used[bay] and not hall.taken[bay] then
+						open += 1
+					end
+				end
+			end
+			for pod = 1, 6 do
+				for _, id in ipairs({ "DesertPod" .. pod, "DesertLoop" .. pod }) do
+					want = want or (not crewDone(d, id) and id) or nil
+				end
+			end
+			if want and open > 4 then
+				return
+			end
+		end
+		local job = want and jobs[want]
+		if not job then
+			return
+		end
+		local price = tonumber(job.Price) or math.huge
+		if cash < price * 1.05 then
+			hall.wiring = string.format("Saving for the %s ($%s)", tostring(job.Name or want), shortNumber(price))
+			return
+		end
+		if os.clock() - (goalOrderedAt[want] or -math.huge) < 45 then
+			return
+		end
+		goalOrderedAt[want] = os.clock()
+		local ok, reply, why = invoke("ContractorIntent", "Order", want)
+		if ok == true then
+			hall.wiring = "Brightwire is on the " .. tostring(job.Name or want)
+			move.lastText = "Hired Brightwire: " .. tostring(job.Name or want)
+			noteActivity(move.lastText)
+			notify("Electrician", tostring(job.Name or want) .. " is on the way")
+		else
+			move.lastText = tostring(job.Name or want) .. ": " .. tostring(why or reply)
+		end
+	end
+
 	-- Technicians ---------------------------------------------------------------------
 	local function crew(d)
 		local list = {}
@@ -6778,7 +6893,7 @@ do
 			for number = 1, 10 do
 				local bay = letter .. number
 				if def.Fiber ~= true or isLaid(lot, d, letter) then
-					if not hall.taken[bay] and placed < 8 and active < (tonumber(Core.Staff.MaxOrders) or 24) and have < goal and running() then
+					if not hall.taken[bay] and bayLive(lot, bay) and placed < 8 and active < (tonumber(Core.Staff.MaxOrders) or 24) and have < goal and running() then
 						if cash < price + wage * 4 * 10 then
 							short = true
 						else
@@ -6850,6 +6965,7 @@ do
 
 	-- One round of work at the hall.
 	function hall.step(lot, d, cash)
+		move.planText = hall.wiring or "Working at the desert hall. Your warehouse keeps earning"
 		if STATE.autoBuild ~= true then
 			return
 		end
@@ -6859,6 +6975,8 @@ do
 				powerOn(machine)
 			end
 		end
+		hall.wire(lot, d, cash)
+		move.planText = hall.wiring or move.planText
 		hall.staff(lot, d, cash)
 		if os.clock() < hall.waitUntil then
 			return
@@ -6872,9 +6990,13 @@ do
 		-- Row A's fiber, then the first server by hand, then the other rows.
 		local byHand = not handBuilt("GenA", d) and "GenA" or genReady("GenB", d) and not handBuilt("GenB", d) and "GenB" or nil
 		local ok, why
-		if todo[1] == "A" or (todo[1] and not byHand) then
+		local place = freeBay(lot, true) ~= nil or #boltedRacks(lot) > 0
+		if todo[1] == "A" or (todo[1] and not (byHand and place)) then
 			ok, why = hall.layRow(lot, d, todo[1], #todo)
-		elseif byHand and (byHand == "GenA" or freeBay(lot, true) or crateOf(lot, RACK)) then
+		elseif byHand and not place then
+			build.planText = hall.wiring or "Waiting for power and coolant at the first racks"
+			return
+		elseif byHand then
 			ok, why = hall.byHand(lot, d, cash, byHand)
 		elseif me("StaffUnlocked") ~= true and byHand == nil then
 			build.planText = "Waiting for the game to unlock technicians"
@@ -6884,6 +7006,7 @@ do
 		end
 		if ok == true then
 			hall.failed = 0
+			move.lastText = build.lastText
 			rig.nextAt = os.clock() + 1
 			recycleBoxes(lot)
 		elseif ok == false then
@@ -7099,6 +7222,9 @@ local function stepRig()
 			local before = move.planText
 			move.planText = ""
 			stepDesert(lot, d, cash)
+			if myLot() ~= lot then
+				return
+			end
 			if move.planText == "" then
 				move.planText = before
 			else
@@ -9721,7 +9847,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.37"
+STATE.version = "1.3.38"
 
 if running() then
 	elevate()
