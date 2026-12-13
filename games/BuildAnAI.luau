@@ -398,6 +398,17 @@ function STATE.floorPaint(lot)
 	return shell and shell:FindFirstChild("FloorPaint") or lot.Building:FindFirstChild("FloorPaint", true)
 end
 
+-- The last few minutes of a run, when the glitches come. Big runs take hours, so
+-- the last tenth alone would stop the building for far too long.
+function STATE.runEnding(run)
+	local done, size = tonumber(run.Done) or 0, tonumber(run.Size) or math.huge
+	if run.Active ~= true or done < size * 0.9 then
+		return false
+	end
+	local rate = tonumber(LocalPlayer:GetAttribute("RunRate")) or 0
+	return rate <= 0 or (size - done) / rate <= 240
+end
+
 local function cash()
 	local d = data()
 	return d and type(d.Economy) == "table" and tonumber(d.Economy.Cash) or 0
@@ -6893,6 +6904,88 @@ do
 		end
 		return reply == true, tostring(code or ""), tostring(text or code or "no")
 	end
+	-- Hires the fastest technicians that pay for themselves, and swaps slower ones out
+	-- for them. `left` is how many racks there still are to build. The game puts new
+	-- people on the board every 5 minutes: slot 1 is always the free one.
+	function hall.crew(d, cash, left, rackTF, want)
+		local staff, hired = Core.Staff, crew(d)
+		if not Core.Crew then
+			local ok, mod = pcall(function()
+				return require(ReplicatedStorage.Shared.Core.Crew)
+			end)
+			elevate()
+			Core.Crew = ok and type(mod) == "table" and mod or {}
+		end
+		local ok, board = pcall(function()
+			return Core.Crew.Applicants(Core.Crew.Read(d.Staff), nil, "Technician")
+		end)
+		elevate()
+		board = ok and type(board) == "table" and board or {}
+		local function speedOf(trait)
+			local def = type(staff.Traits) == "table" and staff.Traits[trait or "Plain"]
+			return def and tonumber(def.Speed) or 1
+		end
+		local total, slowest = 0, nil
+		for _, person in ipairs(hired) do
+			total += speedOf(person.Trait)
+			if not slowest or speedOf(person.Trait) < speedOf(slowest.Trait) then
+				slowest = person
+			end
+		end
+		local minutes = 0
+		for _, step in ipairs(type(staff.Steps) == "table" and staff.Steps or {}) do
+			minutes += (tonumber(step.Minutes) or 0) * (step.Id == "Node" and 4 or 1)
+		end
+		minutes = minutes > 0 and minutes or 12
+		local compute = math.max(num("SiteCompute"), 1)
+		local perRack = num("IncomePerMin") / compute * rackTF
+		-- What the extra speed earns: every rack left lands that much sooner.
+		local function worth(before, after, fee)
+			if fee <= 0 then
+				return true
+			end
+			local saved = left * minutes / math.max(before, 1) - left * minutes / math.max(after, 1)
+			return saved * left / 2 * perRack > fee * 3 and cash >= fee * 1.2
+		end
+		local full = #hired >= want
+		local from = full and slowest and speedOf(slowest.Trait) or 1
+		local best
+		for _, person in ipairs(board) do
+			if person.Taken ~= true then
+				local speed, fee = speedOf(person.Trait), tonumber(person.Fee) or 0
+				local good = full and speed > from + 0.01 or not full
+				if good and worth(total, total - from + speed, fee) then
+					if not best or speed > best.speed or (speed == best.speed and fee < best.fee) then
+						best = { key = person.Key, speed = speed, fee = fee, name = person.Name, trait = person.Trait }
+					end
+				end
+			end
+		end
+		if not best and not full then
+			best = { key = "Technician:1", speed = 1, fee = 0, name = "a technician", trait = "Plain" }
+		end
+		if not best then
+			return false
+		end
+		if full then
+			local gone, _, text = ask("LetGo", slowest.Id)
+			if not gone then
+				build.lastText = "Swapping a technician: " .. text
+				return false
+			end
+			task.wait(0.4)
+		end
+		local took, _, text = ask("HireApplicant", best.key)
+		if not took then
+			build.lastText = "Hiring a technician: " .. text
+			return false
+		end
+		local extra = best.speed > 1 and string.format(" (%s, %d%% faster)", tostring(best.trait), math.floor((best.speed - 1) * 100 + 0.5)) or ""
+		build.lastText = "Hired " .. tostring(best.name) .. extra
+		noteActivity(build.lastText .. " for the desert hall")
+		task.wait(0.4)
+		return true
+	end
 	-- Orders the best racks you can pay for in rows with fiber, keeps just enough
 	-- technicians for them, and lets them go when there's nothing left to build.
 	function hall.staff(lot, d, cash)
@@ -6978,15 +7071,28 @@ do
 			else
 				hall.jamTold = nil
 			end
-			local want = math.min(active, 4)
-			for _ = #hired + 1, want do
-				local ok, _, text = ask("HireApplicant", "Technician:1")
-				if not ok then
-					build.lastText = "Hiring a technician: " .. text
+			local want = math.min(active, tonumber(Core.Staff.MaxHired) or 4)
+			-- Racks still to build: the ones on order, plus every empty bay your AI can use.
+			local used, empty = {}, 0
+			for _, rack in ipairs(boltedRacks(lot)) do
+				used[tostring(rack:GetAttribute("Bay"))] = true
+			end
+			for _, order in pairs(type(d.Staff.Orders) == "table" and d.Staff.Orders or {}) do
+				if type(order) == "table" and order.State ~= "Done" then
+					used[tostring(order.Bay)] = true
+				end
+			end
+			for _, letter in ipairs(ROWS) do
+				for number = 1, 10 do
+					empty += used[letter .. number] and 0 or 1
+				end
+			end
+			local left = active + math.clamp(math.ceil((goal - have) / math.max(rackTF, 1)), 0, empty)
+			for _ = 1, 4 do
+				if not hall.crew(data() or d, tonumber(d.Economy and d.Economy.Cash) or cash, left, rackTF, want) then
 					break
 				end
-				noteActivity("Hired a technician for the desert hall")
-				task.wait(0.4)
+				task.wait(0.6)
 			end
 		elseif #hired > 0 then
 			-- They get paid even when there's nothing to do. Ones you paid a fee for stay.
@@ -7248,7 +7354,7 @@ local function stepRig()
 	end
 	-- Never in the last stretch of a run, when the glitches come.
 	local run = type(d.Training) == "table" and type(d.Training.Run) == "table" and d.Training.Run or {}
-	if run.Active == true and (tonumber(run.Done) or 0) >= (tonumber(run.Size) or math.huge) * 0.9 then
+	if STATE.runEnding(run) then
 		rig.planText = "Waiting for the end of this run"
 		build.planText = rig.planText
 		return
@@ -8088,7 +8194,7 @@ do
 		end
 		-- Not near the end of a run, when a cord can pop out.
 		local run = type(d.Training) == "table" and type(d.Training.Run) == "table" and d.Training.Run or {}
-		if run.Active == true and (tonumber(run.Done) or 0) >= (tonumber(run.Size) or math.huge) * 0.9 then
+		if STATE.runEnding(run) then
 			return
 		end
 		decor.nextAt = os.clock() + 3
@@ -9898,7 +10004,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.39"
+STATE.version = "1.3.40"
 
 if running() then
 	elevate()
