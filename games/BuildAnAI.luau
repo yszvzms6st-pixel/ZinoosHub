@@ -6688,6 +6688,33 @@ do
 	local function handBuilt(kind, d)
 		return type(d.HandBuilt) == "table" and d.HandBuilt[CLASS[kind]] ~= nil
 	end
+	-- A rack with your own server in it and rails still free. Technician orders for
+	-- those can finish and then never land, which holds up every rack after them, so
+	-- the hub fills them itself.
+	function hall.openRack(lot, kind)
+		local def = kinds()[kind]
+		for _, item in ipairs(boltedRacks(lot)) do
+			if def and item:GetAttribute("PartId") == RACK and rackReady(item) and item:GetAttribute("CoolantLive") == true and freeRail(lot, item) then
+				for _, machine in ipairs(machines(lot)) do
+					if machine.model:GetAttribute("On") == item:GetAttribute("Uid") and machine.model:GetAttribute("PartId") == def.Chassis then
+						return item
+					end
+				end
+			end
+		end
+		return nil
+	end
+	-- Racks the technicians finished more than 90 seconds ago that still aren't in.
+	function hall.jammed(d)
+		local count = 0
+		local staff = type(d.Staff) == "table" and d.Staff or {}
+		for _, order in pairs(type(staff.Orders) == "table" and staff.Orders or {}) do
+			if type(order) == "table" and order.State == "Done" and not order.Placed and os.time() - (tonumber(order.Done) or os.time()) > 90 then
+				count += 1
+			end
+		end
+		return count
+	end
 	-- Builds one next-gen server by hand, in the first rack.
 	function hall.byHand(lot, d, cash, kind)
 		local def, parts = kinds()[kind], recipe(kind)
@@ -6733,15 +6760,16 @@ do
 		if not node then
 			plan.wanted[def.Chassis] = 1
 			if cash < nodeCost(kind) * 1.1 then
-				build.planText = string.format("Next: the first %s server by hand ($%s)", tostring(def.NodeName), shortNumber(nodeCost(kind) * 1.1))
+				build.planText = string.format("Next: a %s server by hand ($%s)", tostring(def.NodeName), shortNumber(nodeCost(kind) * 1.1))
 				return nil
 			end
 		end
-		build.planText = "Now: building the first " .. tostring(def.NodeName) .. " by hand"
+		local first = not handBuilt(kind, d)
+		build.planText = string.format("Now: building %s %s by hand in rack %s", first and "the first" or "a", tostring(def.NodeName), tostring(rack:GetAttribute("Bay")))
 		local done, why = buildNode(lot, plan)
 		if done then
 			build.built += 1
-			build.lastText = "First " .. tostring(def.NodeName) .. " running"
+			build.lastText = (first and "First " or "Another ") .. tostring(def.NodeName) .. " running"
 			noteActivity(build.lastText)
 		end
 		return done, why
@@ -6883,14 +6911,21 @@ do
 		local rules = type(Core.Staff.Wage) == "table" and Core.Staff.Wage or {}
 		local wage = tonumber(rules.PerMinute) or 2000000
 		local active, hired = activeOrders(d), crew(d)
+		local jam = hall.jammed(d)
+		for _, rack in ipairs(boltedRacks(lot)) do
+			hall.taken[tostring(rack:GetAttribute("Bay"))] = true
+		end
 		-- Enough for what you're training now: more than that earns nothing.
 		local gen = tonumber(d.Training and d.Training.Gen) or 0
 		local aim = genDef(gen + 1) or genDef(gen)
 		local goal = aim and tonumber(aim.DemandCap) or math.huge
 		local have = num("SiteCompute") + num("AwayCompute") + active * rackTF
-		local short, placed = false, 0
+		local short, placed = jam > 0, 0
 		for _, letter in ipairs(ROWS) do
 			for number = 1, 10 do
+				if short then
+					break
+				end
 				local bay = letter .. number
 				if def.Fiber ~= true or isLaid(lot, d, letter) then
 					if not hall.taken[bay] and bayLive(lot, bay) and placed < 8 and active < (tonumber(Core.Staff.MaxOrders) or 24) and have < goal and running() then
@@ -6933,6 +6968,16 @@ do
 		if active > 0 then
 			hall.idleAt = nil
 			build.planText = string.format("Technicians are building %d rack%s at the desert hall", active, active == 1 and "" or "s")
+			if jam > 0 then
+				build.planText = string.format("%d finished rack%s stuck: this server isn't setting them down. Try Server Hop in the Player tab", jam, jam == 1 and " is" or "s are")
+				if hall.jamTold ~= true then
+					hall.jamTold = true
+					noteActivity("Technicians look stuck on this server. Try Server Hop")
+					notify("Technicians stuck", "Your racks are finished but this server isn't setting them down. Try Server Hop in the Player tab")
+				end
+			else
+				hall.jamTold = nil
+			end
 			local want = math.min(active, 4)
 			for _ = #hired + 1, want do
 				local ok, _, text = ask("HireApplicant", "Technician:1")
@@ -6969,6 +7014,11 @@ do
 		if STATE.autoBuild ~= true then
 			return
 		end
+		-- Left standing in the tunnel: go back inside.
+		local root, spawn = rootPart(), lot.Building:FindFirstChild("Spawn")
+		if root and spawn and flat(root.Position, spawn:GetPivot().Position) > 500 then
+			standAt(spawn:GetPivot().Position + Vector3.new(0, 2, 0))
+		end
 		for _, machine in ipairs(machines(lot)) do
 			local model = machine.model
 			if build.isServer(model) and model:GetAttribute("Rail") ~= nil and model:GetAttribute("Running") ~= true and machineTF(machine.tree) > 0 then
@@ -6989,6 +7039,7 @@ do
 		end
 		-- Row A's fiber, then the first server by hand, then the other rows.
 		local byHand = not handBuilt("GenA", d) and "GenA" or genReady("GenB", d) and not handBuilt("GenB", d) and "GenB" or nil
+		byHand = byHand or (hall.openRack(lot, "GenB") and "GenB") or (hall.openRack(lot, "GenA") and "GenA") or nil
 		local ok, why
 		local place = freeBay(lot, true) ~= nil or #boltedRacks(lot) > 0
 		if todo[1] == "A" or (todo[1] and not (byHand and place)) then
@@ -9847,7 +9898,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.38"
+STATE.version = "1.3.39"
 
 if running() then
 	elevate()
