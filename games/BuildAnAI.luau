@@ -417,7 +417,7 @@ end
 -- hub remembers where every cord was plugged in, picks the loose end up and
 -- plugs it back, and flips tripped breakers back on (only when the circuit
 -- isn't overloaded, or it would trip again straight away).
-local glitch = { ports = {}, fixed = 0, breakers = 0, lastText = "", busy = false, flipAt = {} }
+local glitch = { ports = {}, spots = {}, fixed = 0, breakers = 0, lastText = "", busy = false, flipAt = {} }
 local function cordEnds(lot)
 	local list = {}
 	local cables = lot and lot:FindFirstChild("Cables")
@@ -439,6 +439,7 @@ local function rememberPorts()
 		local port = plug:GetAttribute("Port")
 		if plug:GetAttribute("State") == "Plugged" and type(port) == "string" and port ~= "" then
 			glitch.ports[plug:GetAttribute("Uid")] = port
+			glitch.spots[plug:GetAttribute("Uid")] = plug:GetPivot().Position
 		end
 	end
 end
@@ -474,21 +475,49 @@ local function fixCords()
 			local hostName, name = string.match(port, "^([^/]+)/(.+)$")
 			local host = hostName and hostOf(lot, hostName)
 			if host and name then
+				-- A rack's port reads "Switch/Net2", but the game wants "Net2".
+				local short = string.match(name, "([^/]+)$")
+				if short and short ~= name and host:FindFirstChild("Port_" .. short, true) then
+					name = short
+				end
 				local intent = plug:GetAttribute("Intent")
 				intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent"
-				invoke(intent, "Take", uid)
-				task.wait(0.25)
-				local ok, reply, why = invoke(intent, "Plug", uid, host, name)
-				task.wait(0.3)
+				-- Your hands only reach a few studs, and in a warehouse the cord
+				-- can be right across the room: go to it, then to its port.
+				local ok, reply, why
+				for try = 1, 3 do
+					if STATE.goNear then
+						pcall(STATE.goNear, plug, try + 1)
+					end
+					ok, reply, why = invoke(intent, "Take", uid)
+					task.wait(0.2)
+					if plug:GetAttribute("State") == "Held" then
+						if STATE.goNear then
+							pcall(STATE.goNear, glitch.spots[uid] or host, try + 1)
+						end
+						ok, reply, why = invoke(intent, "Plug", uid, host, name)
+						task.wait(0.3)
+					end
+					if plug:GetAttribute("State") == "Plugged" or plug.Parent == nil then
+						break
+					end
+				end
 				if plug:GetAttribute("State") == "Plugged" then
 					glitch.fixed += 1
 					fixedAny = true
 					glitch.lastText = "Plugged the " .. tostring(plug:GetAttribute("Title") or "cord") .. " back in"
 					notify("Glitch fixed", glitch.lastText)
+					-- A server that went off with its cord needs its button.
+					if STATE.wakeServers then
+						pcall(STATE.wakeServers, lot)
+					end
 				else
 					glitch.lastText = "Couldn't replug the cord: " .. tostring(why or reply or ok)
 					-- Don't leave it in your hands.
 					invoke(intent, "PutBack", uid)
+					if plug:GetAttribute("State") == "Held" then
+						invoke(intent, "Drop", uid)
+					end
 				end
 			end
 		end
@@ -2664,6 +2693,31 @@ end
 
 STATE.goToPanel = function(panel)
 	walkNear(panel, 3)
+end
+STATE.goNear = function(target, gap)
+	return walkNear(target, gap)
+end
+-- Servers in a rack that are off: give them 2 s to come back by themselves,
+-- then press their buttons.
+STATE.wakeServers = function(lot)
+	local function off()
+		local list = {}
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			if item:GetAttribute("Rail") ~= nil and item:GetAttribute("Running") == false then
+				table.insert(list, item)
+			end
+		end
+		return list
+	end
+	STATE.settle(function()
+		return #off() == 0
+	end, 2)
+	for i, item in ipairs(off()) do
+		if i > 4 then
+			break
+		end
+		powerOn({ model = item })
+	end
 end
 
 -- A breaker carrying more than it safely can (or tripped by it): move the
@@ -8978,7 +9032,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.31"
+STATE.version = "1.3.32"
 
 if running() then
 	elevate()
