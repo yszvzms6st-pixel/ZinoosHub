@@ -5161,8 +5161,11 @@ end
 
 -- Tidy floor: empty boxes, spare PC leads and scrap cards go in the recycle bin.
 -- Only once you run server racks (the floor PC builder wants spare leads).
+-- `full`: every rack bay is done, so spare rack cords, patch leads, hoses and
+-- unopened server parts aren't waiting for anything either.
 local tidyAt = 0
-local function tidyUp(lot)
+local spareSeen = {}
+local function tidyUp(lot, full)
 	local bin = lot.Building:FindFirstChild("RecycleBin")
 	if not bin or #boltedRacks(lot) == 0 or os.clock() - tidyAt < 120 then
 		return false
@@ -5177,7 +5180,8 @@ local function tidyUp(lot)
 		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
 		local id = cable:GetAttribute("CableId")
 		local dangling = a and b and (a:GetAttribute("State") ~= "Plugged" or b:GetAttribute("State") ~= "Plugged")
-		if dangling and spareLead[id] and cable:GetAttribute("Fixed") ~= true and running() then
+		local spare = full and a and b and a:GetAttribute("State") == "Loose" and b:GetAttribute("State") == "Loose"
+		if dangling and (spareLead[id] or spare) and cable:GetAttribute("Fixed") ~= true and running() then
 			for _, plug in ipairs({ a, b }) do
 				if plug:GetAttribute("State") == "Plugged" then
 					walkNear(plug, 4)
@@ -5220,8 +5224,28 @@ local function tidyUp(lot)
 			end
 		end
 	end
+	-- A box of plain server parts nobody opened for 5 minutes. Graphics cards,
+	-- crate prizes and decor are never touched.
+	local serverPart = { Ram = true, Cpu = true, Psu = true, Motherboard = true, Cooler = true, Fan = true, Storage = true }
+	for _, item in ipairs(full and lot.Objects:GetChildren() or {}) do
+		local def = item:GetAttribute("Kind") == "Box" and partById[item:GetAttribute("Contains")]
+		if def and serverPart[def.Kind] and not def.Exclusive and item:GetAttribute("Open") ~= true and item:GetAttribute("State") == "Loose" and running() then
+			local uid = item:GetAttribute("Uid")
+			spareSeen[uid] = spareSeen[uid] or os.clock()
+			if os.clock() - spareSeen[uid] > 300 then
+				emptyHands(lot)
+				walkNear(item, 3)
+				local _, value = invoke("ShopIntent", "Sell", uid)
+				task.wait(0.4)
+				if item.Parent == nil then
+					binned += 1
+					rig.sold += tonumber(value) or 0
+				end
+			end
+		end
+	end
 	if binned > 0 then
-		build.lastText = string.format("Tidied up %d spare lead%s", binned, binned == 1 and "" or "s")
+		build.lastText = string.format("Tidied up %d leftover%s", binned, binned == 1 and "" or "s")
 		noteActivity(build.lastText)
 	end
 	return binned > 0
@@ -5826,6 +5850,8 @@ do
 
 	-- Leftovers for the old air servers: parts nothing here will use again. Won and
 	-- bought-in-the-Robux-shop parts are left alone.
+	-- Only computer parts: decor, carts and the like were bought on purpose.
+	local computerPart = { Gpu = true, Ram = true, Cpu = true, Psu = true, Motherboard = true, Cooler = true, Fan = true, Storage = true, Case = true }
 	local function sellLeftovers(lot)
 		local keep = { [NODE] = true, [RACK] = true, [BUILT] = true }
 		for _, part in ipairs(recipe()) do
@@ -5836,7 +5862,7 @@ do
 			local box = item:GetAttribute("Kind") == "Box"
 			local id = box and item:GetAttribute("Open") ~= true and item:GetAttribute("Contains") or not box and item:GetAttribute("PartId") or nil
 			local def = type(id) == "string" and partById[id] or nil
-			local free = item:GetAttribute("State") == "Loose" and item:GetAttribute("Rail") == nil and def ~= nil and def.Kind ~= "Rack"
+			local free = item:GetAttribute("State") == "Loose" and item:GetAttribute("Rail") == nil and def ~= nil and computerPart[def.Kind] == true
 			if free and not keep[id] and def.Exclusive ~= true and def.Sold ~= false and (box or item:GetAttribute("HostKind") ~= "Machine" or item:GetAttribute("Need") == "NoBoard") and running() then
 				emptyHands(lot)
 				walkNear(item, 4)
@@ -6204,7 +6230,7 @@ do
 				end, 0.6)
 			end
 		end
-		return tidyUp(lot)
+		return tidyUp(lot, true)
 	end
 end
 
@@ -9097,7 +9123,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.35"
+STATE.version = "1.3.36"
 
 if running() then
 	elevate()
