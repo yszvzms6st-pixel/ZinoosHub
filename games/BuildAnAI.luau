@@ -6330,6 +6330,24 @@ do
 		return mug
 	end
 	-- A full mug makes the architect draw twice as fast for two minutes.
+	-- The drawing table is upstairs in the control room. Going "near" it can
+	-- leave you right underneath, downstairs, so use the spots around it.
+	function hall.atTable(drawing)
+		for i = 1, 6 do
+			local spot = drawing:FindFirstChild("Spot" .. i, true)
+			if spot and spot:IsA("Attachment") then
+				local floor = spot.WorldPosition
+				walkNear(floor + Vector3.new(0, 3, 0), 1)
+				local root = rootPart()
+				if root and math.abs(root.Position.Y - floor.Y - 3) < 4.5 and root.Position.Y > floor.Y + 1.5 then
+					task.wait(0.3)
+					return true
+				end
+			end
+		end
+		return walkNear(drawing, 5)
+	end
+
 	function hall.coffee(lot)
 		local names = Core.Architect and type(Core.Architect.Attributes) == "table" and Core.Architect.Attributes or {}
 		local left = tonumber(me(names.SecondsLeft or "PlansSecondsLeft"))
@@ -6348,7 +6366,7 @@ do
 			move.lastText = "Coffee for the architect: " .. tostring(why)
 			return false
 		end
-		walkNear(drawing, 5)
+		hall.atTable(drawing)
 		local ok, reply, text = invoke("ArchitectIntent", "Coffee")
 		task.wait(0.3)
 		emptyHands(lot)
@@ -6874,7 +6892,6 @@ local function stepDesert(lot, d, cashNow)
 		local price = tonumber(land.Price) or 0
 		if cashNow < price then
 			move.planText = string.format("Saving for the desert land ($%s of $%s)", shortNumber(cashNow), shortNumber(price))
-			move.desertSeen = os.clock()
 			return
 		end
 		if lately(30) then
@@ -6909,7 +6926,7 @@ local function stepDesert(lot, d, cashNow)
 		if ok ~= true and string.find(string.lower(tostring(why or reply or "")), "table", 1, true) then
 			local drawing = lot:FindFirstChild("ArchitectTable", true)
 			if drawing then
-				walkNear(drawing, 6)
+				build.hall.atTable(drawing)
 				ok, reply, why = invoke("ArchitectIntent", "Hire")
 			end
 		end
@@ -6930,6 +6947,8 @@ local function stepDesert(lot, d, cashNow)
 		end
 		if type(pending) ~= "string" or pending == "" then
 			build.hall.coffee(lot)
+			local left = tonumber(LocalPlayer:GetAttribute("PlansSecondsLeft"))
+			move.planText = "The architect is drawing the desert hall" .. (left and string.format(" (%d min left)", math.ceil(left / 60)) or "")
 			return
 		end
 		if lately(20) then
@@ -7047,7 +7066,14 @@ local function stepRig()
 	rig.busy = true
 	local ok, err = pcall(function()
 		if STATE.autoBuild == true or STATE.autoMove == true then
+			local before = move.planText
+			move.planText = ""
 			stepDesert(lot, d, cash)
+			if move.planText == "" then
+				move.planText = before
+			else
+				move.desertSeen = os.clock()
+			end
 		end
 		if STATE.autoRig == true or STATE.autoBuild == true then
 			coolRoom(lot, room)
@@ -7288,7 +7314,7 @@ local function stepRig()
 			local needed = needRank ~= nil and needRank > rank
 			local price = target and type(Core.Moving.Prices) == "table" and tonumber(Core.Moving.Prices[target]) or nil
 			local here, there = names[tier] or tier, target and (names[target] or target) or ""
-			local saving = string.find(tostring(move.planText), "desert", 1, true) ~= nil and os.clock() - (move.desertSeen or -99) < 60
+			local saving = os.clock() - (move.desertSeen or -99) < 60
 			if saving then
 				-- Keep what the desert step just said.
 			elseif not target or not price then
@@ -9071,7 +9097,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.33"
+STATE.version = "1.3.34"
 
 if running() then
 	elevate()
