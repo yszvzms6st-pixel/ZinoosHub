@@ -689,12 +689,28 @@ local function fixBreakers()
 end
 
 local function stepGlitches()
-	rememberPorts()
+	-- Hundreds of cords at the desert hall: twice a second only when a glitch can be
+	-- on, else every 3 seconds.
+	local lot = myLot()
+	local cables = lot and lot:FindFirstChild("Cables")
+	local look = true
+	if cables and #cables:GetChildren() > 300 then
+		local d = data()
+		local run = d and type(d.Training) == "table" and type(d.Training.Run) == "table" and d.Training.Run or {}
+		local on = LocalPlayer:GetAttribute("Glitch")
+		look = (type(on) == "string" and on ~= "") or STATE.runEnding(run) or os.clock() - (glitch.lookedAt or 0) >= 3
+	end
+	if look then
+		glitch.lookedAt = os.clock()
+		rememberPorts()
+	end
 	if STATE.autoFixGlitches ~= true or glitch.busy then
 		return
 	end
 	glitch.busy = true
-	pcall(fixCords)
+	if look then
+		pcall(fixCords)
+	end
 	pcall(fixBreakers)
 	glitch.busy = false
 end
@@ -876,22 +892,42 @@ local function inventory(lot)
 	return have
 end
 
+-- A full hall has 400+ servers, and reading every one from scratch each time made the
+-- game stutter. Each is read once and kept until something in it changes. The trees
+-- and part lists are shared, so never write to them.
+STATE.trees, STATE.partLists = {}, setmetatable({}, { __mode = "k" })
+function STATE.treeOf(item)
+	local raw = item:GetAttribute("MachineJson")
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local seen = STATE.trees[item]
+	if not seen or seen.raw ~= raw then
+		local ok, tree = pcall(HttpService.JSONDecode, HttpService, raw)
+		seen = { raw = raw, tree = ok and type(tree) == "table" and type(tree.Case) == "table" and tree or nil }
+		STATE.trees[item] = seen
+	end
+	return seen.tree
+end
 local function machines(lot)
-	local list = {}
+	local list, keep = {}, {}
 	for _, item in ipairs(lot.Objects:GetChildren()) do
-		local raw = item:GetAttribute("MachineJson")
-		if item:GetAttribute("HostKind") == "Machine" and type(raw) == "string" then
-			local ok, tree = pcall(HttpService.JSONDecode, HttpService, raw)
-			if ok and type(tree) == "table" and type(tree.Case) == "table" then
-				table.insert(list, { model = item, tree = tree })
-			end
+		local tree = item:GetAttribute("HostKind") == "Machine" and STATE.treeOf(item)
+		if tree then
+			table.insert(list, { model = item, tree = tree })
+			keep[item] = STATE.trees[item]
 		end
 	end
+	-- Sold ones are forgotten.
+	STATE.trees = keep
 	return list
 end
 
 -- Every part in a machine: { path = "Board/Gpu1", id, uid }.
 local function machineParts(tree)
+	if STATE.partLists[tree] then
+		return STATE.partLists[tree]
+	end
 	local parts = {}
 	local function walk(node, prefix)
 		for socket, child in pairs(type(node.Sockets) == "table" and node.Sockets or {}) do
@@ -903,6 +939,7 @@ local function machineParts(tree)
 		end
 	end
 	walk(tree.Case, nil)
+	STATE.partLists[tree] = parts
 	return parts
 end
 
@@ -923,7 +960,8 @@ local function machineSums(tree)
 	local caseDef = tree.Case and partById[tree.Case.Id]
 	if caseDef then
 		sums.draw += tonumber(caseDef.Watts) or 0
-		sums.fanless = caseDef.Fanless == true
+		-- Liquid servers have no fans: the coolant loop does it.
+		sums.fanless = caseDef.Fanless == true or caseDef.Liquid == true
 	end
 	for _, slot in ipairs(machineParts(tree)) do
 		local def = partById[slot.id]
@@ -1544,6 +1582,12 @@ local function floorSpot(model, wantInside)
 	return spots[1] and spots[1].cf
 end
 local function findPart(lot, uid)
+	-- Whole items first: that's nearly always it.
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		if item:GetAttribute("Uid") == uid then
+			return item
+		end
+	end
 	for _, item in ipairs(lot:GetDescendants()) do
 		if item:GetAttribute("Uid") == uid then
 			return item
@@ -1567,9 +1611,31 @@ local function closedBox(lot, id)
 	end
 	return nil
 end
+-- Everything that could be in your hands. A full desert hall has over 50,000 pieces,
+-- and going through all of them each time made the game stutter: what you hold is
+-- always a whole item or a cable end, never a piece inside a server.
+function STATE.holdable(lot)
+	local objects, cables = lot:FindFirstChild("Objects"), lot:FindFirstChild("Cables")
+	if not objects or not cables or #objects:GetChildren() < 150 then
+		return lot:GetDescendants()
+	end
+	local list = objects:GetChildren()
+	for _, cable in ipairs(cables:GetChildren()) do
+		table.insert(list, cable)
+		table.move(cable:GetChildren(), 1, #cable:GetChildren(), #list + 1, list)
+	end
+	for _, child in ipairs(lot:GetChildren()) do
+		if child ~= objects and child ~= cables then
+			table.insert(list, child)
+			local inside = child:GetDescendants()
+			table.move(inside, 1, #inside, #list + 1, list)
+		end
+	end
+	return list
+end
 -- Anything still in your hands goes down on the floor.
 local function emptyHands(lot)
-	for _, item in ipairs(lot:GetDescendants()) do
+	for _, item in ipairs(STATE.holdable(lot)) do
 		if item:GetAttribute("State") == "Held" and type(item:GetAttribute("Uid")) == "string" then
 			local uid = item:GetAttribute("Uid")
 			local spot = floorSpot(item)
@@ -1915,8 +1981,7 @@ local function machineWatts(tree)
 	return watts
 end
 local function caseTree(case)
-	local ok, tree = pcall(HttpService.JSONDecode, HttpService, case:GetAttribute("MachineJson") or "")
-	return ok and type(tree) == "table" and type(tree.Case) == "table" and tree or nil
+	return STATE.treeOf(case)
 end
 local function flat(a, b)
 	return (Vector3.new(a.X, 0, a.Z) - Vector3.new(b.X, 0, b.Z)).Magnitude
@@ -3940,15 +4005,23 @@ end
 
 -- Parts only seat while the node is out of the rack. Pull it, fit, slide it back.
 -- The first rail on the rack with no node on it.
-local function freeRail(lot, rack)
-	local def = partById[rack:GetAttribute("PartId")]
-	local taken = {}
+-- Which slots are taken in every rack, in one go. Pass it to freeRail when you check
+-- lots of racks in a row.
+function STATE.railsUsed(lot)
+	local used = {}
 	for _, item in ipairs(lot.Objects:GetChildren()) do
 		local rail = tonumber(item:GetAttribute("Rail"))
-		if rail and item:GetAttribute("On") == rack:GetAttribute("Uid") then
-			taken[rail] = true
+		local on = rail and item:GetAttribute("On")
+		if on then
+			used[on] = used[on] or {}
+			used[on][rail] = true
 		end
 	end
+	return used
+end
+local function freeRail(lot, rack, rails)
+	local def = partById[rack:GetAttribute("PartId")]
+	local taken = (rails or STATE.railsUsed(lot))[rack:GetAttribute("Uid")] or {}
 	for rail = 1, tonumber(def and def.Rails) or 4 do
 		if not taken[rail] then
 			return rail
@@ -4900,6 +4973,10 @@ local function freeBay(lot, liquid)
 		end
 		return (tonumber(na) or 0) < (tonumber(nb) or 0)
 	end)
+	local racksIn = {}
+	for _, rack in ipairs(boltedRacks(lot)) do
+		table.insert(racksIn, { bay = rack:GetAttribute("Bay"), at = rack:GetPivot().Position })
+	end
 	for _, mark in ipairs(marks) do
 		local bay = string.sub(mark.Name, 5)
 		local drop = outlets and outlets:FindFirstChild("Drop" .. bay)
@@ -4919,8 +4996,9 @@ local function freeBay(lot, liquid)
 				busy = true
 			end
 		end
-		for _, rack in ipairs(boltedRacks(lot)) do
-			if rack:GetAttribute("Bay") == bay or flat(rack:GetPivot().Position, mark:GetPivot().Position) < 3 then
+		local at = mark:GetPivot().Position
+		for _, rack in ipairs(racksIn) do
+			if rack.bay == bay or flat(rack.at, at) < 3 then
 				busy = true
 			end
 		end
@@ -7125,9 +7203,9 @@ do
 	-- those can finish and then never land, which holds up every rack after them, so
 	-- the hub fills them itself.
 	function hall.openRack(lot, kind)
-		local def = kinds()[kind]
+		local def, rails = kinds()[kind], STATE.railsUsed(lot)
 		for _, item in ipairs(boltedRacks(lot)) do
-			if def and item:GetAttribute("PartId") == RACK and rackReady(item) and item:GetAttribute("CoolantLive") == true and freeRail(lot, item) then
+			if def and item:GetAttribute("PartId") == RACK and rackReady(item) and item:GetAttribute("CoolantLive") == true and freeRail(lot, item, rails) then
 				for _, machine in ipairs(machines(lot)) do
 					if machine.model:GetAttribute("On") == item:GetAttribute("Uid") and machine.model:GetAttribute("PartId") == def.Chassis then
 						return item
@@ -7136,6 +7214,20 @@ do
 			end
 		end
 		return nil
+	end
+	-- A rack in every bay and a server in every slot: nothing more fits.
+	function hall.full(lot)
+		local racks = boltedRacks(lot)
+		if #racks < #ROWS * 10 then
+			return false
+		end
+		local rails = STATE.railsUsed(lot)
+		for _, rack in ipairs(racks) do
+			if freeRail(lot, rack, rails) then
+				return false
+			end
+		end
+		return true
 	end
 	-- Racks the technicians finished more than 90 seconds ago that still aren't in.
 	function hall.jammed(d)
@@ -7162,10 +7254,10 @@ do
 	-- the technicians land full, but can take a moment to load in.
 	hall.odd, hall.own = {}, {}
 	function hall.halfRack(lot, d)
-		local ordered = hall.orderedBays(d)
+		local ordered, rails = hall.orderedBays(d), STATE.railsUsed(lot)
 		for _, item in ipairs(boltedRacks(lot)) do
 			local uid, bay = item:GetAttribute("Uid"), tostring(item:GetAttribute("Bay"))
-			if item:GetAttribute("PartId") == RACK and not ordered[bay] and (not rackReady(item) or item:GetAttribute("CoolantLive") ~= true or freeRail(lot, item)) then
+			if item:GetAttribute("PartId") == RACK and not ordered[bay] and (not rackReady(item) or item:GetAttribute("CoolantLive") ~= true or freeRail(lot, item, rails)) then
 				hall.odd[uid] = hall.odd[uid] or os.clock()
 				if hall.own[bay] or os.clock() - hall.odd[uid] > 20 then
 					return item
@@ -7294,6 +7386,10 @@ do
 		if hall.halfRack(lot, d) then
 			return kind
 		end
+		-- Servers you've already paid for never stay on the floor.
+		if liquid.arrived(lot, kinds()[kind].Chassis, READY[kind]) >= 4 and hall.pickBay(lot, d) then
+			return kind
+		end
 		-- A whole rack's worth, so one never stands half empty.
 		local wages = num("StaffWage") * 10
 		if hall.more == true and cash >= nodeCost(kind) * 1.3 * 4 + wages and hall.pickBay(lot, d) then
@@ -7330,9 +7426,9 @@ do
 		if rack and not (rackReady(rack) and rack:GetAttribute("CoolantLive") == true and freeRail(lot, rack)) then
 			rack = nil
 		end
-		local ordered = hall.orderedBays(d)
+		local ordered, rails = hall.orderedBays(d), STATE.railsUsed(lot)
 		for _, item in ipairs(rack and {} or boltedRacks(lot)) do
-			if item:GetAttribute("PartId") == RACK and rackReady(item) and item:GetAttribute("CoolantLive") == true and freeRail(lot, item) and not ordered[tostring(item:GetAttribute("Bay"))] then
+			if item:GetAttribute("PartId") == RACK and rackReady(item) and item:GetAttribute("CoolantLive") == true and freeRail(lot, item, rails) and not ordered[tostring(item:GetAttribute("Bay"))] then
 				rack = rack or item
 			end
 		end
@@ -7677,8 +7773,13 @@ do
 		local gen = tonumber(d.Training and d.Training.Gen) or 0
 		local aim = genDef(gen + 1) or genDef(gen)
 		local goal = aim and tonumber(aim.DemandCap) or math.huge
-		local have = num("SiteCompute") + num("AwayCompute") + active * rackTF
-		hall.more = jam == 0 and have < goal
+		-- SiteCompute already has the warehouse you're away from in it. Right after
+		-- arriving it can lag behind, so the save's own number for this site backs it up.
+		local site = type(d.Training) == "table" and type(d.Training.Site) == "table" and tonumber(d.Training.Site.Compute) or 0
+		local have = math.max(num("SiteCompute"), site + num("AwayCompute")) + active * rackTF
+		local full = hall.full(lot)
+		hall.more = jam == 0 and have < goal and not full
+		local done = full and string.format("The desert hall is full: all %d racks are in", #ROWS * 10) or "The desert hall has all the racks your AI can use right now"
 		local short, placed = jam > 0, 0
 		for _, letter in ipairs(ROWS) do
 			for number = 1, 10 do
@@ -7761,6 +7862,7 @@ do
 				task.wait(0.6)
 			end
 		elseif #hired > 0 then
+			build.planText = hall.more and "Next: another desert rack" or done
 			-- They get paid even when there's nothing to do. Ones you paid a fee for stay.
 			hall.idleAt = hall.idleAt or os.clock()
 			if os.clock() - hall.idleAt > 120 then
@@ -7776,7 +7878,7 @@ do
 		elseif short then
 			build.planText = string.format("Saving for the next desert rack ($%s)", shortNumber(price))
 		else
-			build.planText = "The desert hall has all the racks your AI can use right now"
+			build.planText = done
 		end
 	end
 
@@ -7814,6 +7916,10 @@ do
 		byHand = byHand or (hall.openRack(lot, "GenB") and "GenB") or (hall.openRack(lot, "GenA") and "GenA") or nil
 		-- Nothing else to do out here: build a rack alongside the technicians.
 		byHand = byHand or (#todo == 0 and me("StaffUnlocked") == true and hall.extra(lot, d, cash)) or nil
+		-- The first E8 needs somewhere to go: a full hall has nowhere.
+		if byHand and hall.full(lot) then
+			byHand = nil
+		end
 		local ok, why
 		local place = freeBay(lot, true) ~= nil or #boltedRacks(lot) > 0
 		if todo[1] == "A" or (todo[1] and not (byHand and place)) then
@@ -7823,7 +7929,7 @@ do
 			return
 		elseif byHand then
 			ok, why = hall.byHand(lot, d, cash, byHand)
-		elseif me("StaffUnlocked") ~= true and byHand == nil then
+		elseif me("StaffUnlocked") ~= true and byHand == nil and not hall.full(lot) then
 			build.planText = "Waiting for the game to unlock technicians"
 			return
 		else
@@ -10658,7 +10764,20 @@ local function installHub()
 
 		local pcRows = {}
 		local lot = myLot()
-		for index, machine in ipairs(lot and machines(lot) or {}) do
+		-- A line each up to 12, then just the totals: nobody reads 400 lines.
+		local all = lot and machines(lot) or {}
+		if #all > 12 then
+			local on, total = 0, 0
+			for _, machine in ipairs(all) do
+				if machine.model:GetAttribute("Running") == true then
+					on += 1
+					total += tonumber(machine.model:GetAttribute("ComputeTF")) or machineTF(machine.tree)
+				end
+			end
+			pcRows[1] = string.format("%d servers and PCs: %d on, %d off · %s TF here", #all, on, #all - on, shortNumber(total))
+			all = {}
+		end
+		for index, machine in ipairs(all) do
 			local gpus = {}
 			for _, slot in ipairs(machineParts(machine.tree)) do
 				local def = partById[slot.id]
@@ -10683,10 +10802,17 @@ local function installHub()
 	end
 
 	task.spawn(function()
+		local drawnAt = -60
 		while running() and not windowGone do
-			pcall(refresh)
-			setCardTitle(overview, tostring(STATE.status or "Running"))
-			task.wait(1)
+			-- Closed menu: nobody sees it, so it's only kept roughly up to date.
+			local frame = Window.UIElements and Window.UIElements.Main
+			local closed = typeof(frame) == "Instance" and frame:IsA("GuiObject") and not frame.Visible
+			if os.clock() - drawnAt >= (closed and 30 or 1) then
+				drawnAt = os.clock()
+				pcall(refresh)
+				setCardTitle(overview, tostring(STATE.status or "Running"))
+			end
+			task.wait(0.25)
 		end
 	end)
 
@@ -10776,7 +10902,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.43"
+STATE.version = "1.3.44"
 
 if running() then
 	elevate()
