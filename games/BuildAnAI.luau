@@ -4601,6 +4601,10 @@ function build.readyNodes(lot, d, cash, room)
 	end
 	build.planText = string.format("Now: buying %d ready-built server%s (+%d TF)", many, many == 1 and "" or "s", many * recipe.tf)
 	local ok, why = buy("NodeBuilt", many)
+	if not ok and many > 1 then
+		many = 1
+		ok, why = buy("NodeBuilt", 1)
+	end
 	if not ok then
 		-- Build them from parts instead.
 		build.lastText = "Couldn't buy a ready-built server: " .. tostring(why)
@@ -8168,6 +8172,9 @@ local function stepRig()
 			rig.nextAt = os.clock()
 			return
 		end
+		-- Following the note may have just paid for an electrician.
+		local fresh = data()
+		cash = tonumber(fresh and fresh.Economy and fresh.Economy.Cash) or cash
 
 		-- 0. Keep every breaker under its safe load.
 		if balanceCircuits(lot, d) then
@@ -10769,7 +10776,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.42"
+STATE.version = "1.3.43"
 
 if running() then
 	elevate()
