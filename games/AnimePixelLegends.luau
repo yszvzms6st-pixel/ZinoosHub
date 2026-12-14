@@ -78,6 +78,7 @@ local STATE = {
 	autoGuildBoss = true,
 	autoGuildBags = true,
 	autoGuildShop = true,
+	autoCodes = true,
 	autoGear = true,
 	autoCraft = true,
 	autoWorldBoss = true,
@@ -174,6 +175,7 @@ local FLAG_KEYS = {
 	AutoGuildBoss = "autoGuildBoss",
 	AutoGuildBags = "autoGuildBags",
 	AutoGuildShop = "autoGuildShop",
+	AutoCodes = "autoCodes",
 	AutoGear = "autoGear",
 	AutoCraft = "autoCraft",
 	AutoWorldBoss = "autoWorldBoss",
@@ -3603,6 +3605,43 @@ STATE.redeemCode = function(code)
 	return false, "The game says slow down, try again in a moment"
 end
 
+-- Every code known to work (checked in the game 2026-12-14). Some need a player
+-- level, so one that's refused for another reason is tried again later.
+STATE.knownCodes = { "310KCCU", "200KCCU", "150KCCU", "100KCCU", "50KCCU" }
+STATE.codeState = { nextAt = 0, done = {}, redeemed = 0, text = "" }
+STATE.stepCodes = function()
+	local codes = STATE.codeState
+	if STATE.autoCodes ~= true or os.clock() < codes.nextAt then
+		return
+	end
+	codes.nextAt = os.clock() + 900
+	local waiting = 0
+	for _, code in ipairs(STATE.knownCodes) do
+		if not running() or STATE.autoCodes ~= true then
+			return
+		end
+		if not codes.done[code] then
+			local ok, why = STATE.redeemCode(code)
+			local text = string.lower(tostring(why))
+			if ok then
+				codes.done[code] = true
+				codes.redeemed += 1
+				notify("Code redeemed", code)
+			elseif string.find(text, "already", 1, true) or string.find(text, "exist", 1, true) or string.find(text, "expired", 1, true) then
+				codes.done[code] = true
+			else
+				waiting += 1
+				codes.text = code .. ": " .. tostring(why)
+			end
+			task.wait(1.5)
+		end
+	end
+	if waiting == 0 then
+		codes.text = "every known code is used"
+		codes.nextAt = math.huge
+	end
+end
+
 -- Player helpers.
 -- The game sends you to a new server after about 18 minutes with no input
 -- ("YOU ARE AFK: REJOINING..."). Only real input resets its clock, so Anti AFK
@@ -5053,6 +5092,7 @@ local function installHub()
 		toggle(claimBox, "Auto Claim", "autoClaim", "Daily gift, missions + bonus, achievements, Index collection rewards, offline rewards and World Boss bags")
 
 		local codeBox = section(rewardTab, "Codes", "ticket")
+		toggle(codeBox, "Auto Redeem Codes", "autoCodes", "Redeems every working code by itself (gems, ore and crest tokens). Codes that need a higher level are tried again every 15 min")
 		local typedCode = ""
 		if type(codeBox) == "table" and type(codeBox.Input) == "function" then
 			elevate()
@@ -5482,7 +5522,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.13.0"
+STATE.version = "1.13.1"
 
 if running() then
 	elevate()
@@ -5497,7 +5537,7 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
-		for _, step in ipairs({ stepBattle, stepClaims, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes }) do
+		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
