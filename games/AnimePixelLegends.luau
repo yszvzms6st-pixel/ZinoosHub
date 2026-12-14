@@ -2357,7 +2357,7 @@ local function tryWorldBoss()
 	if view.up ~= true or view.dead == true then
 		local wait = tonumber(view.nextIn) or 300
 		modes.wbNextAt = os.clock() + math.clamp(wait, 30, 1800)
-		modes.wbText = string.format("World Boss in %d:%02d", wait // 60, wait % 60)
+		modes.wbText, modes.wbComesAt = nil, os.clock() + wait
 		return false
 	end
 	-- Bags come at set damage marks. Once the next one is out of reach (and a
@@ -2386,7 +2386,7 @@ local function tryWorldBoss()
 		modes.wbRefused = nil
 		modes.busy, modes.since = "World Boss", os.clock()
 		modes.wbFights += 1
-		modes.wbText = "Fighting the World Boss"
+		modes.wbText = "World Boss: fighting it now"
 		if modes.wbFights == 1 or modes.wbFights % 10 == 0 then
 			noteActivity("World Boss fight " .. modes.wbFights .. " (" .. shortNumber(total) .. " damage so far)")
 		end
@@ -6089,6 +6089,18 @@ local function installHub()
 				local left = math.max(0, math.floor(untilClock - os.clock()))
 				return left > 0 and string.format(" (next try in %d:%02d)", left // 60, left % 60) or ""
 			end
+			local function countdown(left)
+				left = math.max(0, math.floor(left))
+				if left >= 3600 then
+					return string.format("%d:%02d:%02d", left // 3600, left % 3600 // 60, left % 60)
+				end
+				return string.format("%d:%02d", left // 60, left % 60)
+			end
+			local rushModule = gameModule(Shared, "BossRush")
+			local okRush, rushLeft = pcall(function()
+				return tonumber(rushModule.RestLeft(d.rushClearAt, serverNow()))
+			end)
+			rushLeft = okRush and rushLeft or 0
 			local power = teamPower(d, d.team or {})
 			local okStory, diff, stage = pcall(Story.Continue, d)
 			local diffDef = okStory and Story.Diffs and Story.Diffs[diff]
@@ -6103,10 +6115,10 @@ local function installHub()
 					or string.format("Raids: team needs %s power for Normal (has %s)", shortNumber((tonumber(Raid and Raid.Diffs and Raid.Diffs[1] and Raid.Diffs[1].rec) or 0) * 1.5), shortNumber(power)),
 				STATE.rushRec() < math.huge and power < STATE.rushRec()
 					and string.format("Boss Rush: team needs %s power (has %s)", shortNumber(STATE.rushRec()), shortNumber(power))
-					or ("Boss Rush: ready once an hour" .. wait(modes.rushPauseUntil)),
+					or (rushLeft > 0 and "Boss Rush in " .. countdown(rushLeft) or "Boss Rush: ready" .. wait(modes.rushPauseUntil)),
 				STATE.autoElemRush == true and (STATE.elemRushText and STATE.elemRushText() ~= "" and STATE.elemRushText() or "Element Rush: checking...") or "Element Rush: off",
 				STATE.autoGuildBoss == true and (modes.gbText ~= "" and modes.gbText or "Guild Boss: checking...") or "Guild Boss: off",
-				"World Boss: " .. tostring(modes.wbText or "checking...") .. " · joined " .. tostring(modes.wbFights or 0) .. "x",
+				(STATE.autoWorldBoss ~= true and "World Boss: off" or modes.wbText or modes.wbComesAt and "World Boss in " .. countdown(modes.wbComesAt - os.clock()) or "World Boss: checking...") .. " · joined " .. tostring(modes.wbFights or 0) .. "x",
 				string.format("Won %d stories (%d lost) · %d star replays · %d raids (%d lost) · %d boss rushes · %d element bosses (%d lost) · %d secret bosses · +%s gems", modes.stories, modes.storyLosses, modes.starReplays or 0, modes.raids, modes.raidLosses, modes.rushes, modes.erWins or 0, modes.erLosses or 0, modes.secrets or 0, shortNumber(modes.gems)),
 			}
 			if modes.lastText ~= "" then
@@ -6251,7 +6263,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.15.0"
+STATE.version = "1.15.1"
 
 if running() then
 	elevate()
