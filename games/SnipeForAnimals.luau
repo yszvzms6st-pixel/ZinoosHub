@@ -63,6 +63,7 @@ local STATE = {
 	skipPopups = true,
 	huntWeather = true,
 	snowGlobe = true,
+	gunGame = true,
 	frostEvent = true,
 	adminAbuse = true,
 	autoEquip = true,
@@ -151,6 +152,7 @@ local FLAG_KEYS = {
 	SkipPopups = "skipPopups",
 	HuntWeather = "huntWeather",
 	SnowGlobe = "snowGlobe",
+	GunGame = "gunGame",
 	FrostEvent = "frostEvent",
 	AdminAbuse = "adminAbuse",
 	AutoEquip = "autoEquip",
@@ -1700,7 +1702,7 @@ local function gunPad()
 	return pad and pad:IsA("BasePart") and pad or nil
 end
 local function buyGun(gun)
-	if STATE.buying == true then
+	if STATE.buying == true or attr("GunGame") == true then
 		return false
 	end
 	local pad = gunPad()
@@ -2546,7 +2548,679 @@ local function adminSummary()
 	return nil
 end
 
+-- Gun Game (Christmas Portal) ----------------------------------------------------
+-- Every half hour a portal opens for 5 minutes. Inside you shoot waves of mobs
+-- for Candy Canes. The hub walks in, aims, keeps its distance and lets the
+-- game's own trigger do the shooting, so it fires at the gun's normal speed and
+-- only hits what it can really see.
+local stepGunGame
+do
+	local AIM_BIND = "ZinoosGunGameAim"
+	local Flow
+	pcall(function()
+		local events = Shared:FindFirstChild("Events")
+		local sleigh = events and events:FindFirstChild("SleighRun")
+		if sleigh and sleigh:FindFirstChild("Flow") then
+			Flow = gameModule(sleigh, "Flow")
+		end
+	end)
+	local gg = {
+		joinAt = 0, pickAt = 0, offsets = setmetatable({}, { __mode = "k" }), tracks = setmetatable({}, { __mode = "k" }),
+		jumpLead = 0.34, rings = {}, throws = {}, held = false, playing = false, lastDir = Vector3.zero, stuck = 0, banned = nil, bannedUntil = 0,
+	}
+	local function now()
+		if Clock and type(Clock.now) == "function" then
+			local ok, value = pcall(Clock.now)
+			if ok and tonumber(value) then
+				return value
+			end
+		end
+		return Workspace:GetServerTimeNow()
+	end
+	-- open?, and the time that changes (nil when the event is over).
+	local function portal()
+		if not Flow or type(Flow.portal) ~= "function" then
+			return false, nil
+		end
+		local ok, open, untilAt = pcall(function()
+			return Flow.portal(now(), Flow.state())
+		end)
+		elevate()
+		if not ok then
+			return false, nil
+		end
+		return open == true, tonumber(untilAt)
+	end
+	local function inside()
+		return attr("GunGame") == true
+	end
+	STATE.inGunGame = inside
+
+	-- The game's plan: every gun with its damage, speed and kills needed.
+	local planRaw, plan
+	local function readPlan()
+		local raw = ReplicatedStorage:GetAttribute("GunGamePlan")
+		if raw ~= planRaw then
+			planRaw = raw
+			local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+			plan = ok and type(data) == "table" and data or nil
+		end
+		return plan
+	end
+	local function currentGun()
+		local data = readPlan()
+		local guns = data and data.Guns
+		return guns and guns[tonumber(attr("GunGameGun")) or 1] or nil
+	end
+	-- Damage a second, counting groups hit and how easy the gun is to land.
+	local function gunWorth(gun, single)
+		local worth = (tonumber(gun.Damage) or 0) * (tonumber(gun.Rate) or 1) * (tonumber(gun.Pellets) or 1)
+		if gun.Pellets then
+			worth *= 0.7
+		end
+		if type(gun.Projectile) == "table" then
+			worth *= 0.6
+		end
+		if gun.Blast and not single then
+			worth *= 1.8
+		end
+		if gun.Pierce and not single then
+			worth *= 1.1
+		end
+		if gun.Chain and not single then
+			worth *= 1 + 0.5 * (tonumber(gun.Chain) or 0)
+		end
+		if type(gun.Spray) == "table" then
+			worth *= 0.7
+		end
+		return worth
+	end
+	local function pickGun()
+		if os.clock() - gg.pickAt < 1.5 then
+			return
+		end
+		gg.pickAt = os.clock()
+		local data = readPlan()
+		local guns = data and data.Guns
+		if type(guns) ~= "table" then
+			return
+		end
+		local held = tonumber(attr("GunGameGun")) or 1
+		local last = attr("GunGameAllGuns") == true and #guns or math.clamp(math.max(tonumber(attr("GunGameUnlocked")) or 1, held), 1, #guns)
+		-- Kills only count towards the next gun while you hold your newest one,
+		-- so hold that until every gun is unlocked. A boss gets the hardest hitter.
+		local boss = gg.target ~= nil and gg.target.Name == "Nutcracker"
+		local best, bestWorth = held, -1
+		if last < #guns and not boss then
+			best = last
+		else
+			for index = 1, last do
+				local worth = gunWorth(guns[index], boss)
+				if worth > bestWorth then
+					best, bestWorth = index, worth
+				end
+			end
+		end
+		if best ~= held then
+			fire("GunGamePick", best)
+		end
+	end
+
+	-- The trigger. The game's own function comes first, then a normal click.
+	local trigger
+	local function findTrigger()
+		if trigger ~= nil then
+			return trigger
+		end
+		trigger = false
+		pcall(function()
+			if typeof(filtergc) == "function" then
+				for _, fn in ipairs(filtergc("function", { Name = "press" }, false)) do
+					if string.find(tostring(debug.info(fn, "s")), "GunGame.GunGame", 1, true) then
+						trigger = function(down)
+							fn("pad", down)
+						end
+						return
+					end
+				end
+			end
+		end)
+		if trigger == false then
+			pcall(function()
+				if typeof(getconnections) ~= "function" then
+					return
+				end
+				local input = game:GetService("UserInputService")
+				local function handler(signal)
+					for _, connection in ipairs(getconnections(signal)) do
+						local ok, fn = pcall(function()
+							return connection.Function
+						end)
+						if ok and type(fn) == "function" and string.find(tostring(debug.info(fn, "s")), "GunGame.GunGame", 1, true) then
+							return fn
+						end
+					end
+					return nil
+				end
+				local began, ended = handler(input.InputBegan), handler(input.InputEnded)
+				if began and ended then
+					local fake = { KeyCode = Enum.KeyCode.ButtonR2, UserInputType = Enum.UserInputType.Gamepad1 }
+					trigger = function(down)
+						(down and began or ended)(fake, false)
+					end
+				end
+			end)
+		end
+		if trigger == false then
+			trigger = function(down)
+				if down == gg.clicked then
+					return
+				end
+				gg.clicked = down
+				local view = Workspace.CurrentCamera.ViewportSize / 2
+				game:GetService("VirtualInputManager"):SendMouseButtonEvent(view.X, view.Y, 0, down, game, 0)
+			end
+		end
+		return trigger
+	end
+	local function hold(down)
+		if not down and not gg.held then
+			return
+		end
+		gg.held = down
+		local pull = findTrigger()
+		pcall(pull, down)
+		elevate()
+	end
+
+	-- Mobs.
+	local function mobFolder()
+		local folder = Workspace:FindFirstChild("GunGameMobs")
+		local id = attr("GunGameRun")
+		return folder and id ~= nil and folder:FindFirstChild(tostring(id)) or nil
+	end
+	local function runInfo(name)
+		local runs = ReplicatedStorage:FindFirstChild("GunGameRuns")
+		local run = runs and attr("GunGameRun") ~= nil and runs:FindFirstChild(tostring(attr("GunGameRun")))
+		return run and run:GetAttribute(name)
+	end
+	local function middle(mob)
+		local pivot = mob:GetPivot()
+		local known = gg.offsets[mob]
+		if not known or os.clock() - known.at > 0.5 then
+			local ok, box = pcall(mob.GetBoundingBox, mob)
+			known = { at = os.clock(), offset = ok and pivot:PointToObjectSpace(box.Position) or Vector3.zero }
+			gg.offsets[mob] = known
+		end
+		return pivot:PointToWorldSpace(known.offset)
+	end
+	local function scan()
+		local folder = mobFolder()
+		local list = {}
+		local clock = os.clock()
+		for _, mob in ipairs(folder and folder:GetChildren() or {}) do
+			if mob:IsA("Model") and mob:GetAttribute("Dead") ~= true and (tonumber(mob:GetAttribute("HP")) or 1) > 0 then
+				local pos = middle(mob)
+				local track = gg.tracks[mob]
+				if not track then
+					track = { pos = pos, at = clock, vel = Vector3.zero }
+					gg.tracks[mob] = track
+				elseif clock - track.at >= 0.08 then
+					local vel = (pos - track.pos) / (clock - track.at)
+					if vel.Magnitude < 90 then
+						track.vel = track.vel:Lerp(vel, 0.5)
+					end
+					track.pos, track.at = pos, clock
+				end
+				list[#list + 1] = { mob = mob, pos = pos, vel = track.vel, shut = mob:GetAttribute("Shut") == true }
+			end
+		end
+		return list
+	end
+	local sight = RaycastParams.new()
+	sight.FilterType = Enum.RaycastFilterType.Exclude
+	local function refreshSight()
+		local ignore = { Workspace:FindFirstChild("GunGameMobs"), Workspace:FindFirstChild("GunGameGone"), Workspace.CurrentCamera }
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player.Character then
+				ignore[#ignore + 1] = player.Character
+			end
+		end
+		sight.FilterDescendantsInstances = ignore
+	end
+	local function chooseTarget(list, from)
+		local range = tonumber(plan and plan.Range) or 250
+		local gun = currentGun()
+		if gun and type(gun.Spray) == "table" then
+			range = tonumber(gun.Spray.Reach) or 35
+		end
+		for _, entry in ipairs(list) do
+			local distance = (entry.pos - from).Magnitude
+			entry.distance = distance
+			local score = distance
+			if entry.mob == gg.target then
+				score *= 0.7
+			end
+			if entry.mob.Name == "Nutcracker" then
+				score += 30
+			end
+			-- Nearly dead ones first: kills unlock the better guns.
+			local damage = gun and (tonumber(gun.Damage) or 50) * (tonumber(gun.Pellets) or 1) or 50
+			score += math.min((tonumber(entry.mob:GetAttribute("HP")) or damage) / damage, 12) * 1.5
+			entry.score = (entry.shut or distance > range) and math.huge or score
+		end
+		table.sort(list, function(a, b)
+			return a.score < b.score
+		end)
+		for index = 1, math.min(#list, 10) do
+			local entry = list[index]
+			if entry.score < math.huge and Workspace:Raycast(from, entry.pos - from, sight) == nil then
+				return entry
+			end
+		end
+		return nil
+	end
+
+	-- Where to aim: ahead of a moving mob for slow shots, higher for arcing ones.
+	local function aimPoint(from)
+		local mob = gg.target
+		if not mob or not mob.Parent then
+			return nil
+		end
+		local pos = middle(mob)
+		local gun = currentGun()
+		local shot = gun and type(gun.Projectile) == "table" and gun.Projectile or nil
+		local speed = shot and tonumber(shot.Speed)
+		if speed and speed > 0 then
+			local track = gg.tracks[mob]
+			local flight = (pos - from).Magnitude / speed
+			if track then
+				local vel = track.vel
+				pos += Vector3.new(vel.X, 0, vel.Z) * math.min(flight, 1.2)
+			end
+			flight = (pos - from).Magnitude / speed
+			if tonumber(shot.Gravity) then
+				pos += Vector3.yAxis * (0.5 * shot.Gravity * flight * flight)
+			end
+		end
+		return pos
+	end
+	local function canPlay()
+		return inside() and attr("GunGameDead") ~= true and (tonumber(attr("GunGameStunUntil")) or 0) <= now()
+	end
+	-- A grown snowman's stomp sends out a ring: jump as it gets to you.
+	local function jumpRings(root, hum)
+		local clock = now()
+		for index = #gg.rings, 1, -1 do
+			local ring = gg.rings[index]
+			local size = (clock - ring.start) * ring.speed
+			if size > ring.reach then
+				table.remove(gg.rings, index)
+			else
+				-- The server sees you a moment late, so be in the middle of the
+				-- jump by the time the ring reaches where it thinks you are.
+				local distance = flat(root.Position, ring.pos)
+				local away = (distance - size) / ring.speed
+				if distance < ring.reach + 6 and away < gg.jumpLead and away > 0.05 then
+					hum.Jump = true
+				end
+			end
+		end
+	end
+	local function aimStep(dt)
+		local camera = Workspace.CurrentCamera
+		if not running() or not gg.playing or not camera or camera.CameraType ~= Enum.CameraType.Custom or not canPlay() then
+			return
+		end
+		if #gg.rings > 0 then
+			local _, root, hum = character()
+			if root and hum then
+				jumpRings(root, hum)
+			end
+		end
+		local from = camera.CFrame.Position
+		local goal = aimPoint(from)
+		if not goal or (goal - from).Magnitude < 1 then
+			gg.aligned = false
+			return
+		end
+		local look = camera.CFrame.LookVector
+		local want = (goal - from).Unit
+		-- Turns at a steady speed, then stays right on it (easing in would
+		-- trail behind the mob while you run).
+		local angle = math.acos(math.clamp(look:Dot(want), -1, 1))
+		local turned = angle < 0.01 and want or look:Lerp(want, math.clamp(8 * dt / angle, 0, 1))
+		if turned.Magnitude < 0.2 then
+			turned = want
+		end
+		turned = turned.Unit
+		camera.CFrame = CFrame.lookAt(from, from + turned)
+		gg.aligned = turned:Dot(want) > 0.996
+	end
+
+	-- Moving: look at 16 ways to go, take the one that stays furthest from the
+	-- mobs, the thrown gingerbread and the walls.
+	local function floorUnder(root)
+		local hit = Workspace:Raycast(root.Position, Vector3.new(0, -30, 0), sight)
+		local part = hit and hit.Instance
+		if part and part:IsA("BasePart") and part.Size.X > 60 and part.Size.Z > 60 then
+			gg.floor = part
+		end
+		return gg.floor
+	end
+	local function danger(spot, list, floor)
+		local total = 0
+		for _, entry in ipairs(list) do
+			local ahead = entry.pos + Vector3.new(entry.vel.X, 0, entry.vel.Z) * 0.4
+			local distance = math.max(flat(spot, ahead), 1)
+			if entry.shut then
+				total += gg.waking and 0 or distance < 14 and 4 or 0
+			elseif distance < 70 then
+				local big = entry.mob.Name == "Nutcracker" or entry.mob:GetAttribute("Grown") ~= nil
+				total += (distance < (big and 26 or 12) and 12 or 0) + (big and 150 or 60) / distance
+			end
+		end
+		local clock = os.clock()
+		for index = #gg.throws, 1, -1 do
+			local throw = gg.throws[index]
+			if clock > throw.land + 0.2 then
+				table.remove(gg.throws, index)
+			elseif flat(spot, throw.pos) < throw.radius + 3 then
+				total += 25
+			end
+		end
+		if floor and floor.Parent then
+			local rel = floor.CFrame:PointToObjectSpace(spot)
+			local margin = (tonumber(plan and plan.Edge) or 13.5) + 4
+			local edgeX = math.abs(rel.X) - (floor.Size.X / 2 - margin)
+			local edgeZ = math.abs(rel.Z) - (floor.Size.Z / 2 - margin)
+			total += math.max(edgeX, 0) * 1.5 + math.max(edgeZ, 0) * 1.5
+			total += (math.abs(rel.X) / floor.Size.X + math.abs(rel.Z) / floor.Size.Z) * 4
+		end
+		return total
+	end
+	local function move(root, hum, list, entry)
+		local floor = floorUnder(root)
+		local here = root.Position
+		-- Stay in good shooting distance of the target, with a clear view of it.
+		local gun = currentGun()
+		local ideal = gun and (type(gun.Spray) == "table" and 24 or (gun.Pellets or gun.Projectile) and 30) or 45
+		if (tonumber(attr("GunGameHP")) or 100) < 50 then
+			ideal += 15
+		end
+		local focus = entry or list[1]
+		if focus and (focus.mob.Name == "Nutcracker" or focus.mob:GetAttribute("Grown") ~= nil) then
+			ideal = math.max(ideal, 45)
+		end
+		-- Only closed presents left: walk up to one so it wakes up and can be shot.
+		gg.waking = entry == nil and #list > 0
+		for _, other in ipairs(list) do
+			gg.waking = gg.waking and other.shut
+		end
+		if gg.waking then
+			table.sort(list, function(a, b)
+				return a.distance < b.distance
+			end)
+			focus, ideal = list[1], 0
+		end
+		local function engage(spot)
+			if not focus then
+				return 0
+			end
+			local off = math.abs(flat(spot, focus.pos) - ideal)
+			local blocked = Workspace:Raycast(spot + Vector3.yAxis * 1.5, focus.pos - spot - Vector3.yAxis * 1.5, sight) ~= nil
+			return math.max(off - 6, 0) * 0.12 + (blocked and 3 or 0)
+		end
+		local best, bestScore, bestSpot = Vector3.zero, danger(here, list, floor) + engage(here), nil
+		for index = 0, 15 do
+			local angle = index / 16 * math.pi * 2
+			local dir = Vector3.new(math.cos(angle), 0, math.sin(angle))
+			local hit = Workspace:Raycast(here - Vector3.yAxis, dir * 16, sight)
+			local room = hit and hit.Distance or 16
+			if room > 5 then
+				local step = math.min(room - 3, 12)
+				local spot = here + dir * step
+				local score = danger(spot, list, floor) * 0.65 + danger(here + dir * step * 0.5, list, floor) * 0.35 + engage(spot)
+				score += (16 - room) * 0.35 - dir:Dot(gg.lastDir) * 1.2
+				if gg.banned and os.clock() < gg.bannedUntil and dir:Dot(gg.banned) > 0.6 then
+					score += 20
+				end
+				if score < bestScore then
+					best, bestScore, bestSpot = dir, score, spot
+				end
+			end
+		end
+		gg.lastDir = best
+		if bestSpot then
+			hum:MoveTo(bestSpot)
+			local speed = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z).Magnitude
+			if speed < 3 then
+				gg.stuck += 1
+				if gg.stuck == 4 then
+					hum.Jump = true
+				elseif gg.stuck > 9 then
+					gg.banned, gg.bannedUntil, gg.stuck = best, os.clock() + 1.5, 0
+				end
+			else
+				gg.stuck = 0
+			end
+		else
+			gg.stuck = 0
+			hum:MoveTo(here)
+		end
+	end
+	local function listen(name, fn)
+		local remote = Remotes:FindFirstChild(name)
+		if remote and remote:IsA("RemoteEvent") then
+			trackConnection(remote.OnClientEvent:Connect(fn))
+		end
+	end
+	listen("GunGameStomp", function(pos, start, speed, reach)
+		if typeof(pos) == "Vector3" and type(start) == "number" and type(speed) == "number" and type(reach) == "number" and speed > 0 then
+			gg.rings[#gg.rings + 1] = { pos = pos, start = start, speed = speed, reach = reach }
+		end
+	end)
+	listen("GunGameThrow", function(_, _, _, pos, flight, _, radius)
+		if typeof(pos) == "Vector3" and type(flight) == "number" then
+			gg.throws[#gg.throws + 1] = { pos = pos, land = os.clock() + flight, radius = type(radius) == "number" and radius or 4 }
+		end
+	end)
+	listen("GunGameOver", function(kind, wave, kills, respawns)
+		if kind == "down" then
+			gg.respawns = respawns == true
+			gg.downAt = os.clock()
+		end
+	end)
+
+	local function stopPlaying()
+		if gg.playing then
+			gg.playing = false
+			hold(false)
+			pcall(function()
+				RunService:UnbindFromRenderStep(AIM_BIND)
+			end)
+			gg.target = nil
+			local _, root, hum = character()
+			if root and hum then
+				hum:MoveTo(root.Position)
+			end
+		end
+	end
+	hubCleanup(stopPlaying)
+	local function canes()
+		return tonumber(attr("CandyCanes")) or 0
+	end
+	local function play()
+		if not gg.playing then
+			gg.playing = true
+			gg.floor, gg.target, gg.stuck = nil, nil, 0
+			table.clear(gg.rings)
+			table.clear(gg.throws)
+			RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Camera.Value + 5, aimStep)
+		end
+		if not canPlay() then
+			hold(false)
+			-- Out for this round: go home for free (never the Robux respawn).
+			if attr("GunGameDead") == true and gg.respawns == false and os.clock() - (gg.downAt or 0) > 2 and os.clock() - (gg.homeAt or 0) > 3 then
+				gg.homeAt = os.clock()
+				fire("GunGameRespawn", "home")
+			end
+			return
+		end
+		local _, root, hum = character()
+		local camera = Workspace.CurrentCamera
+		if not root or not hum or not camera then
+			return
+		end
+		refreshSight()
+		pickGun()
+		local list = scan()
+		local entry = chooseTarget(list, camera.CFrame.Position)
+		gg.target = entry and entry.mob or nil
+		if entry then
+			gg.seenAt = os.clock()
+			if gg.aligned or gg.held then
+				hold(true)
+			end
+		elseif os.clock() - (gg.seenAt or 0) > 0.3 then
+			hold(false)
+		end
+		local okPing, ping = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
+		gg.jumpLead = math.clamp(0.24 + (okPing and ping or 0.1), 0.28, 0.45)
+		move(root, hum, list, entry)
+	end
+
+	task.spawn(function()
+		elevate()
+		while running() do
+			local wait = 0.4
+			local ok, err = pcall(function()
+				if inside() and not gg.was then
+					gg.was = true
+					gg.canes, gg.kills, gg.wave = canes(), 0, 0
+				end
+				if inside() then
+					gg.kills = math.max(gg.kills or 0, tonumber(attr("GunGameKills")) or 0)
+					gg.wave = math.max(gg.wave or 0, tonumber(runInfo("Wave")) or 0)
+				elseif gg.was then
+					gg.was = false
+					if STATE.gunGame == true then
+						local won = canes() - (gg.canes or canes())
+						notify("Gun Game finished", string.format("Wave %d  ·  %d kills  ·  +%s Candy Canes", gg.wave or 0, gg.kills or 0, shortNumber(math.max(won, 0))))
+					end
+				end
+				if STATE.gunGame == true and inside() then
+					play()
+					wait = 0.08
+				else
+					stopPlaying()
+				end
+			end)
+			elevate()
+			if not ok then
+				warn("[Zinoos hub] Gun Game: " .. tostring(err))
+				wait = 1
+			end
+			task.wait(wait)
+		end
+	end)
+
+	local function zone()
+		for _, part in ipairs(game:GetService("CollectionService"):GetTagged("SleighRunPortalZone")) do
+			if part:IsA("BasePart") and part:IsDescendantOf(Workspace) then
+				return part
+			end
+		end
+		return nil
+	end
+	-- True while the Gun Game has the character (hunting and shopping wait).
+	function stepGunGame()
+		if inside() then
+			STATE.status = STATE.gunGame == true and string.format("Gun Game  ·  wave %d  ·  %d kills", tonumber(runInfo("Wave")) or 0, tonumber(attr("GunGameKills")) or 0) or "In the Gun Game (Auto Gun Game is off)"
+			return true
+		end
+		if STATE.gunGame ~= true or STATE.buying == true or os.clock() < gg.joinAt or inSnowGlobe() then
+			return false
+		end
+		local open, untilAt = portal()
+		if not open or not untilAt or untilAt - now() < 8 then
+			return false
+		end
+		local door = zone()
+		if not door then
+			return false
+		end
+		STATE.status = "Going to the Christmas Portal"
+		leaveScope()
+		leaveTraining()
+		local _, root, hum = character()
+		if not root then
+			return true
+		end
+		if hum.WalkSpeed < 1 then
+			hum.WalkSpeed = 16
+		end
+		local function there(part)
+			local rel = door.CFrame:PointToObjectSpace(part.Position)
+			return math.abs(rel.X) < door.Size.X / 2 - 2 and math.abs(rel.Z) < door.Size.Z / 2 - 2
+		end
+		if not there(root) and not walkTo(Vector3.new(door.Position.X, root.Position.Y, door.Position.Z), 35, there) then
+			gg.joinAt = os.clock() + 15
+			return true
+		end
+		-- The server sees you arrive a moment later and makes you wait between
+		-- tries, so stand in the doorway and ask again instead of walking off.
+		for _ = 1, 6 do
+			task.wait(0.4)
+			if not running() or STATE.gunGame ~= true or inside() then
+				break
+			end
+			local joined, reply = false, nil
+			local answered = false
+			task.spawn(function()
+				pcall(function()
+					joined, reply = Remotes.SleighRunJoin:InvokeServer()
+				end)
+				answered = true
+			end)
+			local asked = os.clock()
+			while not answered and not inside() and os.clock() - asked < 6 do
+				task.wait(0.1)
+			end
+			elevate()
+			STATE.gunGameReply = reply
+			if joined == true then
+				notify("Gun Game", "Joined. Shooting the waves for Candy Canes")
+				local started = os.clock()
+				while running() and not inside() and os.clock() - started < 10 do
+					task.wait(0.2)
+				end
+				gg.joinAt = os.clock() + 3
+				return true
+			end
+			task.wait(2.6)
+		end
+		gg.joinAt = os.clock() + 20
+		return true
+	end
+	STATE.gunGameText = function()
+		if inside() then
+			local won = canes() - (gg.canes or canes())
+			return string.format("Wave %d  ·  %d enemies left  ·  %d kills\n%d HP  ·  +%s Candy Canes this run", tonumber(runInfo("Wave")) or 0, tonumber(runInfo("Left")) or 0, tonumber(attr("GunGameKills")) or 0, math.ceil(tonumber(attr("GunGameHP")) or 0), shortNumber(math.max(won, 0)))
+		end
+		local open, untilAt = portal()
+		if not untilAt then
+			return "The Christmas Portal isn't running right now"
+		end
+		local left = math.max(0, math.floor(untilAt - now()))
+		return string.format(open and "The portal is open  ·  closes in %d:%02d" or "The portal opens in %d:%02d", left // 60, left % 60)
+	end
+end
+
 local function stepMain()
+	if stepGunGame() then
+		return
+	end
 	if stepSnowGlobe() then
 		return
 	end
@@ -3982,7 +4656,7 @@ local function installHub()
 
 	-- One click to the fastest setup (your sell settings are left as they are).
 	local BEST = {
-		autoHunt = true, autoTrain = true, trainBoost = true, huntWeather = true, snowGlobe = true, frostEvent = true, adminAbuse = true,
+		autoHunt = true, autoTrain = true, trainBoost = true, huntWeather = true, snowGlobe = true, gunGame = true, frostEvent = true, adminAbuse = true,
 		autoQuests = true, passTrain = true, passShop = true, completeIndex = true, autoTrails = true, bestTrail = true,
 		autoHatch = true, skipPopups = true, autoTutorial = true, autoEquip = true,
 		autoDummy = true, autoFarm = true, autoGuns = true, autoClaim = true,
@@ -4039,7 +4713,7 @@ local function installHub()
 	local sessionCard = card(homeTab, "This Session", "Loading...", "clock", Color3.fromHex("#6B7280"))
 	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
 
-	local huntInfo, questInfo, indexInfo, boardInfo, adminInfo
+	local huntInfo, questInfo, gunGameInfo, indexInfo, boardInfo, adminInfo
 	do
 		local huntBox = section(huntTab, "Hunting", "crosshair")
 		toggle(huntBox, "Auto Hunt", "autoHunt", "Walks onto the shooting line and shoots the most valuable animal in your range, using all the zoom you've got")
@@ -4065,6 +4739,10 @@ local function installHub()
 			STATE.passBuy = option
 		end)
 		questInfo = info(passBox, "Your Pass", "Loading")
+
+		local gunBox = section(huntTab, "Gun Game", "swords")
+		toggle(gunBox, "Auto Gun Game", "gunGame", "Every half hour the Christmas Portal opens. Goes in, shoots the waves, dodges and unlocks the next guns, for Candy Canes. Goes back to hunting after. Never buys the Robux respawn")
+		gunGameInfo = info(gunBox, "Christmas Portal", "Loading")
 
 		local boardBox = section(huntTab, "Leaderboard Mode", "trophy")
 		choice(boardBox, "Leaderboard Mode", "Balanced: hunt and train in turns (best for the Money board). Range: train nonstop, dummies first. Animals Caught: hunt nonstop. Luck: hunt nonstop, shoot the rarest animal, guns first", BOARD_OPTIONS, function()
@@ -4364,6 +5042,7 @@ local function installHub()
 		setInfo(huntInfo, tostring(STATE.status or "Waiting") .. left)
 		setInfo(boardInfo, "Mode: " .. tostring(STATE.boardMode) .. "\n" .. STATE.boardText())
 		setInfo(questInfo, STATE.questText())
+		setInfo(gunGameInfo, STATE.gunGameText())
 		setInfo(indexInfo, string.format("%d animals still to catch", STATE.indexMissing()))
 		setInfo(petInfo, string.format("%d pets  ·  %d in your pen  ·  %d eggs\nPen earns $%s/s", #list, out, STATE.eggCount(), shortNumber(income)))
 		setInfo(shopInfo, "The hub buys the cheapest upgrade it can afford first.\n" .. tostring(STATE.shopText or ""))
@@ -4454,7 +5133,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.8.0"
+STATE.version = "1.9.0"
 
 if running() then
 	elevate()
