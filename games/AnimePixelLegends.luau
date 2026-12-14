@@ -91,7 +91,7 @@ local STATE = {
 	autoLimitBreak = true,
 	autoUpgradeGear = false,
 	autoAuction = false,
-	auctionMax = "500K",
+	auctionMax = "Auto",
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -206,7 +206,7 @@ local CHOICES = {
 	TeamStyle = { key = "teamStyle", options = { "Healer + Tank", "Max Power" } },
 	SummonBanner = { key = "summonBanner", options = { "Auto", "Standard", "Limited Banner" } },
 	KeepGems = { key = "keepGems", options = { "0", "1K", "5K", "10K", "25K", "50K", "100K" } },
-	AuctionMax = { key = "auctionMax", options = { "50K", "100K", "250K", "500K", "1M", "2.5M", "5M" } },
+	AuctionMax = { key = "auctionMax", options = { "Auto", "50K", "100K", "250K", "500K", "1M", "2.5M", "5M" } },
 	RaidBoss = { key = "raidBoss", options = { "Gun Devil", "Siege Golem", "Twin Devils", "Rotate" } },
 	RaidDiff = { key = "raidDiff", options = { "Auto", "Normal", "Nightmare", "Abyss" } },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
@@ -3668,6 +3668,10 @@ do
 	-- 419 real sales (2026-12-14): useful pieces mostly close at 100-300 gems per
 	-- point of team power, good deals at 30-80. Summons cost about 500.
 	local GEMS_PER_POWER = 80
+	-- Auto limit: a big jump (2%+ team power) may cost up to 80% of the gems this
+	-- player has. A small one gets half the price per power and 40% of the gems,
+	-- so it doesn't eat what the next big one needs.
+	local AUTO_BIG, AUTO_SMALL = { rate = GEMS_PER_POWER, share = 0.8 }, { rate = GEMS_PER_POWER * 0.5, share = 0.4 }
 	local BID_AT = 20 -- seconds left when it starts bidding
 	local auction = { scanAt = 0, mailAt = 0, won = 0, spent = 0, bids = 0, text = "", lastText = "", list = {}, base = { at = -math.huge } }
 	STATE.auction = auction
@@ -3754,7 +3758,12 @@ do
 			return 0
 		end
 		local spare = (tonumber(d.gems) or 0) - (KEEP_VALUES[STATE.keepGems] or 0) - upgrade
-		return math.floor(math.min(PRICE_CAPS[STATE.auctionMax] or 500000, gain * GEMS_PER_POWER - upgrade, spare))
+		local cap = PRICE_CAPS[STATE.auctionMax]
+		if cap then
+			return math.floor(math.min(cap, gain * GEMS_PER_POWER - upgrade, spare))
+		end
+		local auto = gain >= auction.base.power * 0.02 and AUTO_BIG or AUTO_SMALL
+		return math.floor(math.min(gain * auto.rate - upgrade, spare * auto.share))
 	end
 
 	local function claimMail(Mail)
@@ -3824,27 +3833,38 @@ do
 	local function fight(item, Auction, Mail)
 		local okName, name = pcall(Auction.Name, item.g)
 		name = okName and tostring(name) or "gear"
-		local fails, myBid = 0, nil
+		local fails, blind, myBid, onTop, lastLook = 0, 0, nil, false, -math.huge
 		local fresh = data()
 		if fresh then
 			-- The team or its gear may have changed since the scan.
 			item.gain, item.upgrade = worth(fresh, item.g)
 		end
 		while running() and STATE.autoAuction == true do
+			-- The game takes one look and one bid a second. Looking right before
+			-- every bid, at that pace, is what wins a fast bidding war.
+			local pause = lastLook + 1.05 - os.clock()
+			if pause > 0 then
+				task.wait(pause)
+			end
+			if myBid and not onTop then
+				claimMail(Mail) -- the outbid gems come back here
+			end
+			lastLook = os.clock()
 			local live = ask("look", item.id)
 			if not live.ok then
-				fails += 1
-				if fails >= 3 then
+				blind += 1
+				if blind >= 4 then
 					return
 				end
-				task.wait(1.1)
 				continue
 			end
+			blind = 0
 			local left = (tonumber(live.e) or 0) - (tonumber(live.now) or serverNow())
 			item.ends = tonumber(live.e) or item.ends
 			if live.mine then
 				return
 			end
+			onTop = live.top == true
 			if left <= 0 or (live.st ~= nil and live.st ~= "open") then
 				if live.top and myBid then
 					auction.won += 1
@@ -3862,9 +3882,6 @@ do
 				myBid = tonumber(live.cur) or myBid
 				auction.text = string.format("on top of %s at %s gems, %ds left", name, shortNumber(live.cur or 0), left)
 			elseif left <= BID_AT then
-				if myBid then
-					claimMail(Mail) -- the outbid gems come back here
-				end
 				local d = data()
 				local price = Auction.NextBid({ cur = live.cur, sp = live.sp })
 				local limit = d and limitFor(d, item.gain, item.upgrade) or 0
@@ -3886,9 +3903,11 @@ do
 					auction.text = "gear bag is full, can't bid"
 					return
 				end
-				local reply = ask("bid", item.id, price)
+				-- No retry here: a second later the price is usually an old one.
+				local reply = invoke("Auction", "bid", item.id, price)
+				reply = type(reply) == "table" and reply or {}
 				if reply.ok then
-					myBid, fails = price, 0
+					myBid, onTop, fails = price, true, 0
 					auction.bids += 1
 					auction.text = string.format("bid %s gems on %s (+%s power)", shortNumber(price), name, shortNumber(item.gain))
 				else
@@ -3896,7 +3915,7 @@ do
 					-- new price until it's too dear or over.
 					fails += 1
 					auction.missed = (auction.missed or 0) + 1
-					if fails >= 25 then
+					if fails >= 60 then
 						auction.lastText = "bid refused: " .. replyText(reply)
 						return
 					end
@@ -3904,10 +3923,10 @@ do
 			elseif left > BID_AT + 12 then
 				return true
 			end
-			task.wait(1.1)
 		end
 	end
 
+	STATE.auctionLimit = limitFor
 	STATE.stepAuction = function()
 		if STATE.autoAuction ~= true then
 			return
@@ -3953,7 +3972,7 @@ do
 		if STATE.autoAuction ~= true then
 			return "Off"
 		end
-		return string.format("%s\nWon %d for %s gems · %d bids · passed on %d too dear · max %s per item%s", auction.text ~= "" and auction.text or "Looking...", auction.won, shortNumber(auction.spent), auction.bids, auction.passed or 0, tostring(STATE.auctionMax), auction.lastText ~= "" and ("\nLast: " .. auction.lastText) or "")
+		return string.format("%s\nWon %d for %s gems · %d bids · passed on %d too dear · %s%s", auction.text ~= "" and auction.text or "Looking...", auction.won, shortNumber(auction.spent), auction.bids, auction.passed or 0, PRICE_CAPS[STATE.auctionMax] and ("max " .. STATE.auctionMax .. " per item") or "smart limit", auction.lastText ~= "" and ("\nLast: " .. auction.lastText) or "")
 	end
 end
 
@@ -5450,7 +5469,7 @@ local function installHub()
 
 		local auctionBox = section(extrasTab, "Auction House", "gavel")
 		toggle(auctionBox, "Auto Auction", "autoAuction", "Bids GEMS on gear that makes YOUR team stronger and collects what you win. Bids in the last seconds, stops at a fair price for the power it adds, and never goes over your max or the Keep Gems amount. Gems come back if someone outbids you. Also levels the Mythic+ gear your team wears to +5. Needs level 50")
-		choice(auctionBox, "Max Per Item", "The most gems one piece may cost. Under 250K rarely wins anything good, and Secret gear costs millions", CHOICES.AuctionMax.options, function()
+		choice(auctionBox, "Max Per Item", "The most gems one piece may cost. Auto (best): pays more for a big power jump, less for a small one, and never uses all your gems on one piece. Or pick your own limit: under 250K rarely wins anything good, and Secret gear costs millions", CHOICES.AuctionMax.options, function()
 			return STATE.auctionMax
 		end, function(option)
 			STATE.auctionMax = option
@@ -5908,7 +5927,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.14.2"
+STATE.version = "1.14.3"
 
 if running() then
 	elevate()
