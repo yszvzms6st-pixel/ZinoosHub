@@ -53,6 +53,9 @@ local STATE = {
 	autoTutorial = true,
 	shotAnimation = true,
 	autoQuests = true,
+	passTrain = true,
+	passShop = true,
+	passBuy = "Best (Pass XP, then eggs)",
 	completeIndex = true,
 	autoTrails = true,
 	bestTrail = true,
@@ -139,6 +142,8 @@ local FLAG_KEYS = {
 	AutoTutorial = "autoTutorial",
 	ShotAnimation = "shotAnimation",
 	AutoQuests = "autoQuests",
+	PassTrain = "passTrain",
+	PassShop = "passShop",
 	CompleteIndex = "completeIndex",
 	AutoTrails = "autoTrails",
 	BestTrail = "bestTrail",
@@ -172,6 +177,7 @@ local SELL_AT_OPTIONS = { "30", "45", "55" }
 local SELL_KEEP_OPTIONS = { "Never sell Epic+", "Never sell Legendary+", "Never sell Mythic+", "Sell anything spare" }
 local SPEED_OPTIONS = { "16", "24", "32", "50", "75", "100" }
 local BOARD_OPTIONS = { "Balanced (Money)", "Range", "Animals Caught", "Luck" }
+local PASS_OPTIONS = { "Best (Pass XP, then eggs)", "Aurora Eggs", "x2 Training", "x2 Money" }
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
 local CHOICES = {
 	HuntMinutes = { key = "huntMinutes", options = MINUTE_OPTIONS, number = true },
@@ -179,6 +185,7 @@ local CHOICES = {
 	SellAt = { key = "sellAt", options = SELL_AT_OPTIONS, number = true },
 	SellKeep = { key = "sellKeep", options = SELL_KEEP_OPTIONS },
 	BoardMode = { key = "boardMode", options = BOARD_OPTIONS },
+	PassBuy = { key = "passBuy", options = PASS_OPTIONS },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	WindTheme = { key = "windTheme" },
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
@@ -776,17 +783,60 @@ local function animalValue(name)
 	end
 	return 0
 end
--- Bounty Hunter daily quests: catch 6 of one animal, catch N different kinds,
--- shots while training. Rewards: 10 minutes of money, 10 minutes of training
--- boost, an egg. Claiming works from anywhere.
-local quests = { claimAt = 0 }
+-- Christmas Pass: hourly and daily quests give pass XP and Candy Canes, and
+-- every 500 XP is a tier with a free reward (it replaced the old Bounty Hunter
+-- quests). Everything here works from anywhere: claiming, tiers and the shop.
+local animalStage, questWants, stepQuests
+do
+local PassModule = Shared:FindFirstChild("ChristmasPass") and gameModule(Shared, "ChristmasPass")
+local QuestWords = Shared:FindFirstChild("Quests") and gameModule(Shared, "Quests")
+local quests = { claimAt = 0, buyAt = 0, tries = {} }
+-- The pass's own pets can't be caught again, so selling never touches them.
+STATE.passPets = { EvergreenSpirit = true, Krampus = true, SnowLion = true, PeppermintCobra = true }
+local function passNow()
+	local ok, now = pcall(function()
+		return Clock and Clock.now()
+	end)
+	return ok and tonumber(now) or Workspace:GetServerTimeNow()
+end
 local function questData()
-	local raw = attr("DailyQuests")
-	if type(raw) ~= "string" or raw == "" then
+	local raw = attr("ChristmasPass")
+	if type(raw) ~= "string" or raw == "" or type(PassModule) ~= "table" then
 		return nil
 	end
-	local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
-	return ok and type(data) == "table" and data or nil
+	if raw ~= quests.raw then
+		local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+		quests.raw, quests.data = raw, ok and type(data) == "table" and data or nil
+	end
+	return quests.data
+end
+-- "earning" = quests still count, "open" = rewards can still be claimed.
+local function passOn(kind)
+	if type(PassModule) ~= "table" or type(PassModule[kind]) ~= "function" then
+		return false
+	end
+	local ok, on = pcall(PassModule[kind], passNow())
+	elevate()
+	return ok and on == true
+end
+-- Every quest you have: { mode = "Quest" (hourly) or "Daily", slot = n, quest = {...} }
+local function passQuests(data)
+	local list = {}
+	local function add(mode, slots)
+		for index, quest in ipairs(type(slots) == "table" and slots or {}) do
+			if type(quest) == "table" then
+				list[#list + 1] = {
+					mode = mode,
+					slot = index,
+					quest = quest,
+					done = (tonumber(quest.Got) or 0) >= (tonumber(quest.Goal) or 1),
+				}
+			end
+		end
+	end
+	add("Quest", data and data.Slots)
+	add("Daily", data and type(data.Daily) == "table" and data.Daily.Slots)
+	return list
 end
 local function stageNumber(name)
 	if AnimalIndex and type(AnimalIndex.stages) == "function" then
@@ -801,7 +851,7 @@ local function stageNumber(name)
 	end
 	return nil
 end
-local function animalStage(name)
+function animalStage(name)
 	if Eggs and type(Eggs.stageOf) == "function" then
 		local ok, number = pcall(Eggs.stageOf, name)
 		if ok then
@@ -810,59 +860,261 @@ local function animalStage(name)
 	end
 	return nil
 end
--- Animals the quests want right now: name -> true.
-local function questWants()
-	local wants, kinds = {}, nil
-	local data = STATE.autoQuests == true and questData()
-	for _, slot in ipairs(data and data.Slots or {}) do
-		if type(slot) == "table" and (tonumber(slot.Got) or 0) < (tonumber(slot.Goal) or 0) then
-			if slot.Id == "Target" and slot.Animal then
-				wants[slot.Animal] = true
-			elseif slot.Id == "Kinds" then
-				local seen = {}
-				for _, name in ipairs(type(slot.Seen) == "table" and slot.Seen or {}) do
-					seen[name] = true
+local function animalTier(name)
+	if Eggs and type(Eggs.tierOf) == "function" and type(Eggs.TierRank) == "table" then
+		local ok, tier = pcall(Eggs.tierOf, name)
+		return ok and tonumber(Eggs.TierRank[tier]) or 0
+	end
+	return 0
+end
+-- What the quests want right now: wants = name -> true, and a check that says
+-- if an animal helps any "different animals" or "this rarity or better" quest.
+function questWants()
+	local wants, checks = {}, {}
+	if STATE.autoQuests == true and passOn("earning") then
+		for _, entry in ipairs(passQuests(questData())) do
+			local quest = entry.quest
+			if not entry.done and not quest.Claimed then
+				if quest.Id == "Target" and quest.Animal then
+					wants[quest.Animal] = true
+				elseif quest.Id == "Kinds" then
+					local seen, from = {}, stageNumber(quest.Stage) or 1
+					for _, name in ipairs(type(quest.Seen) == "table" and quest.Seen or {}) do
+						seen[name] = true
+					end
+					checks[#checks + 1] = function(name)
+						return not seen[name] and (animalStage(name) or 0) >= from
+					end
+				elseif quest.Id == "Tier" and quest.Tier then
+					local need = Eggs and type(Eggs.TierRank) == "table" and tonumber(Eggs.TierRank[quest.Tier]) or math.huge
+					checks[#checks + 1] = function(name)
+						return animalTier(name) >= need
+					end
 				end
-				kinds = { from = stageNumber(slot.Stage) or 1, seen = seen }
 			end
 		end
 	end
-	return wants, kinds
+	return wants, function(name)
+		for _, check in ipairs(checks) do
+			if check(name) then
+				return true
+			end
+		end
+		return false
+	end
 end
-local function stepQuests()
-	if STATE.autoQuests ~= true or os.clock() - quests.claimAt < 5 then
-		return
+-- A "train for X minutes" quest that can still be finished before it resets.
+STATE.passTrainLeft = function()
+	if STATE.autoQuests ~= true or STATE.passTrain ~= true or not passOn("earning") then
+		return nil
 	end
-	quests.claimAt = os.clock()
-	local data = questData()
-	if not data then
-		return
-	end
-	local done = 0
-	for _, slot in ipairs(type(data.Slots) == "table" and data.Slots or {}) do
-		if type(slot) == "table" and (tonumber(slot.Got) or 0) >= (tonumber(slot.Goal) or 1) then
-			done += 1
+	local rate = 1 / ((AfkConfig and tonumber(AfkConfig.ShotSeconds)) or 0.5) * (STATE.trainBoost == true and 1.2 or 1)
+	for _, entry in ipairs(passQuests(questData())) do
+		local quest = entry.quest
+		if quest.Id == "Train" and not entry.done and not quest.Claimed then
+			local left = (tonumber(quest.Goal) or 0) - (tonumber(quest.Got) or 0)
+			local now = passNow()
+			local time = entry.mode == "Quest" and 3600 - now % 3600 or math.huge
+			if quest.Unit ~= "Shots" or left / rate < time - 20 then
+				return left
+			end
 		end
 	end
-	local claimed = tonumber(data.Claimed) or 0
-	if done > claimed then
-		fire("Bounty", "Reward", claimed + 1)
-		stats.quests += 1
-		local names = { "10 minutes of money", "10 minutes of training boost", "a free egg" }
-		notify("Quest reward", tostring(names[claimed + 1] or ("reward " .. (claimed + 1))))
+	return nil
+end
+
+-- Fires one claim and waits for the server to mark it. Three misses in a row
+-- and that one rests for two minutes.
+local function passSend(key, check, ...)
+	local try = quests.tries[key]
+	if try and os.clock() < try.rest then
+		return false
 	end
+	if not fire("ChristmasPass", ...) then
+		return false
+	end
+	local started = os.clock()
+	while os.clock() - started < 3 and running() do
+		task.wait(0.15)
+		local data = questData()
+		if data and check(data) then
+			quests.tries[key] = nil
+			task.wait(0.4)
+			return true
+		end
+	end
+	try = try or { count = 0, rest = 0 }
+	try.count += 1
+	if try.count >= 3 then
+		try.count = 0
+		try.rest = os.clock() + 120
+	end
+	quests.tries[key] = try
+	return false
+end
+local function rewardName(reward)
+	local ok, name = pcall(PassModule.name, reward, LocalPlayer)
+	elevate()
+	return ok and type(name) == "string" and name or "a reward"
+end
+local function questName(quest)
+	if type(QuestWords) == "table" and type(QuestWords.words) == "function" then
+		local ok, words = pcall(QuestWords.words, quest, shortNumber)
+		elevate()
+		if ok and type(words) == "table" then
+			local text = {}
+			for _, piece in ipairs(words) do
+				text[#text + 1] = tostring(type(piece) == "table" and piece[1] or piece)
+			end
+			if #text > 0 then
+				return (table.concat(text, " "):gsub("<[^>]->", ""):gsub("%s+", " "))
+			end
+		end
+	end
+	return tostring(quest.Id)
+end
+local function passTier(data)
+	local ok, tier = pcall(PassModule.tier, tonumber(data.XP) or 0)
+	return ok and tonumber(tier) or 0
+end
+local function claimPass()
+	local data = questData()
+	if not data or not passOn("open") then
+		return 0
+	end
+	local count = 0
+	for _, entry in ipairs(passQuests(data)) do
+		if entry.done and not entry.quest.Claimed and running() then
+			local stamp = entry.mode == "Quest" and data.Hour or (type(data.Daily) == "table" and data.Daily.Day)
+			local key = entry.mode .. tostring(stamp) .. ":" .. entry.slot
+			local ok = passSend(key, function(now)
+				local slots = entry.mode == "Quest" and now.Slots or (type(now.Daily) == "table" and now.Daily.Slots)
+				local slot = type(slots) == "table" and slots[entry.slot]
+				return type(slot) == "table" and slot.Claimed and true or false
+			end, entry.mode, entry.slot)
+			if ok then
+				count += 1
+				stats.quests += 1
+				notify("Pass quest done", questName(entry.quest))
+			end
+		end
+	end
+	data = questData() or data
+	local okPremium, premium = pcall(PassModule.hasPremium, data)
+	for tier = 1, passTier(data) do
+		for column, row in ipairs({ "Free", "Premium" }) do
+			local field = column == 1 and "Free" or "Prem"
+			local wait = false
+			if type(PassModule.waits) == "function" then
+				local okWait, value = pcall(PassModule.waits, tier, column, LocalPlayer)
+				wait = okWait and value == true
+			end
+			if (column == 1 or (okPremium and premium == true)) and not wait and not PassModule.claimed(data[field], tier) and running() then
+				local okReward, reward = pcall(PassModule.reward, tier, column, LocalPlayer)
+				if passSend(row .. tier, function(now)
+					return PassModule.claimed(now[field], tier)
+				end, "Tier", row, tier) then
+					count += 1
+					stats.quests += 1
+					notify("Christmas Pass tier " .. tier, okReward and type(reward) == "table" and rewardName(reward) or "")
+				end
+			end
+		end
+	end
+	elevate()
+	return count
+end
+
+-- Candy Cane shop. Only ever spends Candy Canes, never Robux.
+local PASS_BUY = {
+	["Best (Pass XP, then eggs)"] = { "PassXP", "MysteryEgg", "AuroraEgg" },
+	["Aurora Eggs"] = { "AuroraEgg" },
+	["x2 Training"] = { "TrainBoost" },
+	["x2 Money"] = { "CashBoost" },
+}
+-- The first thing on your list that isn't sold out today; the hub saves for it.
+local function passWish(data)
+	local today = type(data.Daily) == "table" and tonumber(data.Daily.Day) or nil
+	if type(QuestWords) == "table" and type(QuestWords.day) == "function" then
+		local ok, day = pcall(QuestWords.day, passNow())
+		today = ok and tonumber(day) or today
+	end
+	local bought = type(data.Bought) == "table" and tonumber(data.Bought.Day) == today and data.Bought or {}
+	for _, id in ipairs(PASS_BUY[STATE.passBuy] or PASS_BUY["Best (Pass XP, then eggs)"]) do
+		local item = type(PassModule.ShopById) == "table" and PassModule.ShopById[id]
+		local soldOut = item and tonumber(item.Daily) and (tonumber(bought[id]) or 0) >= item.Daily
+		local useless = id == "PassXP" and (passTier(data) >= (tonumber(PassModule.Tiers) or 50) or not passOn("earning"))
+		if item and tonumber(item.Price) and not soldOut and not useless then
+			return item
+		end
+	end
+	return nil
+end
+local function buyPass()
+	local data = questData()
+	if STATE.passShop ~= true or not data or not passOn("open") or os.clock() < quests.buyAt then
+		return
+	end
+	local item = passWish(data)
+	local have = tonumber(attr("CandyCanes")) or 0
+	if not item or have < item.Price then
+		return
+	end
+	fire("ChristmasPass", "Buy", item.Id)
+	local started = os.clock()
+	while os.clock() - started < 3 and (tonumber(attr("CandyCanes")) or 0) >= have and running() do
+		task.wait(0.15)
+	end
+	if (tonumber(attr("CandyCanes")) or 0) < have then
+		quests.buyAt = os.clock() + 2
+		stats.bought += 1
+		notify("Bought " .. tostring(item.Name), shortNumber(item.Price) .. " Candy Canes")
+	else
+		quests.buyAt = os.clock() + 60
+	end
+end
+function stepQuests()
+	if os.clock() - quests.claimAt < 3 then
+		return
+	end
+	if STATE.autoQuests == true then
+		claimPass()
+	end
+	buyPass()
+	quests.claimAt = os.clock()
 end
 STATE.questText = function()
 	local data = questData()
 	if not data then
-		return "No quests yet (unlock at the Desert)"
+		return "Christmas Pass: nothing to show yet"
 	end
-	local parts = {}
-	for _, slot in ipairs(type(data.Slots) == "table" and data.Slots or {}) do
-		local what = slot.Id == "Target" and ("Catch " .. tostring(slot.Animal)) or slot.Id == "Kinds" and ("Different kinds from " .. tostring(slot.Stage)) or slot.Id == "Train" and "Training shots" or tostring(slot.Id)
-		parts[#parts + 1] = string.format("%s %s/%s", what, shortNumber(slot.Got or 0), shortNumber(slot.Goal or 0))
+	if not passOn("open") then
+		return "The Christmas Pass has ended"
 	end
-	return table.concat(parts, "\n") .. string.format("\nRewards claimed %s/3", tostring(data.Claimed or 0))
+	local tiers = tonumber(PassModule.Tiers) or 50
+	local need = tonumber(PassModule.TierXP) or 500
+	local xp = tonumber(data.XP) or 0
+	local tier = passTier(data)
+	local lines = {
+		string.format("Christmas Pass tier %d/%d%s  ·  %s Candy Canes", tier, tiers, tier < tiers and string.format(" (%d/%d XP)", xp % need, need) or " (finished)", shortNumber(attr("CandyCanes") or 0)),
+	}
+	for _, entry in ipairs(passQuests(data)) do
+		local quest = entry.quest
+		local state = quest.Claimed and "claimed" or entry.done and "ready to claim" or string.format("%s/%s", shortNumber(quest.Got or 0), shortNumber(quest.Goal or 0))
+		lines[#lines + 1] = string.format("%s: %s · %s", entry.mode == "Quest" and "Hourly" or "Daily", questName(quest), state)
+	end
+	local wish = STATE.passShop == true and passWish(data)
+	if wish then
+		lines[#lines + 1] = string.format("Saving for: %s (%s canes)", tostring(wish.Name), shortNumber(wish.Price))
+	end
+	local left = math.floor((tonumber(PassModule.Ends) or 0) - passNow())
+	if left > 0 then
+		lines[#lines + 1] = left >= 86400 and string.format("Ends in %d days", left // 86400) or string.format("Ends in %dh %dm", left // 3600, left % 3600 // 60)
+	else
+		lines[#lines + 1] = "Quests are over, but you can still claim rewards"
+	end
+	return table.concat(lines, "\n")
+end
 end
 
 -- Animal Index: catching every animal in a stage unlocks its trail, a
@@ -936,11 +1188,11 @@ local function stepTrails()
 	end
 end
 
--- Target order: a quest animal, then a new kind for the kinds quest, then an
+-- Target order: a quest animal, then one that helps another pass quest, then an
 -- animal your Index is missing (one catch each), then the most valuable.
 local function bestTarget()
 	local view = Workspace:FindFirstChild("HerdView")
-	local wants, kinds = questWants()
+	local wants, helps = questWants()
 	local missing = STATE.completeIndex == true and refreshIndex() or {}
 	local best, bestScore, bestValue, bestWhy = nil, -1, 0, nil
 	for _, model in ipairs(view and view:GetChildren() or {}) do
@@ -961,7 +1213,7 @@ local function bestTarget()
 					local rank, why = 0, nil
 					if wants[name] then
 						rank, why = 3, "quest"
-					elseif kinds and not kinds.seen[name] and (animalStage(name) or 0) >= kinds.from then
+					elseif helps(name) then
 						rank, why = 2, "quest"
 					elseif missing[name] then
 						rank, why = 1, "index"
@@ -1251,7 +1503,9 @@ local function stepTrain()
 		trainState.boostAt = os.clock()
 		fire("AfkBoost")
 	end
-	STATE.status = string.format("Training · %s scope points · range Stage %s", shortNumber(attr("ScopePoints") or 0), tostring(reachStage()))
+	local passLeft = STATE.passTrainLeft()
+	STATE.status = passLeft and string.format("Training · for your Christmas Pass · %s shots to go", shortNumber(passLeft))
+		or string.format("Training · %s scope points · range Stage %s", shortNumber(attr("ScopePoints") or 0), tostring(reachStage()))
 end
 
 -- Pets ------------------------------------------------------------------------------
@@ -1328,7 +1582,11 @@ local function stepPets()
 			local sold, earned = 0, 0
 			-- Keeping nothing spare: put your best in the pen, then sell the whole
 			-- backpack in one go (one by one takes minutes with big backpacks).
-			if keepRank == 99 and STATE.keepMutated ~= true then
+			local passPet = false
+			for _, pet in ipairs(list) do
+				passPet = passPet or (not pet.Equipped and STATE.passPets[pet.Animal or ""] == true)
+			end
+			if keepRank == 99 and STATE.keepMutated ~= true and not passPet then
 				local better = false
 				for _, pet in ipairs(list) do
 					if not pet.Equipped and (tonumber(pet.Cash) or 0) > worstEquipped then
@@ -1357,7 +1615,7 @@ local function stepPets()
 			end
 			for _, pet in ipairs(list) do
 				local rank = tierRank(pet.Animal or "")
-				local keep = pet.Equipped or pet.Locked or (pet.Mutation and STATE.keepMutated == true)
+				local keep = pet.Equipped or pet.Locked or STATE.passPets[pet.Animal or ""] or (pet.Mutation and STATE.keepMutated == true)
 					or rank >= keepRank or (tonumber(pet.Cash) or 0) >= worstEquipped
 				if not keep and running() then
 					pcall(Inventory.send, "Sell", pet.Id)
@@ -1782,7 +2040,7 @@ local function stepCutscene()
 	return true
 end
 
--- Eggs (the quest reward egg, shop eggs): hold the egg and put it in your pen
+-- Eggs (Christmas Pass eggs, shop eggs): hold the egg and put it in your pen
 -- to hatch it. A full pen refuses eggs, so the hub lifts your worst pet out
 -- first and puts your best pets back after the hatch.
 local eggs = { at = 0 }
@@ -2319,6 +2577,16 @@ local function stepMain()
 	end
 	local board = STATE.boardMode
 	local abuse = adminSummary()
+	local forPass = STATE.passTrainLeft() ~= nil
+	if cycle.forPass and not forPass then
+		-- The quest is done: back to hunting, or off the dummy if nothing else is on.
+		cycle.mode = "hunt"
+		cycle.since = os.clock()
+		if not wantHunt and not wantTrain then
+			leaveTraining()
+		end
+	end
+	cycle.forPass = forPass
 	if STATE.adminAbuse == true and abuse == "hunt" and wantHunt then
 		-- Luck, money, size and the other catch boosts: stay on the line.
 		cycle.mode = "hunt"
@@ -2328,6 +2596,10 @@ local function stepMain()
 		cycle.since = os.clock()
 	elseif current and wantHunt and STATE.huntWeather == true then
 		cycle.mode = "hunt"
+		cycle.since = os.clock()
+	elseif forPass then
+		-- A Christmas Pass "train for X minutes" quest: do it, then go back.
+		cycle.mode = "train"
 		cycle.since = os.clock()
 	elseif (board == "Animals Caught" or board == "Luck") and wantHunt then
 		-- Leaderboard mode: hunt nonstop.
@@ -3711,7 +3983,7 @@ local function installHub()
 	-- One click to the fastest setup (your sell settings are left as they are).
 	local BEST = {
 		autoHunt = true, autoTrain = true, trainBoost = true, huntWeather = true, snowGlobe = true, frostEvent = true, adminAbuse = true,
-		autoQuests = true, completeIndex = true, autoTrails = true, bestTrail = true,
+		autoQuests = true, passTrain = true, passShop = true, completeIndex = true, autoTrails = true, bestTrail = true,
 		autoHatch = true, skipPopups = true, autoTutorial = true, autoEquip = true,
 		autoDummy = true, autoFarm = true, autoGuns = true, autoClaim = true,
 		antiAfk = true, autoReconnect = true, noPausePopup = true,
@@ -3745,7 +4017,7 @@ local function installHub()
 			Icon = "sparkles",
 			Callback = function()
 				elevate()
-				confirm("Use the best settings?", "Turns on everything for the fastest progress (hunting, training, quests, Index, eggs, upgrades, anti AFK) and turns the shot animation off. Your sell settings stay as they are.", applyBest)
+				confirm("Use the best settings?", "Turns on everything for the fastest progress (hunting, training, Christmas Pass, Index, eggs, upgrades, anti AFK) and turns the shot animation off. Your sell settings stay as they are.", applyBest)
 			end,
 		},
 		{
@@ -3767,7 +4039,7 @@ local function installHub()
 	local sessionCard = card(homeTab, "This Session", "Loading...", "clock", Color3.fromHex("#6B7280"))
 	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
 
-	local huntInfo, questInfo, boardInfo, adminInfo
+	local huntInfo, questInfo, indexInfo, boardInfo, adminInfo
 	do
 		local huntBox = section(huntTab, "Hunting", "crosshair")
 		toggle(huntBox, "Auto Hunt", "autoHunt", "Walks onto the shooting line and shoots the most valuable animal in your range, using all the zoom you've got")
@@ -3775,14 +4047,24 @@ local function installHub()
 		toggle(huntBox, "Hunt During Weather", "huntWeather", "Hunts nonstop while a weather is on (Golden Sun = half of all catches at least Gold) instead of training")
 		toggle(huntBox, "Snow Globe", "snowGlobe", "Plays the Snow Globe for you: shoots the yetis, steps off the red charge path, and shoots the boss. Hunting waits until you're back")
 		toggle(huntBox, "Frost Event", "frostEvent", "Shoots frost moths in a blizzard for shards, then freezes your best animal at the Frost Machine. Frost pays more than Rainbow. A roll costs 1,000 shards and it uses the biggest roll you can pay for")
-		toggle(huntBox, "Auto Quests", "autoQuests", "Hunts what your Bounty Hunter quests ask for first (catch 6 of an animal, different kinds) and claims the rewards: 10 min of money, 10 min of training boost, an egg")
 		toggle(huntBox, "Complete Index", "completeIndex", "Catches each animal your Index is missing once when it's in range. A full stage gives a permanent trail boost")
 		toggle(huntBox, "Auto Claim Trails", "autoTrails", "Claims the trail of every Index stage you complete (+2% to +22% cash or scope each, they all stack)")
 		toggle(huntBox, "Auto Equip Best Trail", "bestTrail", "Always wears your best trail from the Index (biggest boost, cash first on a tie)")
 		toggle(huntBox, "Skip Continue Screens", "skipPopups", "Presses on for you on \"CLICK TO CONTINUE\" after a hatch and the \"AWESOME!\" reward card (you still get a second to see them)")
 		toggle(huntBox, "Auto Tutorial", "autoTutorial", "New account? Does the game's tutorial for you (hunt, place, dummy, train, gun)")
 		huntInfo = info(huntBox, "Status", "Starting")
-		questInfo = info(huntBox, "Quests & Index", "Loading")
+		indexInfo = info(huntBox, "Index", "Loading")
+
+		local passBox = section(huntTab, "Christmas Pass", "gift")
+		toggle(passBox, "Auto Christmas Pass", "autoQuests", "Hunts the animals your pass quests ask for first, then claims every finished quest and every free tier (Premium tiers too if you own it)")
+		toggle(passBox, "Train For Pass Quests", "passTrain", "When a quest says to train, goes to your dummy until it's done, then back to hunting. Only if there's time before it resets")
+		toggle(passBox, "Spend Candy Canes", "passShop", "Buys from the pass shop with the Candy Canes you earn. Never spends Robux")
+		choice(passBox, "Spend Canes On", "Best: Pass XP every day (one more tier), then a Mystery Egg, then Aurora Eggs. Turn on Auto Hatch Eggs to open them", PASS_OPTIONS, function()
+			return STATE.passBuy
+		end, function(option)
+			STATE.passBuy = option
+		end)
+		questInfo = info(passBox, "Your Pass", "Loading")
 
 		local boardBox = section(huntTab, "Leaderboard Mode", "trophy")
 		choice(boardBox, "Leaderboard Mode", "Balanced: hunt and train in turns (best for the Money board). Range: train nonstop, dummies first. Animals Caught: hunt nonstop. Luck: hunt nonstop, shoot the rarest animal, guns first", BOARD_OPTIONS, function()
@@ -3817,7 +4099,7 @@ local function installHub()
 	local petInfo
 	do
 		local petBox = section(petTab, "Your Pen", "paw-print")
-		toggle(petBox, "Auto Hatch Eggs", "autoHatch", "Walks to your pen and hatches your eggs (like the quest reward egg). Makes room in a full pen and puts your best pets back after")
+		toggle(petBox, "Auto Hatch Eggs", "autoHatch", "Walks to your pen and hatches your eggs (like the ones from the Christmas Pass). Makes room in a full pen and puts your best pets back after")
 		toggle(petBox, "Auto Equip Best", "autoEquip", "Puts your best earners in your pen whenever you catch a better one")
 		petInfo = info(petBox, "Pets", "Loading")
 
@@ -4059,7 +4341,7 @@ local function installHub()
 		local lines = {
 			string.format("Shots %d  ·  Caught %d (%d mutated)", stats.shots, stats.kills, stats.mutated),
 			string.format("Sold %d  ·  Bought %d  ·  Claimed %d", stats.sold, stats.bought, stats.claimed),
-			string.format("Quest rewards %d  ·  New Index animals %d  ·  Trails %d  ·  Eggs hatched %d", stats.quests, stats.indexed, stats.trails, stats.hatched),
+			string.format("Pass rewards %d  ·  New Index animals %d  ·  Trails %d  ·  Eggs hatched %d", stats.quests, stats.indexed, stats.trails, stats.hatched),
 		}
 		local step = STATE.tutorialStep()
 		if step then
@@ -4081,7 +4363,8 @@ local function installHub()
 		end
 		setInfo(huntInfo, tostring(STATE.status or "Waiting") .. left)
 		setInfo(boardInfo, "Mode: " .. tostring(STATE.boardMode) .. "\n" .. STATE.boardText())
-		setInfo(questInfo, STATE.questText() .. string.format("\nIndex: %d animals still to catch", STATE.indexMissing()))
+		setInfo(questInfo, STATE.questText())
+		setInfo(indexInfo, string.format("%d animals still to catch", STATE.indexMissing()))
 		setInfo(petInfo, string.format("%d pets  ·  %d in your pen  ·  %d eggs\nPen earns $%s/s", #list, out, STATE.eggCount(), shortNumber(income)))
 		setInfo(shopInfo, "The hub buys the cheapest upgrade it can afford first.\n" .. tostring(STATE.shopText or ""))
 		setInfo(adminInfo, STATE.adminText or "Nothing up right now")
@@ -4171,7 +4454,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.7.0"
+STATE.version = "1.8.0"
 
 if running() then
 	elevate()
