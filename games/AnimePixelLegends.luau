@@ -1635,6 +1635,15 @@ local function restoreMainTeam()
 	end
 end
 
+-- True when the run that just ended was started by the hub and its switch is
+-- still on. Runs the player started by hand are never closed for them.
+modes.own = {}
+modes.endedOwn = function(kind, flag)
+	local own = modes.own[kind] == true
+	modes.own[kind] = nil
+	return own and STATE[flag] == true
+end
+
 local function onBattleEvent(name, payload)
 	if type(payload) ~= "table" then
 		return
@@ -1693,6 +1702,15 @@ local function onBattleEvent(name, payload)
 	elseif name == "raidend" then
 		modes.busy = nil
 		modes.lastEndAt = os.clock()
+		if not modes.endedOwn("Raid", "autoRaid") then
+			-- The player's own raid (or their party's): leaving here would drop
+			-- them out of the party and stop the game's own Auto Raid. Other
+			-- modes wait too, so they don't jump in before the next one starts.
+			modes.lastText = payload.result == "win" and ("Raid won (" .. tostring(payload.time or "?") .. "s)") or "Raid lost"
+			modes.nextAt = os.clock() + (tonumber(payload.autoIn) or 5) + 10
+			noteActivity(modes.lastText)
+			return
+		end
 		task.spawn(invoke, "Raid", "leave")
 		local raidKey = tostring(modes.raidDiffIndex) .. ":" .. tostring(modes.raidBossNow)
 		if payload.result == "win" then
@@ -1730,13 +1748,19 @@ local function onBattleEvent(name, payload)
 		modes.lastText = string.format("Boss Rush over: beat %s/%s bosses (+%s gems)", tostring(payload.reached or 0), tostring(payload.of or 10), tostring(payload.gems or 0))
 		modes.nextAt = os.clock() + 6
 		-- Leave the results screen so the next raid/story is allowed.
-		task.spawn(invoke, "Rush", "leave")
+		if modes.endedOwn("Boss Rush", "autoRush") then
+			task.spawn(invoke, "Rush", "leave")
+		end
 		noteActivity(modes.lastText)
 	elseif name == "erushend" then
 		if modes.busy == "Element Rush" then
 			modes.busy = nil
 		end
 		modes.lastEndAt = os.clock()
+		if not modes.endedOwn("Element Rush", "autoElemRush") then
+			restoreMainTeam()
+			return
+		end
 		task.spawn(function()
 			invoke("Elem", "leave")
 			task.wait(1)
@@ -1772,7 +1796,9 @@ local function onBattleEvent(name, payload)
 		modes.nextAt = os.clock() + 5
 		noteActivity(modes.lastText)
 		-- Close the results screen so waves and runs carry on.
-		task.delay(3, invoke, "Guild", "bossquit")
+		if modes.endedOwn("Guild Boss", "autoGuildBoss") then
+			task.delay(3, invoke, "Guild", "bossquit")
+		end
 	elseif name == "secret" and payload.op == "offer" then
 		-- A Secret Boss shows up now and then during waves or story: gems,
 		-- scrolls and a shot at Mythic+ gear. Losing sends the waves back to the
@@ -1968,7 +1994,11 @@ local function handleBusyRefusal(reply)
 	end
 	invoke("Story", "leave")
 	invoke("Rush", "leave")
-	invoke("Raid", "leave")
+	-- Only Auto Raid needs the raid lobby: never pull the player out of a party
+	-- they joined themselves just to play something else.
+	if STATE.autoRaid == true then
+		invoke("Raid", "leave")
+	end
 	modes.nextAt = os.clock() + 3
 	return true
 end
@@ -2013,6 +2043,7 @@ local function tryRush(d)
 	local reply = invoke("Rush", "start", rush.id)
 	if type(reply) == "table" and reply.ok then
 		modes.busy, modes.since = "Boss Rush", os.clock()
+		modes.own["Boss Rush"] = true
 		noteActivity("Started the Boss Rush")
 		return true
 	end
@@ -2134,6 +2165,7 @@ local function tryElemRush(d)
 	local reply = invoke("Elem", "start", pick.boss)
 	if type(reply) == "table" and reply.ok then
 		modes.since = os.clock()
+		modes.own["Element Rush"] = true
 		modes.erBoss, modes.erPower = pick.boss, pick.power
 		local boss = ElemRush.Bosses[pick.boss]
 		noteActivity(string.format("Element Rush: fighting %s (%s power vs %s)%s", boss and boss.name or pick.boss, shortNumber(pick.power), shortNumber(pick.need), pick.key and " with a key" or ""))
@@ -2182,6 +2214,7 @@ local function tryRaid(d)
 	if type(started) == "table" and started.ok then
 		local def = Raid.Bosses and Raid.Bosses[boss]
 		modes.busy, modes.since = "Raid", os.clock()
+		modes.own["Raid"] = true
 		modes.raidDiffIndex = diffIndex
 		modes.raidBossNow = boss
 		noteActivity("Started a raid: " .. tostring(def and def.name or boss) .. " (" .. tostring(diff.name) .. ")")
@@ -2374,6 +2407,7 @@ local function tryGuildBoss(d)
 	local reply = invoke("Guild", "bossstart")
 	if type(reply) == "table" and reply.ok then
 		modes.busy, modes.since = "Guild Boss", os.clock()
+		modes.own["Guild Boss"] = true
 		modes.gbFights += 1
 		modes.gbText = "Guild Boss: fighting " .. tostring(boss.name or "it")
 		noteActivity("Fighting the guild boss (" .. tries .. " fight" .. (tries == 1 and "" or "s") .. " left)")
@@ -2415,6 +2449,7 @@ local function stepModes()
 		if running == false and age > 15 then
 			modes.idleChecks = (modes.idleChecks or 0) + 1
 			if modes.idleChecks >= 3 then
+				modes.own[modes.busy] = nil
 				modes.busy, modes.idleChecks = nil, 0
 				modes.nextAt = os.clock() + 2
 			end
@@ -5873,7 +5908,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.14.1"
+STATE.version = "1.14.2"
 
 if running() then
 	elevate()
