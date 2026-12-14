@@ -249,6 +249,38 @@ end
 -- Training (gen, run, grade), Economy (cash), Lot (parts, cords), Shop (daily).
 local Net = ReplicatedStorage:WaitForChild("Shared", 30) and ReplicatedStorage.Shared:WaitForChild("RBXUtil", 30) and ReplicatedStorage.Shared.RBXUtil:WaitForChild("Net", 30)
 
+-- Reads one of the game's own scripts. Executors differ (phones most of all):
+-- some refuse it at the hub's level but allow it at the game's, so try each way.
+function STATE.load(module, liveOnly)
+	local ways = {
+		function()
+			return require(module)
+		end,
+		function()
+			if typeof(setthreadidentity) == "function" then
+				setthreadidentity(2)
+			end
+			return require(module)
+		end,
+		function()
+			return getrenv().require(module)
+		end,
+		-- Runs the script again, which is fine for a price list but not for live data.
+		not liveOnly and function()
+			return getscriptclosure(module)()
+		end or nil,
+	}
+	for _, way in ipairs(ways) do
+		local ok, result = pcall(way)
+		elevate()
+		if ok and type(result) == "table" then
+			return result
+		end
+		STATE.loadError = not ok and tostring(result) or STATE.loadError
+	end
+	return nil
+end
+
 local DataController = nil
 local function dataController()
 	if DataController then
@@ -256,7 +288,7 @@ local function dataController()
 	end
 	local ok, mod = pcall(function()
 		local scripts = LocalPlayer:WaitForChild("PlayerScripts", 10)
-		return require(scripts.Client.Init.Data.DataController)
+		return STATE.load(scripts.Client.Init.Data.DataController, true)
 	end)
 	elevate()
 	if ok and type(mod) == "table" and type(mod.GetLocalData) == "function" then
@@ -265,17 +297,55 @@ local function dataController()
 	return DataController
 end
 
-local function data()
-	local controller = dataController()
-	if not controller then
-		return nil
+-- When the game's script can't be read (or the executor hands back an empty
+-- copy of it), find your live save in memory instead. Looked for at most every 10 s.
+local saveHunt = { nextAt = 0, found = nil }
+local function huntSave()
+	if saveHunt.found or os.clock() < saveHunt.nextAt then
+		return saveHunt.found
 	end
-	local ok, replica = pcall(controller.GetLocalData, controller)
+	saveHunt.nextAt = os.clock() + 10
+	local function fits(item)
+		return type(item) == "table" and type(rawget(item, "Training")) == "table" and type(rawget(item, "Economy")) == "table" and type(rawget(item, "Lot")) == "table" and type(rawget(item, "Premises")) == "table" and rawget(item.Economy, "Cash") ~= nil
+	end
+	pcall(function()
+		local list
+		if typeof(filtergc) == "function" then
+			local ok, hits = pcall(filtergc, "table", { Keys = { "Training", "Economy", "Lot", "Premises" } })
+			list = ok and type(hits) == "table" and hits or nil
+		end
+		if not list and typeof(getgc) == "function" then
+			list = getgc(true)
+		end
+		local count = 0
+		for _, item in pairs(list or {}) do
+			count += 1
+			if count % 20000 == 0 then
+				task.wait()
+			end
+			if fits(item) then
+				saveHunt.found = item
+				break
+			end
+		end
+	end)
 	elevate()
-	if ok and type(replica) == "table" and type(replica.Data) == "table" then
-		return replica.Data
+	return saveHunt.found
+end
+
+local function data()
+	if saveHunt.found then
+		return saveHunt.found
 	end
-	return nil
+	local controller = dataController()
+	if controller then
+		local ok, replica = pcall(controller.GetLocalData, controller)
+		elevate()
+		if ok and type(replica) == "table" and type(replica.Data) == "table" then
+			return replica.Data
+		end
+	end
+	return huntSave()
 end
 STATE.data = data
 
@@ -353,7 +423,7 @@ end
 local Balancing = {}
 do
 	local ok, training = pcall(function()
-		return require(ReplicatedStorage.Balancing.Core.Training)
+		return STATE.load(ReplicatedStorage.Balancing.Core.Training)
 	end)
 	elevate()
 	Balancing.Training = ok and type(training) == "table" and training or nil
@@ -682,7 +752,7 @@ end
 local codes = { nextAt = 0, redeemed = 0, lastText = "" }
 local function codeList()
 	local ok, mod = pcall(function()
-		return require(ReplicatedStorage.Balancing.Core.Codes)
+		return STATE.load(ReplicatedStorage.Balancing.Core.Codes)
 	end)
 	elevate()
 	return ok and type(mod) == "table" and type(mod.Definitions) == "table" and mod.Definitions or {}
@@ -750,7 +820,7 @@ end
 local Hardware = {}
 do
 	local ok, mod = pcall(function()
-		return require(ReplicatedStorage.Balancing.Core.Hardware)
+		return STATE.load(ReplicatedStorage.Balancing.Core.Hardware)
 	end)
 	elevate()
 	Hardware = ok and type(mod) == "table" and mod or {}
@@ -840,7 +910,7 @@ end
 -- need, and halves it again when its fans can't cool what it draws.
 local machineRules = { LowRamFactor = 0.5, LowAirflowFactor = 0.5 }
 pcall(function()
-	local rules = require(ReplicatedStorage.Balancing.Core.Machines).Rules
+	local rules = STATE.load(ReplicatedStorage.Balancing.Core.Machines).Rules
 	if type(rules) == "table" then
 		machineRules.LowRamFactor = tonumber(rules.LowRamFactor) or 0.5
 		machineRules.LowAirflowFactor = tonumber(rules.LowAirflowFactor) or 0.5
@@ -1719,6 +1789,34 @@ local function buyMissing(lot, wanted, counter)
 	return true
 end
 
+-- Clears what's stacked on something (top first). It can't be picked up or
+-- opened with anything on it.
+function STATE.clearTop(lot, item, depth)
+	depth = depth or 0
+	local uid = item:GetAttribute("Uid")
+	for _, other in ipairs(lot.Objects:GetChildren()) do
+		if depth < 5 and other:GetAttribute("On") == uid and other:GetAttribute("State") == "Loose" and running() then
+			STATE.clearTop(lot, other, depth + 1)
+			emptyHands(lot)
+			walkNear(other, 3)
+			invoke("PartIntent", "Take", other:GetAttribute("Uid"))
+			STATE.settle(function()
+				return other:GetAttribute("State") == "Held"
+			end, 0.5)
+			-- Away from it, so it isn't put straight back on top.
+			local spot = floorSpot(other)
+			if spot and other:GetAttribute("State") == "Held" then
+				walkNear(spot.Position, 1)
+				invoke("PartIntent", "PutDown", other:GetAttribute("Uid"), spot)
+				STATE.settle(function()
+					return other:GetAttribute("State") ~= "Held"
+				end, 0.6)
+			end
+			emptyHands(lot)
+		end
+	end
+end
+
 -- Waits for the van, then opens as many boxes as each part is needed. A box
 -- with something stacked on it gets that moved off first.
 local function unpackParts(lot, wanted, counter)
@@ -1739,25 +1837,12 @@ local function unpackParts(lot, wanted, counter)
 		counter.lastText = "Waiting for the delivery"
 		task.wait(1)
 	end
-	-- Clear what's stacked on a box (top first), then open it.
-	local function clearTop(item, depth)
-		local uid = item:GetAttribute("Uid")
-		for _, other in ipairs(lot.Objects:GetChildren()) do
-			if depth < 5 and other:GetAttribute("On") == uid and other:GetAttribute("State") == "Loose" then
-				clearTop(other, depth + 1)
-				walkNear(other, 3)
-				invoke("PartIntent", "Take", other:GetAttribute("Uid"))
-				task.wait(0.4)
-				emptyHands(lot)
-			end
-		end
-	end
 	for id, need in pairs(wanted) do
 		local loose, boxed = countPart(lot, id)
 		for index = 1, math.max(0, need - loose) do
 			local box = boxed[index]
 			if box and running() then
-				clearTop(box, 0)
+				STATE.clearTop(lot, box)
 				walkNear(box, 3)
 				invoke("PartIntent", "OpenBox", box:GetAttribute("Uid"))
 				task.wait(0.8)
@@ -1804,7 +1889,7 @@ end
 local Core = {}
 for _, name in ipairs({ "Heat", "Premises", "Moving", "Power", "Contractor", "Build", "Architect", "Machines", "Shop" }) do
 	local ok, mod = pcall(function()
-		return require(ReplicatedStorage.Balancing.Core[name])
+		return STATE.load(ReplicatedStorage.Balancing.Core[name])
 	end)
 	elevate()
 	Core[name] = ok and type(mod) == "table" and mod or {}
@@ -2094,6 +2179,7 @@ local function carryCase(lot, case, outlet, router)
 	if #spots == 0 then
 		return false, "No room on the floor by the socket"
 	end
+	STATE.clearTop(lot, case)
 	walkNear(case, 3)
 	invoke("PartIntent", "Take", uid)
 	task.wait(0.5)
@@ -2270,6 +2356,16 @@ end
 -- it when the room and breaker allow), and the cheapest of everything else.
 local build = { busy = false, built = 0, spent = 0, lastText = "", planText = "", full = false }
 -- How many of something the van is bringing.
+-- A lead of this kind lying about with both ends free.
+function build.spareLead(lot, id)
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+		if cable:GetAttribute("CableId") == id and a and b and a:GetAttribute("State") ~= "Plugged" and b:GetAttribute("State") ~= "Plugged" then
+			return cable
+		end
+	end
+	return nil
+end
 function build.pending(id)
 	local d = data()
 	local count = 0
@@ -2938,9 +3034,10 @@ local function goalBuyId(arg)
 	if prefix == "Server" and kind == "Gpu" then
 		form = "Rack"
 	end
+	local saved = data()
 	local best, price
 	for _, part in pairs(partById) do
-		if part.Kind == kind and part.Form == form then
+		if part.Kind == kind and part.Form == form and (not saved or canBuy(part, saved)) then
 			local cost = tonumber(part.Price) or math.huge
 			if not price or cost < price then
 				best, price = part.Id, cost
@@ -3017,6 +3114,14 @@ local goalOrderedAt = {}
 local function followGoal(lot, cash)
 	local step = LocalPlayer:GetAttribute("GuideStep")
 	local arg = LocalPlayer:GetAttribute("GuideArg")
+	-- Racks and servers: Auto Build does the whole job itself, start to finish.
+	if STATE.autoBuild == true and type(step) == "string" and tierName(data(), lot) == "SmallWarehouse" then
+		local part = type(arg) == "string" and partById[arg]
+		local server = part and (part.Kind == "Rack" or part.Form == "Server" or part.Form == "Rack") or arg == "RackCord" or arg == "PatchPower" or arg == "PatchNet"
+		if string.sub(step, 1, 8) == "GoalRack" or step == "GoalBoxPick" or step == "GoalBoxPlug" or (step == "GoalOrder" and server) or (step == "GoalWait" and server) then
+			return false
+		end
+	end
 	-- "Open Browser, then Electrician" is a Brightwire job (the liquid loop,
 	-- a roof chiller, a pod). The browser is only the menu. The remote is
 	-- ContractorIntent Order.
@@ -3673,9 +3778,30 @@ local function followGoal(lot, cash)
 	return true
 end
 
+-- One goal that goes nowhere for a while (it can't be reached, or there's nothing
+-- to pick up) must not stop everything else: leave it for 3 minutes.
+local goalWatch = { key = "", since = 0, skipUntil = 0 }
+function STATE.tryGoal(lot, cash)
+	local key = table.concat({ tostring(LocalPlayer:GetAttribute("GuideStep")), tostring(LocalPlayer:GetAttribute("GuideArg")), tostring(LocalPlayer:GetAttribute("GuideTarget")) }, "|")
+	if key ~= goalWatch.key then
+		goalWatch.key, goalWatch.since, goalWatch.skipUntil = key, os.clock(), 0
+	end
+	if os.clock() < goalWatch.skipUntil then
+		return false
+	end
+	local busy = followGoal(lot, cash)
+	if not busy then
+		goalWatch.since = os.clock()
+	elseif os.clock() - goalWatch.since > 150 then
+		goalWatch.skipUntil = os.clock() + 180
+		goalWatch.since = goalWatch.skipUntil
+	end
+	return busy
+end
+
 -- The server node keeps empty card slots. Floor-PC upgrades never look at
 -- those, so a rack can sit on one 400 TF card while the room can cool three more.
-local function planRack(lot, roomLeft)
+local function planRack(lot, roomLeft, cash)
 	local machine
 	local function consider(item)
 		if item:GetAttribute("PartId") ~= "NodeN4" then
@@ -3747,9 +3873,12 @@ local function planRack(lot, roomLeft)
 	local gpuCount = 0
 	for _, path in ipairs(gpuPaths) do
 		local current = occupied[path]
-		if current and partById[current.id] and partById[current.id].Kind == "Gpu" then
+		local old = current and partById[current.id]
+		local weak = old and (tonumber(old.Compute) or 0) < (tonumber(gpu.Compute) or 0)
+		if old and (not weak or spare < (tonumber(gpu.Watts) or 0)) then
 			gpuCount += 1
-		elseif spare >= (tonumber(gpu.Watts) or 0) then
+		elseif spare >= (tonumber(gpu.Watts) or 0) and (cash or math.huge) >= (#steps + 1) * ((tonumber(gpu.Price) or 0) + 2000) then
+			-- Only the cards you can pay for now, or it slides the server out for nothing.
 			table.insert(steps, { path = path, id = gpu.Id })
 			spare -= tonumber(gpu.Watts) or 0
 			gpuCount += 1
@@ -4096,11 +4225,46 @@ local function rackReady(rack)
 	return rack:GetAttribute("PduLive") == true and (rack:GetAttribute("Uplinked") == true or LocalPlayer:GetAttribute("SiteLive") == "Desert")
 end
 
-local function nodePlan(lot, room)
+-- What goes in a rack server, from the game's own list, so the first one can be
+-- built without one of yours to copy. `cards`: how many graphics cards (4 is full).
+function build.recipe(cards)
+	local class = Core.Machines and type(Core.Machines.Classes) == "table" and Core.Machines.Classes.RackNode
+	local steps, watts, tf, cost = {}, 0, 0, tonumber(partById.NodeN4 and partById.NodeN4.Price) or 0
+	local fitted, ram = 0, 0
+	for _, part in ipairs(type(class) == "table" and type(class.Parts) == "table" and class.Parts or {}) do
+		local def = partById[part.Part]
+		local gpu = def and def.Kind == "Gpu"
+		if def and (not gpu or fitted < (cards or 4)) then
+			fitted += gpu and 1 or 0
+			ram += tonumber(def.RamGB) or 0
+			watts += tonumber(def.Watts) or 0
+			tf += gpu and tonumber(def.Compute) or 0
+			cost += tonumber(def.Price) or 0
+			table.insert(steps, { path = part.Socket, id = part.Part })
+		end
+	end
+	if fitted == 0 then
+		return nil
+	end
+	return { steps = steps, watts = watts, tf = tf, cost = cost }
+end
+-- Only here: the big warehouse and the desert hall have their own rack builders.
+local RACK_TIERS = { SmallWarehouse = true }
+
+-- A card that's weaker than the recipe's gets swapped, anything else stays.
+function build.fits(have, step)
+	if have == step.id then
+		return true
+	end
+	local old, new = partById[have], partById[step.id]
+	return not (old and new and new.Kind == "Gpu" and (tonumber(old.Compute) or 0) < (tonumber(new.Compute) or 0))
+end
+
+local function nodePlan(lot, room, cash)
 	local racks = boltedRacks(lot)
 	local rack, template, building
 	if #racks == 0 then
-		return nil
+		return nil, RACK_TIERS[tierName(data(), lot)] and "No server rack yet" or nil
 	end
 	for _, machine in ipairs(machines(lot)) do
 		local model = machine.model
@@ -4113,25 +4277,50 @@ local function nodePlan(lot, room)
 					template = machine
 				end
 			elseif model:GetAttribute("Rail") == nil and (model:GetAttribute("State") == "Loose" or model:GetAttribute("State") == "Held") then
-				building = machine
+				-- They arrive stacked: take one with nothing on it first.
+				local covered = false
+				for _, other in ipairs(lot.Objects:GetChildren()) do
+					covered = covered or other:GetAttribute("On") == model:GetAttribute("Uid")
+				end
+				if not building or (not covered and building.model:GetAttribute("Rail") == nil) then
+					building = machine
+				end
 			end
 		end
 	end
 	if not template then
 		-- Every node is off because the racks lost power in a move. Say so,
 		-- or the hub treats "no running server" as "nothing to do".
+		local ready = false
 		for _, item in ipairs(racks) do
-			if rackReady(item) then
-				return nil
+			ready = ready or rackReady(item)
+		end
+		if not ready then
+			return nil, "The racks need power and a network lead"
+		elseif not RACK_TIERS[tierName(data(), lot)] then
+			return nil
+		end
+	end
+	-- Your first server: as many cards as you can pay for, the rest get added later.
+	local recipe = build.recipe(4)
+	if recipe and not template then
+		for cards = 3, 1, -1 do
+			if cash and cash < recipe.cost + 2000 then
+				recipe = build.recipe(cards)
 			end
 		end
-		return nil, "The racks need power and a network lead"
 	end
-	local steps = {}
-	for _, part in ipairs(machineParts(template.tree)) do
-		table.insert(steps, { path = part.path, id = part.id })
+	local steps, watts, tf = {}, 0, 0
+	if recipe and (not template or recipe.tf >= machineTF(template.tree)) then
+		steps, watts, tf = recipe.steps, recipe.watts, recipe.tf
+	elseif template then
+		for _, part in ipairs(machineParts(template.tree)) do
+			table.insert(steps, { path = part.path, id = part.id })
+		end
+		watts, tf = machineWatts(template.tree), machineTF(template.tree)
+	else
+		return nil
 	end
-	local watts = machineWatts(template.tree)
 	local racked = building and building.model:GetAttribute("Rail") ~= nil
 	if racked then
 		-- Finish it in the rack it's already in.
@@ -4170,12 +4359,12 @@ local function nodePlan(lot, room)
 	local filled = {}
 	if building then
 		for _, part in ipairs(machineParts(building.tree)) do
-			filled[part.path] = true
+			filled[part.path] = part.id
 		end
 	end
 	local wanted = {}
 	for _, step in ipairs(steps) do
-		if not filled[step.path] then
+		if not filled[step.path] or not build.fits(filled[step.path], step) then
 			wanted[step.id] = (wanted[step.id] or 0) + 1
 		end
 	end
@@ -4187,7 +4376,7 @@ local function nodePlan(lot, room)
 		local loose, boxed = countPart(lot, id)
 		cost += math.max(0, need - loose - #boxed) * (tonumber(partById[id] and partById[id].Price) or 0)
 	end
-	return { rack = rack, steps = steps, wanted = wanted, building = building and building.model, watts = watts, tf = machineTF(template.tree), cost = cost }
+	return { rack = rack, steps = steps, wanted = wanted, building = building and building.model, watts = watts, tf = tf, cost = cost }
 end
 
 local function buildNode(lot, plan)
@@ -4243,7 +4432,7 @@ local function buildNode(lot, plan)
 	for _, step in ipairs(steps) do
 		local done = false
 		for _, part in ipairs(machineParts(caseTree(node) or { Case = {} })) do
-			if part.path == step.path then
+			if part.path == step.path and build.fits(part.id, step) then
 				done = true
 			end
 		end
@@ -4265,6 +4454,7 @@ local function buildNode(lot, plan)
 		build.lastText = "Sliding the server into the rack"
 		if node:GetAttribute("State") ~= "Held" then
 			emptyHands(lot)
+			STATE.clearTop(lot, node)
 			walkNear(node, 4)
 			invoke("PartIntent", "Take", uid)
 			STATE.settle(function()
@@ -4346,6 +4536,174 @@ local function buildNode(lot, plan)
 		recycleBoxes(lot)
 	end
 	return node:GetAttribute("Running") == true, "It didn't switch on"
+end
+
+-- Ready-built servers -------------------------------------------------------------
+-- Once you've built one by hand the shop sells the same server in one piece for
+-- about a quarter more, several at a time. Orders as many as the racks, the room
+-- and your cash can take. True while it's on that (or waiting for the van).
+build.readyWait = 0
+build.coming = 0
+function build.readyNodes(lot, d, cash, room)
+	build.coming = 0
+	if not RACK_TIERS[tierName(d, lot)] or type(d.HandBuilt) ~= "table" or d.HandBuilt.RackNode == nil or os.clock() < build.readyWait then
+		return false
+	end
+	local box, here
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Contains") == "NodeBuilt" and item:GetAttribute("Open") ~= true then
+			box = box or item
+		elseif item:GetAttribute("PartId") == "NodeN4" and (item:GetAttribute("Rail") == nil or item:GetAttribute("Running") ~= true) then
+			here = true
+		end
+	end
+	-- One's already here: the server builder finishes it and racks it.
+	if here then
+		return false
+	end
+	if box then
+		build.planText = "Now: unpacking a ready-built server"
+		STATE.clearTop(lot, box)
+		walkNear(box, 4)
+		invoke("PartIntent", "OpenBox", box:GetAttribute("Uid"))
+		task.wait(0.8)
+		return true
+	end
+	local coming = build.pending("NodeBuilt")
+	if coming > 0 then
+		build.coming = coming
+		build.planText = string.format("Waiting for %d ready-built server%s", coming, coming == 1 and "" or "s")
+		-- The next rack or AC can go up in the meantime.
+		return "wait"
+	end
+	local recipe = build.recipe(4)
+	if not recipe or recipe.watts <= 0 then
+		return false
+	end
+	local loads = circuitLoads(lot)
+	local rails = 0
+	for _, rack in ipairs(boltedRacks(lot)) do
+		local circuit = tonumber(rack:GetAttribute("PduCircuit"))
+		if rackReady(rack) and rack:GetAttribute("PartId") ~= "RackR4L" and circuit then
+			local free = tonumber(partById[rack:GetAttribute("PartId")] and partById[rack:GetAttribute("PartId")].Rails) or 4
+			for _, item in ipairs(lot.Objects:GetChildren()) do
+				if tonumber(item:GetAttribute("Rail")) and item:GetAttribute("On") == rack:GetAttribute("Uid") then
+					free -= 1
+				end
+			end
+			rails += math.clamp(math.floor((breakerCapacity(lot, circuit) - (loads[circuit] or 0)) / recipe.watts), 0, math.max(0, free))
+		end
+	end
+	local each = recipe.cost * 1.3
+	local many = math.min(rails, math.floor((room.cap - room.watts) / recipe.watts), math.floor(cash / each), 4)
+	if many <= 0 then
+		return false
+	end
+	build.planText = string.format("Now: buying %d ready-built server%s (+%d TF)", many, many == 1 and "" or "s", many * recipe.tf)
+	local ok, why = buy("NodeBuilt", many)
+	if not ok then
+		-- Build them from parts instead.
+		build.lastText = "Couldn't buy a ready-built server: " .. tostring(why)
+		build.readyWait = os.clock() + 300
+		return false
+	end
+	build.spent = (build.spent or 0) + recipe.cost * 1.25 * many
+	build.lastText = string.format("Ordered %d ready-built server%s", many, many == 1 and "" or "s")
+	noteActivity(build.lastText)
+	-- Their leads come in the same van.
+	for _, id in ipairs({ "PatchPower", "PatchNet" }) do
+		local spare = build.pending(id)
+		for _, cable in ipairs(lot.Cables:GetChildren()) do
+			local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+			if cable:GetAttribute("CableId") == id and a and b and a:GetAttribute("State") ~= "Plugged" and b:GetAttribute("State") ~= "Plugged" then
+				spare += 1
+			end
+		end
+		if spare < many then
+			buy(id, many - spare)
+		end
+	end
+	return true
+end
+
+-- Desktop PCs once the servers run -------------------------------------------------
+-- Half-built PCs, PCs no socket can power, and the loose desktop parts nobody has
+-- touched for 5 minutes only get in the way of the racks. Running PCs stay, and so
+-- does anything won, given or bought for Robux.
+build.idleSeen = {}
+function build.clearDesktops(lot, blocked)
+	local running4 = 0
+	for _, machine in ipairs(machines(lot)) do
+		if build.isServer(machine.model) and machine.model:GetAttribute("Running") == true then
+			running4 += 1
+		end
+	end
+	if running4 == 0 then
+		return false
+	end
+	local keep = { NodeN4 = true, RackR4 = true }
+	for _, class in pairs(Core.Machines and type(Core.Machines.Classes) == "table" and Core.Machines.Classes or {}) do
+		local case = partById[class.Case]
+		if case and case.Form == "Server" then
+			for _, part in ipairs(class.Parts or {}) do
+				keep[part.Part] = true
+			end
+		end
+	end
+	local function plain(id)
+		local def = partById[id]
+		return def ~= nil and not def.Exclusive and def.Sold ~= false and (tonumber(def.Price) or 0) > 0
+	end
+	local desktop = { Gpu = true, Ram = true, Cpu = true, Psu = true, Motherboard = true, Cooler = true, Fan = true, Storage = true }
+	local now, used, sold = os.clock(), usedPorts(lot), 0
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		local uid = item:GetAttribute("Uid")
+		local case = item:GetAttribute("HostKind") == "Machine"
+		local box = item:GetAttribute("Kind") == "Box"
+		local id = box and item:GetAttribute("Open") ~= true and item:GetAttribute("Contains") or not box and item:GetAttribute("PartId") or nil
+		local def = partById[id]
+		local idle = false
+		if def and uid and item:GetAttribute("State") == "Loose" and item:GetAttribute("Rail") == nil and not keep[id] and plain(id) then
+			if case then
+				idle = def.Kind == "Case" and not build.isServer(item) and item:GetAttribute("Running") ~= true and (blocked or (item:GetAttribute("Need") ~= "NoPower" and item:GetAttribute("Need") ~= "NoNetwork")) and not (used[uid .. "/Power"] and used[uid .. "/Net"])
+				local tree = caseTree(item)
+				for _, part in ipairs(tree and machineParts(tree) or {}) do
+					if not plain(part.id) and partById[part.id] and partById[part.id].Exclusive then
+						idle = false
+					end
+				end
+			else
+				idle = desktop[def.Kind] == true or (box and def.Kind == "Case" and def.Form ~= "Server")
+			end
+		end
+		if not idle then
+			build.idleSeen[uid or ""] = nil
+		else
+			build.idleSeen[uid] = build.idleSeen[uid] or now
+			if now - build.idleSeen[uid] > 300 and sold < 12 and running() then
+				emptyHands(lot)
+				STATE.clearTop(lot, item)
+				walkNear(item, 4)
+				local _, value = invoke("ShopIntent", "Sell", uid)
+				STATE.settle(function()
+					return item.Parent == nil
+				end, 0.6)
+				if not item.Parent then
+					sold += 1
+					rig.sold += tonumber(value) or 0
+				else
+					-- Wouldn't sell: don't keep walking back to it.
+					build.idleSeen[uid] = now + 900
+				end
+			end
+		end
+	end
+	if sold > 0 then
+		recycleBoxes(lot)
+		build.lastText = string.format("Sold %d old PC part%s the servers don't need", sold, sold == 1 and "" or "s")
+		noteActivity(build.lastText)
+	end
+	return sold > 0
 end
 
 -- Room for more servers ---------------------------------------------------------
@@ -4789,13 +5147,24 @@ local function setUpRack(lot, d, counter, kind)
 				counter.lastText = "Waiting for the rack"
 				return false, nil
 			end
-			counter.lastText = "Ordering a server rack"
-			local ok, why = buy(kind)
-			if not ok then
-				return false, "Couldn't buy the rack: " .. tostring(why)
+			-- One may still be in the van from before a reload.
+			if build.pending(kind) == 0 then
+				counter.lastText = "Ordering a server rack"
+				local ok, why = buy(kind)
+				if not ok then
+					return false, "Couldn't buy the rack: " .. tostring(why)
+				end
+				counter.spent = (counter.spent or 0) + (tonumber(partById[kind] and partById[kind].Price) or 0)
+				-- Its cord and network lead come in the same van.
+				if #lot.Cables:GetChildren() < 60 and kind == "RackR4" then
+					for _, id in ipairs({ "RackCord", "NetLeadLong" }) do
+						if build.pending(id) == 0 and not build.spareLead(lot, id) then
+							buy(id)
+						end
+					end
+				end
 			end
 			growOrderedAt[kind] = os.clock()
-			counter.spent = (counter.spent or 0) + (tonumber(partById[kind] and partById[kind].Price) or 0)
 			crate = waitFor(function()
 				return crateOf(lot, kind) or looseRack(lot)
 			end, 180, counter, "Waiting for the rack")
@@ -4833,6 +5202,7 @@ local function setUpRack(lot, d, counter, kind)
 		counter.lastText = "Rolling the rack into bay " .. string.sub(mark.Name, 5)
 		local uid = rack:GetAttribute("Uid")
 		emptyHands(lot)
+		STATE.clearTop(lot, rack)
 		walkNear(rack, 5)
 		invoke("PartIntent", "Take", uid)
 		STATE.settle(function()
@@ -5314,7 +5684,8 @@ local function nodePrice(lot)
 			best = math.max(best, cost)
 		end
 	end
-	return best
+	local recipe = best == 0 and RACK_TIERS[tierName(data(), lot)] and build.recipe(4)
+	return recipe and recipe.cost or best
 end
 
 local function bestNodeWatts(lot)
@@ -5324,7 +5695,8 @@ local function bestNodeWatts(lot)
 			best = math.max(best, machineWatts(machine.tree))
 		end
 	end
-	return best
+	local recipe = best == 0 and RACK_TIERS[tierName(data(), lot)] and build.recipe(4)
+	return recipe and recipe.watts or best
 end
 
 -- One step towards more server room. True when it did (or is doing) something.
@@ -5358,12 +5730,19 @@ local function growServers(lot, d, cash, room)
 	if nodeWatts <= 0 then
 		return false
 	end
-	local railFree = false
+	-- Rails the servers in the van will fill don't count as free.
+	local openRails = 0
 	for _, item in ipairs(boltedRacks(lot)) do
 		if rackReady(item) and item:GetAttribute("PartId") ~= "RackR4L" and freeRail(lot, item) then
-			railFree = true
+			openRails += tonumber(partById[item:GetAttribute("PartId")] and partById[item:GetAttribute("PartId")].Rails) or 4
+			for _, node in ipairs(lot.Objects:GetChildren()) do
+				if tonumber(node:GetAttribute("Rail")) and node:GetAttribute("On") == item:GetAttribute("Uid") then
+					openRails -= 1
+				end
+			end
 		end
 	end
+	local railFree = openRails > build.coming
 	local function doRack()
 		build.planText = "Now: setting up another server rack"
 		local ok, why = setUpRack(lot, d, build)
@@ -5479,7 +5858,10 @@ local function growServers(lot, d, cash, room)
 			return false
 		end
 		build.planText = "Now: buying a room AC (+30K W of cooling)"
-		local ok, why = buy("RoomAC")
+		local ok, why = true, nil
+		if build.pending("RoomAC") == 0 then
+			ok, why = buy("RoomAC")
+		end
 		if not ok then
 			build.lastText = "Couldn't buy the AC: " .. tostring(why)
 			rig.nextAt = os.clock() + 60
@@ -5510,7 +5892,9 @@ local function growServers(lot, d, cash, room)
 	-- Every rack full: another rack in a free bay.
 	local price = (tonumber(partById.RackR4 and partById.RackR4.Price) or 8000) + 200
 	if not railFree and freeBay(lot) then
-		if cash < price + NODE_SAVINGS then
+		-- The very first rack: enough left for a server with one card.
+		local first = #boltedRacks(lot) == 0 and build.recipe(1)
+		if cash < price + (first and first.cost or NODE_SAVINGS) then
 			build.planText = string.format("Next: another server rack ($%s)", shortNumber(price))
 			return false
 		end
@@ -5568,7 +5952,8 @@ local function growServers(lot, d, cash, room)
 			build.planText = "Waiting for " .. (busy and busy.Name or "Brightwire") .. " before the next row"
 			return true
 		end
-		for _, id in ipairs({ "Pod2", "Pod3" }) do
+		-- The small warehouse's row B needs the bigger service first, then a drop per bay.
+		for _, id in ipairs({ "Main144", "DropB1", "DropB2", "DropB3", "DropB4", "Pod2", "Pod3" }) do
 			local job = jobs[id]
 			local ready = job ~= nil and not owns(id) and (not job.Premises or tierName(d, lot) == job.Premises)
 			if ready then
@@ -6502,7 +6887,7 @@ do
 		local toDesert = site == "Desert"
 		if not Core.Sites then
 			local ok, mod = pcall(function()
-				return require(ReplicatedStorage.Balancing.Core.Sites)
+				return STATE.load(ReplicatedStorage.Balancing.Core.Sites)
 			end)
 			elevate()
 			Core.Sites = ok and type(mod) == "table" and mod or {}
@@ -6704,7 +7089,7 @@ do
 	local function kinds()
 		if not Core.Staff then
 			local ok, mod = pcall(function()
-				return require(ReplicatedStorage.Balancing.Core.Staff)
+				return STATE.load(ReplicatedStorage.Balancing.Core.Staff)
 			end)
 			elevate()
 			Core.Staff = ok and type(mod) == "table" and mod or {}
@@ -7153,7 +7538,7 @@ do
 		local staff, hired = Core.Staff, crew(d)
 		if not Core.Crew then
 			local ok, mod = pcall(function()
-				return require(ReplicatedStorage.Shared.Core.Crew)
+				return STATE.load(ReplicatedStorage.Shared.Core.Crew)
 			end)
 			elevate()
 			Core.Crew = ok and type(mod) == "table" and mod or {}
@@ -7566,7 +7951,7 @@ local function stepDesert(lot, d, cashNow)
 		end
 		if type(Core.ArchitectChoices) ~= "table" then
 			local okMod, mod = pcall(function()
-				return require(ReplicatedStorage.Balancing.Core.ArchitectChoices)
+				return STATE.load(ReplicatedStorage.Balancing.Core.ArchitectChoices)
 			end)
 			Core.ArchitectChoices = okMod and type(mod) == "table" and mod or nil
 		end
@@ -7633,6 +8018,51 @@ local function stepDesert(lot, d, cashNow)
 	else
 		move.lastText = "Desert build: " .. tostring(why or reply or ok)
 	end
+end
+
+-- The garage can have two more circuits fitted. Called when there's room and
+-- cooling for another PC but every socket's breaker is full.
+function build.morePower(lot, d, cash)
+	local jobs = Core.Contractor and Core.Contractor.Jobs or {}
+	local tier = tierName(d, lot)
+	local active = LocalPlayer:GetAttribute("ContractorJob")
+	if type(active) == "string" and active ~= "" then
+		build.planText = "Waiting for " .. tostring(jobs[active] and jobs[active].Name or "the electrician")
+		return false
+	end
+	local owned = {}
+	local raw = LocalPlayer:GetAttribute("ContractorOwned")
+	for piece in string.gmatch(type(raw) == "string" and raw or "", "[^,]+") do
+		owned[piece] = true
+	end
+	for _, item in pairs(d.Premises and type(d.Premises.Upgrades) == "table" and d.Premises.Upgrades or {}) do
+		owned[item] = true
+	end
+	for _, id in ipairs({ "Circuit3", "Circuit4" }) do
+		local job = jobs[id]
+		if job and not owned[id] and (not job.Premises or job.Premises == tier) then
+			local price = tonumber(job.Price) or math.huge
+			local name = tostring(job.Name or id)
+			if cash < price then
+				build.planText = string.format("Next: %s so more PCs can plug in ($%s)", string.lower(name), shortNumber(price))
+				return false
+			end
+			if os.clock() - (goalOrderedAt[id] or -math.huge) < 45 then
+				return false
+			end
+			goalOrderedAt[id] = os.clock()
+			local ok, reply, why = invoke("ContractorIntent", "Order", id)
+			if ok == true then
+				build.lastText = "Hired the electrician: " .. name
+				noteActivity(build.lastText)
+				notify("Electrician", name .. " is on the way")
+			else
+				build.lastText = name .. ": " .. tostring(why or reply)
+			end
+			return true
+		end
+	end
+	return false
 end
 
 -- The brain -----------------------------------------------------------------------
@@ -7733,7 +8163,7 @@ local function stepRig()
 		end
 
 		-- The note on screen wins over "the warehouse is full".
-		if followGoal(lot, cash) then
+		if STATE.tryGoal(lot, cash) then
 			-- The next note is usually already on screen. Don't stand around for the 20s gap.
 			rig.nextAt = os.clock()
 			return
@@ -7751,12 +8181,19 @@ local function stepRig()
 			for _, machine in ipairs(machines(lot)) do
 				local uid = machine.model:GetAttribute("Uid")
 				local server = build.isServer(machine.model)
+				-- Built and plugged in, just switched off.
+				if not server and machine.model:GetAttribute("Running") ~= true and machine.model:GetAttribute("Need") == "" and used[uid .. "/Power"] and used[uid .. "/Net"] and os.clock() - (build.pressed and build.pressed[uid] or -999) > 120 then
+					build.pressed = build.pressed or {}
+					build.pressed[uid] = os.clock()
+					powerOn(machine)
+				end
 				if not server and machine.model:GetAttribute("State") == "Loose" and (danglingNet(lot, uid) or (machineTF(machine.tree) > 0 and (not used[uid .. "/Power"] or not used[uid .. "/Net"]))) then
 					unplugged = true
 				end
 			end
 			if unplugged then
 				local done, failed = plugInAll(lot, d)
+				build.noSocket = failed == "No wall socket with power to spare"
 				if failed then
 					move.lastText = "Plugging in: " .. failed
 				else
@@ -7780,7 +8217,7 @@ local function stepRig()
 		end
 		local anyUpgrade = false
 		if STATE.autoRig == true then
-			local rack = planRack(lot, roomLeft)
+			local rack = planRack(lot, roomLeft, cash)
 			if rack then
 				rig.planText = "Now: filling the empty server card slots"
 				local out, outWhy = slideOut(rack.machine)
@@ -7838,9 +8275,32 @@ local function stepRig()
 			end
 		end
 
+		-- Dead PCs and loose desktop parts use up floor and cooling: out first.
+		if STATE.autoBuild == true and #boltedRacks(lot) > 0 and RACK_TIERS[tierName(d, lot)] then
+			build.busy = true
+			local cleared = build.clearDesktops(lot, build.noSocket == true)
+			build.busy = false
+			if cleared then
+				rig.nextAt = os.clock()
+				return
+			end
+		end
+
 		-- 2b. Another server node in the rack (worth ~15 floor PCs).
 		if STATE.autoBuild == true then
-			local plan, planWhy = nodePlan(lot, room)
+			build.busy = true
+			local ready = build.readyNodes(lot, d, cash, room)
+			build.busy = false
+			if ready == "wait" then
+				build.busy = true
+				growServers(lot, d, cash, { cap = room.cap, watts = room.watts + build.coming * build.recipe(4).watts, doors = room.doors })
+				build.busy = false
+			end
+			if ready then
+				rig.nextAt = os.clock() + 2
+				return
+			end
+			local plan, planWhy = nodePlan(lot, room, cash)
 			if plan and cash >= plan.cost then
 				build.planText = string.format("Now: building another server node (+%d TF, $%s)", plan.tf, shortNumber(plan.cost))
 				build.busy = true
@@ -7851,6 +8311,8 @@ local function stepRig()
 					build.lastText = string.format("Built a server node (+%d TF)", plan.tf)
 					notify("New server node", string.format("+%d TF", plan.tf))
 					noteActivity(build.lastText)
+					-- Straight on to the next one.
+					rig.nextAt = os.clock()
 				else
 					build.lastText = "Server build stopped: " .. tostring(why)
 					rig.nextAt = os.clock() + 60
@@ -7892,6 +8354,9 @@ local function stepRig()
 					build.planText = string.format("Room is full: %s of %s W it can cool (a new PC needs %d W)", shortNumber(roomWatts), shortNumber(room.cap), spec.watts)
 				elseif not slot then
 					build.planText = "No wall socket with power to spare"
+					if build.morePower(lot, d, cash) then
+						return
+					end
 				else
 					build.planText = "The router is full"
 				end
@@ -8207,7 +8672,7 @@ do
 	local ON_A_REEL = 3
 	local rules = { max = 60, range = 20 }
 	pcall(function()
-		local set = require(ReplicatedStorage.Balancing.Core.Decor)
+		local set = STATE.load(ReplicatedStorage.Balancing.Core.Decor)
 		rules.max = tonumber(set.Rules.MaxPerLot) or rules.max
 		rules.range = tonumber(set.Rules.AimRange) or rules.range
 	end)
@@ -10118,7 +10583,7 @@ local function installHub()
 		elevate()
 		local d = data()
 		if not d then
-			setInfo(overview, "Waiting for your save to load...\nSession " .. clock)
+			setInfo(overview, (string.find(tostring(STATE.status), "Your executor", 1, true) and STATE.status or "Waiting for your save to load...") .. "\nSession " .. clock)
 			return
 		end
 		local t = type(d.Training) == "table" and d.Training or {}
@@ -10304,7 +10769,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.41"
+STATE.version = "1.3.42"
 
 if running() then
 	elevate()
@@ -10330,6 +10795,17 @@ task.spawn(function()
 		end
 		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true or STATE.autoDecor == true
 		STATE.status = anyOn and "Running" or "Idle (turn features on)"
+		-- Never say "Running" while nothing can work.
+		if data() == nil then
+			STATE.noData = STATE.noData or os.clock()
+			if os.clock() - STATE.noData > 12 then
+				STATE.status = "Your executor can't read this game's data, so nothing can run"
+			end
+		elseif next(partById) == nil or not Balancing.Training then
+			STATE.status = "Your executor can't read this game's parts list, so it can't build or train"
+		else
+			STATE.noData = nil
+		end
 		task.wait(0.5)
 	end
 end)
