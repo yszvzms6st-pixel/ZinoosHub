@@ -7336,7 +7336,7 @@ do
 		-- Swapping old servers out: the next few wait here, so a slot is never empty long.
 		local swapping = os.clock() < (hall.swapTill or 0)
 		local swaps = swapping and math.min(hall.swapLeft or 0, 8) or 0
-		local want = math.min(math.max(rails, swaps) + ahead * 4 - here, math.floor(spare / each), 8)
+		local want = math.min(rails + swaps + ahead * 4 - here, math.floor(spare / each), 8)
 		if kind == "GenA" and genReady("GenB", d) and handBuilt("GenB", d) then
 			want = 0
 		end
@@ -7590,6 +7590,8 @@ do
 			end
 		end
 		build.lastText = "Taking the old server out of rack " .. bay
+		-- From here its slot counts as an open rail, so it isn't ordered for twice.
+		hall.swapLeft = math.max((hall.swapLeft or 1) - 1, 0)
 		local out, why = liquid.sellNode(lot, node)
 		if not out then
 			return false, why
@@ -10999,7 +11001,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.45"
+STATE.version = "1.3.46"
 
 if running() then
 	elevate()
