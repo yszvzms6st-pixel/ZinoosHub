@@ -6300,7 +6300,7 @@ do
 		return rack:GetAttribute("CoolantLive") == true, "The coolant isn't flowing yet"
 	end
 
-	liquid.hose, liquid.coolTap = hose, coolTap
+	liquid.hose, liquid.coolTap, liquid.sellNode = hose, coolTap, sellNode
 
 	-- A ready-built (or half-built) liquid node that isn't in a rack, or is but is off.
 	local function waitingNode(lot, id, rackUid)
@@ -7333,14 +7333,21 @@ do
 			-- One at a time: two in one order come in a container at the dock.
 			buy(RACK)
 		end
-		local want = math.min(rails + ahead * 4 - here, math.floor(spare / each), 8)
+		-- Swapping old servers out: the next few wait here, so a slot is never empty long.
+		local swapping = os.clock() < (hall.swapTill or 0)
+		local swaps = swapping and math.min(hall.swapLeft or 0, 8) or 0
+		local want = math.min(math.max(rails, swaps) + ahead * 4 - here, math.floor(spare / each), 8)
+		if kind == "GenA" and genReady("GenB", d) and handBuilt("GenB", d) then
+			want = 0
+		end
 		if want > 0 and (want >= 4 or here == 0) then
 			local ok, why = buy(READY[kind], want)
 			if not ok then
 				build.lastText = "Couldn't buy ready-built servers: " .. tostring(why)
 			end
 		end
-		if ahead == 0 and rails == 0 then
+		-- A swap uses the old server's own leads again.
+		if ahead == 0 and (rails == 0 or swapping) then
 			return
 		end
 		local free = {}
@@ -7508,6 +7515,93 @@ do
 			noteActivity(build.lastText)
 		end
 		return done, why
+	end
+
+	-- E8 for A8 ------------------------------------------------------------------------
+	-- An E8 has twice the compute of an A8 and fits the same rack, so once the hall is
+	-- full the old servers go one at a time: the new one is here before the old one is
+	-- sold, and the rack, its cord, its hose and the leads all stay.
+	-- Returns the next old server to replace, or nil when there's nothing to gain.
+	function hall.swapNext(lot, d, cash)
+		local new, old = kinds().GenB, kinds().GenA
+		if not new or not old or not genReady("GenB", d) or not recipe("GenB") then
+			return nil
+		end
+		-- With no run going, compute past what people ask for earns nothing.
+		local training = type(d.Training) == "table" and d.Training or {}
+		local def = genDef(tonumber(training.Gen) or 0)
+		local active = type(training.Run) == "table" and training.Run.Active == true
+		if not active and def and num("SiteCompute") >= (tonumber(def.DemandCap) or math.huge) then
+			return nil
+		end
+		local racks, left = {}, 0
+		for _, machine in ipairs(machines(lot)) do
+			local model = machine.model
+			local on, id = model:GetAttribute("On"), model:GetAttribute("PartId")
+			if model:GetAttribute("Rail") ~= nil and on and (id == old.Chassis or id == new.Chassis) then
+				local rack = racks[on] or { new = 0, bay = tostring(model:GetAttribute("RackBay") or on) }
+				racks[on] = rack
+				if id == new.Chassis then
+					rack.new += 1
+				else
+					-- Ones with special cards in them are yours to keep.
+					local special = false
+					for _, part in ipairs(machineParts(machine.tree)) do
+						special = special or (partById[part.id] ~= nil and partById[part.id].Exclusive == true)
+					end
+					if not special then
+						rack.node = rack.node or model
+						left += 1
+					end
+				end
+			end
+		end
+		hall.swapLeft = left
+		-- The rack that's furthest along first.
+		local best
+		for _, rack in pairs(racks) do
+			if rack.node and (not best or rack.new > best.new or rack.new == best.new and rack.bay < best.bay) then
+				best = rack
+			end
+		end
+		if not best then
+			return nil
+		end
+		local price = nodeCost("GenB") * (handBuilt("GenB", d) and 1.3 or 1.15)
+		if cash < price and liquid.arrived(lot, new.Chassis, READY.GenB) + build.pending(READY.GenB) == 0 then
+			build.planText = string.format("Next: swap a server for a %s, twice as fast ($%s, %d to go)", tostring(new.NodeName), shortNumber(price), left)
+			return nil
+		end
+		return best.node
+	end
+	function hall.swap(lot, d, cash, node, kind)
+		local def = kinds()[kind]
+		local bay = tostring(node:GetAttribute("RackBay") or "?")
+		if handBuilt(kind, d) then
+			hall.swapTill = os.clock() + 60
+			hall.keepStocked(kind)
+			build.openContainers(lot)
+			build.planText = string.format("Now: swapping a server in rack %s for a %s", bay, tostring(def.NodeName))
+			waitFor(function()
+				return liquid.arrived(lot, def.Chassis, READY[kind]) > 0
+			end, 100, build, "Waiting for the ready-built servers")
+			if liquid.arrived(lot, def.Chassis, READY[kind]) == 0 then
+				return false, "the ready-built servers didn't arrive yet"
+			end
+		end
+		build.lastText = "Taking the old server out of rack " .. bay
+		local out, why = liquid.sellNode(lot, node)
+		if not out then
+			return false, why
+		end
+		d = data() or d
+		local ok, err = hall.byHand(lot, d, tonumber(d.Economy and d.Economy.Cash) or cash, kind)
+		if ok then
+			hall.swapped = (hall.swapped or 0) + 1
+			build.lastText = string.format("Swapped a server in rack %s for a %s", bay, tostring(def.NodeName))
+			noteActivity(build.lastText)
+		end
+		return ok, err
 	end
 
 	-- The electrician ------------------------------------------------------------------
@@ -7913,12 +8007,13 @@ do
 		end
 		-- Row A's fiber, then the first server by hand, then the other rows.
 		local byHand = not handBuilt("GenA", d) and "GenA" or genReady("GenB", d) and not handBuilt("GenB", d) and "GenB" or nil
-		byHand = byHand or (hall.openRack(lot, "GenB") and "GenB") or (hall.openRack(lot, "GenA") and "GenA") or nil
+		byHand = byHand or (hall.openRack(lot, "GenB") and "GenB") or (hall.openRack(lot, "GenA") and (genReady("GenB", d) and handBuilt("GenB", d) and "GenB" or "GenA")) or nil
 		-- Nothing else to do out here: build a rack alongside the technicians.
 		byHand = byHand or (#todo == 0 and me("StaffUnlocked") == true and hall.extra(lot, d, cash)) or nil
-		-- The first E8 needs somewhere to go: a full hall has nowhere.
-		if byHand and hall.full(lot) then
-			byHand = nil
+		-- Full: nothing new fits, so old servers make way for better ones.
+		local old
+		if hall.full(lot) then
+			byHand, old = nil, hall.swapNext(lot, d, cash)
 		end
 		local ok, why
 		local place = freeBay(lot, true) ~= nil or #boltedRacks(lot) > 0
@@ -7927,6 +8022,8 @@ do
 		elseif byHand and not place then
 			build.planText = hall.wiring or "Waiting for power and coolant at the first racks"
 			return
+		elseif old then
+			ok, why = hall.swap(lot, d, cash, old, "GenB")
 		elseif byHand then
 			ok, why = hall.byHand(lot, d, cash, byHand)
 		elseif me("StaffUnlocked") ~= true and byHand == nil and not hall.full(lot) then
@@ -10902,7 +10999,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.44"
+STATE.version = "1.3.45"
 
 if running() then
 	elevate()
