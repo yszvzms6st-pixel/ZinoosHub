@@ -725,37 +725,82 @@ STATE.fixNow = function()
 	return cords == true or breakers == true
 end
 
+-- The screen showing what a crate gave you -------------------------------------
+-- It waits for a press on Done, and covers everything until then. A press while the
+-- animation is still playing only skips ahead, so this waits for the button to really
+-- show and keeps pressing until the screen is gone. Crates the hub opened close after
+-- 2.5 seconds, ones you opened yourself only after 30.
+local prize = { till = 0, since = nil, pressedAt = 0, presses = 0 }
+function STATE.prizeDone()
+	local gui = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("CrateReveal")
+	if not gui or not gui:FindFirstChild("RevealShow", true) then
+		return nil
+	end
+	for _, button in ipairs(gui:GetDescendants()) do
+		if button.Name == "Done" and button:IsA("GuiButton") then
+			local shown, at = true, button
+			while at and at ~= gui do
+				if at:IsA("GuiObject") and not at.Visible then
+					shown = false
+				end
+				at = at.Parent
+			end
+			if shown then
+				return button
+			end
+		end
+	end
+	return nil
+end
+function STATE.stepPrize()
+	if STATE.autoDaily ~= true and STATE.autoCodes ~= true then
+		return
+	end
+	local done = STATE.prizeDone()
+	if not done then
+		prize.since, prize.presses = nil, 0
+		return
+	end
+	prize.since = prize.since or os.clock()
+	local hold = os.clock() < prize.till and 2.5 or 30
+	if os.clock() - prize.since < hold or os.clock() - prize.pressedAt < 1 then
+		return
+	end
+	prize.pressedAt = os.clock()
+	prize.presses += 1
+	if prize.presses % 4 ~= 0 and typeof(getconnections) == "function" then
+		for _, connection in ipairs(getconnections(done.Activated)) do
+			connection:Fire()
+		end
+	elseif game:GetService("UserInputService"):GetFocusedTextBox() == nil then
+		-- No way to press the button here: Enter closes it too.
+		local keys = game:GetService("VirtualInputManager")
+		keys:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+		task.wait(0.05)
+		keys:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+	end
+end
+
 -- Daily crate -----------------------------------------------------------------
 local daily = { nextAt = 0, claimed = 0, lastText = "" }
 local function stepDaily()
 	if STATE.autoDaily ~= true or os.clock() < daily.nextAt then
 		return
 	end
-	daily.nextAt = os.clock() + 300
+	-- The game says when the next one is ready: ask then, not every 5 minutes.
+	local readyAt = LocalPlayer:GetAttribute("DailyCrateAt")
+	local left = type(readyAt) == "number" and readyAt - workspace:GetServerTimeNow() or 0
+	if left > 0 then
+		daily.nextAt = os.clock() + math.min(left + 1, 60)
+		return
+	end
+	daily.nextAt = os.clock() + 60
 	local ok, reply = invoke("CrateIntent", "Daily", "Daily")
 	if ok and type(reply) == "table" and reply.Ok == true then
 		daily.claimed += 1
 		daily.lastText = "Claimed the free daily crate"
+		prize.till = os.clock() + 90
 		notify("Daily crate", "Claimed")
-		-- The screen showing what you won waits for a press on Done.
-		task.spawn(function()
-			local started = os.clock()
-			while running() and os.clock() - started < 25 do
-				local gui = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("CrateReveal")
-				local done = gui and gui:FindFirstChild("Done", true)
-				if done and done:IsA("GuiButton") and done.Visible then
-					-- Long enough to see what it was.
-					task.wait(2.5)
-					pcall(function()
-						for _, connection in ipairs(getconnections(done.Activated)) do
-							connection:Fire()
-						end
-					end)
-					return
-				end
-				task.wait(0.3)
-			end
-		end)
 	elseif type(reply) == "table" and reply.Code then
 		daily.lastText = "Daily crate: " .. tostring(reply.Code)
 	end
@@ -783,10 +828,15 @@ local function redeemCode(code)
 	if not ok then
 		return false, tostring(reply)
 	end
-	if type(reply) == "table" then
-		return reply.Success == true, tostring(reply.Message or "")
+	local good = reply == true or type(reply) == "table" and reply.Success == true
+	if good then
+		-- Some codes give a crate.
+		prize.till = os.clock() + 90
 	end
-	return reply == true, tostring(reply)
+	if type(reply) == "table" then
+		return good, tostring(reply.Message or "")
+	end
+	return good, tostring(reply)
 end
 STATE.redeemCode = redeemCode
 local function stepCodes()
@@ -7517,6 +7567,78 @@ do
 		return done, why
 	end
 
+	-- Once the hall is full, the parts the daily crate and codes give have nowhere to go
+	-- and pile up at the dock. Sold after 5 minutes lying around. Anything special
+	-- (exclusive parts) stays, and so do E8 parts while there are servers left to swap.
+	hall.idleSeen = {}
+	function hall.sellSpares(lot, d)
+		local keep = {}
+		local new, old = kinds().GenB, kinds().GenA
+		local swapping = false
+		for _, item in ipairs(genReady("GenB", d) and old and lot.Objects:GetChildren() or {}) do
+			swapping = swapping or (item:GetAttribute("Rail") ~= nil and item:GetAttribute("PartId") == old.Chassis)
+		end
+		if swapping then
+			if new then
+				keep[new.Chassis] = true
+			end
+			if READY.GenB then
+				keep[READY.GenB] = true
+			end
+			for _, part in ipairs(recipe("GenB") or {}) do
+				keep[part.Part] = true
+			end
+		end
+		local built = { [READY.GenA or ""] = true, [READY.GenB or ""] = true }
+		local wanted = { Gpu = true, Ram = true, Cpu = true, Psu = true, Motherboard = true, Cooler = true, Fan = true, Storage = true, Case = true, Rack = true }
+		local now, seen, sold = os.clock(), {}, 0
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			local uid, box = item:GetAttribute("Uid"), item:GetAttribute("Kind") == "Box"
+			local id
+			if box then
+				id = item:GetAttribute("Open") ~= true and item:GetAttribute("Contains") or nil
+			else
+				id = item:GetAttribute("PartId")
+			end
+			local def = type(id) == "string" and partById[id] or nil
+			local spare = uid and id and item:GetAttribute("State") == "Loose" and item:GetAttribute("Rail") == nil and item:GetAttribute("Bolted") ~= true and not keep[id] and (built[id] == true or def ~= nil and wanted[def.Kind] == true and not def.Exclusive and def.Sold ~= false)
+			if spare and not box and item:GetAttribute("HostKind") == "Machine" then
+				local tree = caseTree(item)
+				for _, part in ipairs(tree and machineParts(tree) or {}) do
+					if partById[part.id] and partById[part.id].Exclusive then
+						spare = false
+					end
+				end
+			end
+			if spare then
+				seen[uid] = hall.idleSeen[uid] or now
+				if now - seen[uid] > 300 and sold < 8 and running() then
+					emptyHands(lot)
+					STATE.clearTop(lot, item)
+					walkNear(item, 4)
+					local _, value = invoke("ShopIntent", "Sell", uid)
+					STATE.settle(function()
+						return item.Parent == nil
+					end, 0.8)
+					if item.Parent then
+						-- Wouldn't sell: don't keep walking back to it.
+						seen[uid] = now + 900
+					else
+						sold += 1
+						rig.sold += tonumber(value) or 0
+					end
+				end
+			end
+		end
+		hall.idleSeen = seen
+		if sold > 0 then
+			recycleBoxes(lot)
+			build.lastText = string.format("Sold %d spare part%s the full hall has no room for", sold, sold == 1 and "" or "s")
+			noteActivity(build.lastText)
+		end
+		return sold
+	end
+
 	-- E8 for A8 ------------------------------------------------------------------------
 	-- An E8 has twice the compute of an A8 and fits the same rack, so once the hall is
 	-- full the old servers go one at a time: the new one is here before the old one is
@@ -8032,6 +8154,9 @@ do
 			build.planText = "Waiting for the game to unlock technicians"
 			return
 		else
+			if hall.full(lot) then
+				hall.sellSpares(lot, d)
+			end
 			-- Every row is wired and there's no bay left for you: spare leads and
 			-- empty boxes go.
 			if crewDone(d, "DesertLoop6") and (hall.kind or hall.more == false) and not hall.halfRack(lot, d) and #hall.myBays(lot, d, 1) == 0 then
@@ -11001,7 +11126,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.46"
+STATE.version = "1.3.47"
 
 if running() then
 	elevate()
@@ -11018,7 +11143,7 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
-		for _, step in ipairs({ stepGlitches, stepTrain, stepDaily, stepCodes }) do
+		for _, step in ipairs({ stepGlitches, STATE.stepPrize, stepTrain, stepDaily, stepCodes }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
