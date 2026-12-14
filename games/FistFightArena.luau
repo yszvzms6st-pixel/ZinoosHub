@@ -336,6 +336,7 @@ STATE.fight = FIGHT
 
 do
 	local REACH = 5
+	local FINISH = 39
 	local STEP = "ZinoosFistSteer" .. tostring(token)
 
 	local function flat(v)
@@ -814,11 +815,26 @@ do
 		if distance > REACH + 0.3 or model:FindFirstChild("WeaveForceField") then
 			return
 		end
+		-- Hold To Fight finishes people: a heavy or a slam plus two stomps is at least
+		-- 39 damage, all while they are down. So when only one of the two is ready and
+		-- they have a bit more than that left, punch them down to it first.
+		local useSlam, useHeavy = STATE.useSlam, STATE.useHeavy
+		if mine then
+			local enemy = model:FindFirstChildOfClass("Humanoid")
+			local health = enemy and enemy.Health or 100
+			local heavyReady, slamReady = ready("Heavy"), ready("Slam")
+			useHeavy, useSlam = true, true
+			if health <= FINISH and heavyReady then
+				useSlam = false -- the heavy is enough, keep the slam for the next one
+			elseif health > FINISH and health <= FINISH + 19 and heavyReady ~= slamReady then
+				useHeavy, useSlam = false, false
+			end
+		end
 		if full and distance <= REACH then
-			if (mine or STATE.useSlam) and distance <= 4.5 and skill("Takedown", "Slam") then
+			if useSlam and distance <= 4.5 and skill("Takedown", "Slam") then
 				return
 			end
-			if (mine or STATE.useHeavy) and skill("Heavy", "Heavy") then
+			if useHeavy and skill("Heavy", "Heavy") then
 				return
 			end
 			if not mine and STATE.usePush and skill("Push", "Shove") then
@@ -891,10 +907,13 @@ do
 				return
 			end
 			local offset = flat(part.Position - root.Position)
-			if offset.Magnitude > 14 or math.abs(part.Position.Y - root.Position.Y) > 5 then
+			-- Somebody you are already on can run a bit further, unless you turn away.
+			local toward = offset.Magnitude > 0.1 and aim:Dot(offset.Unit) or 1
+			local far = model == FIGHT.target and (not playerSteers() or toward > 0.3) and 32 or 14
+			if offset.Magnitude > far or math.abs(part.Position.Y - root.Position.Y) > 5 then
 				return
 			end
-			local score = offset.Magnitude - (offset.Magnitude > 0.1 and aim:Dot(offset.Unit) or 1) * 5 + other.Health * 0.03 + (downed and 2 or 0)
+			local score = offset.Magnitude - toward * 5 + other.Health * 0.03 + (downed and 2 or 0)
 			if model == FIGHT.target then
 				score -= 3
 			end
@@ -913,6 +932,10 @@ do
 		FIGHT.target, FIGHT.targetPlayer, FIGHT.path = best, bestPlayer, nil
 		if not best then
 			FIGHT.goal, FIGHT.face = nil, nil
+			if FIGHT.chasing then
+				FIGHT.chasing = false
+				setSprint(false)
+			end
 			STATE.detail = "Nobody close enough"
 			return
 		end
@@ -924,6 +947,24 @@ do
 		if selfDodging() then
 			FIGHT.goal = nil
 			return
+		end
+		-- Chase: sprint after them when they back away. Punches do not come out while
+		-- sprinting, so it stops again just before you are in reach.
+		local offset = flat(part.Position - root.Position)
+		local closing = not playerSteers() or offset.Magnitude > 0.1 and aim:Dot(offset.Unit) > 0.5
+		if distance < 6 then
+			FIGHT.chasing = false
+			setSprint(false)
+		elseif distance > 7.5 and closing and stamina() > 8 then
+			FIGHT.chasing = true
+			setSprint(true)
+		elseif FIGHT.chasing and not closing then
+			FIGHT.chasing = false
+			setSprint(false)
+		end
+		if FIGHT.chasing then
+			FIGHT.goal = part.Position + flat(part.AssemblyLinearVelocity) * math.clamp(distance / 40, 0, 0.5)
+			STATE.detail = "Chasing " .. STATE.detail
 		end
 		local tool = char:FindFirstChild("Fist")
 		if tool then
@@ -938,7 +979,7 @@ do
 			STATE.status, STATE.detail = STATE.autoFight and "Fighting" or "Ready", "Waiting to respawn"
 			return
 		end
-		if STATE.autoSprint and not STATE.autoFight then
+		if STATE.autoSprint and not STATE.autoFight and not FIGHT.holding then
 			local moving = hum.MoveDirection.Magnitude > 0.1
 			if not moving and sprintOn() then
 				setSprint(false)
@@ -964,6 +1005,10 @@ do
 			return
 		elseif FIGHT.holding then
 			FIGHT.holding = false
+			if FIGHT.chasing and sprintOn() and not STATE.autoSprint then
+				press("Sprint", true)
+			end
+			FIGHT.chasing = false
 			stop()
 		end
 		if not STATE.autoFight then
@@ -2711,7 +2756,7 @@ local function installHub()
 
 	do
 		local helpBox = section(helpTab, "Helpers", "hand")
-		toggle(helpBox, "Hold To Fight", "holdCombo", "For controller and mouse. Hold or tap R2 (or left click) near somebody: it locks on and lands the best combo with slams, heavies and stomps. You move with the stick and weave with L2 (Space on a keyboard). Works with Auto Fight on too")
+		toggle(helpBox, "Hold To Fight", "holdCombo", "For controller and mouse. Hold or tap R2 (or left click) near somebody: it locks on and lands the best combo with slams, heavies and stomps, sprints after them if they back away and saves your last big move for the knockout. You move with the stick and weave with L2 (Space on a keyboard). Works with Auto Fight on too")
 		toggle(helpBox, "Auto Equip Fists", "autoEquip", "Takes your fists out whenever your hands are empty, also right after you respawn. Leaves the emojis alone while you use them")
 		toggle(helpBox, "Auto Weave", "autoWeave", "Weaves for you the moment somebody close swings at you, in Hold To Fight, Auto Fight or on your own. Careful: after a while the server can stop protecting your weaves until you change server. It tells you and pauses if that happens")
 		info(helpBox, "Hands free helpers", "You walk and aim, the hub presses the buttons. These work when Auto Fight is off.")
@@ -3055,7 +3100,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.0.1"
+STATE.version = "1.0.2"
 
 if running() then
 	elevate()
