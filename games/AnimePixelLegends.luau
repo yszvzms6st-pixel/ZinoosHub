@@ -92,6 +92,7 @@ local STATE = {
 	autoUpgradeGear = false,
 	autoAuction = false,
 	auctionMax = "Auto",
+	autoSell = false,
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -190,6 +191,7 @@ local FLAG_KEYS = {
 	AutoLimitBreak = "autoLimitBreak",
 	AutoUpgradeGear = "autoUpgradeGear",
 	AutoAuction = "autoAuction",
+	AutoSell = "autoSell",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
@@ -1739,6 +1741,23 @@ local function onBattleEvent(name, payload)
 			modes.nextAt = os.clock() + 4
 		end
 		noteActivity(modes.lastText)
+	elseif name == "rushwin" then
+		-- The game waits 15 s for an answer after every boss: go on right away.
+		-- A rush the player started keeps their own Auto Continue choice.
+		local d = data()
+		local opts = d and d.opts
+		if STATE.autoRush == true and (modes.own["Boss Rush"] == true or not (type(opts) == "table" and opts.rushAuto == false)) then
+			task.spawn(function()
+				for _ = 1, 8 do
+					local reply = invoke("Rush", "continue")
+					if type(reply) == "table" and reply.ok then
+						modes.rushSkips = (modes.rushSkips or 0) + 1
+						return
+					end
+					task.wait(0.4)
+				end
+			end)
+		end
 	elseif name == "rushend" then
 		modes.busy = nil
 		modes.lastEndAt = os.clock()
@@ -1746,7 +1765,7 @@ local function onBattleEvent(name, payload)
 		modes.gems += tonumber(payload.gems) or 0
 		modes.rushPauseUntil = os.clock() + 3600
 		modes.lastText = string.format("Boss Rush over: beat %s/%s bosses (+%s gems)", tostring(payload.reached or 0), tostring(payload.of or 10), tostring(payload.gems or 0))
-		modes.nextAt = os.clock() + 6
+		modes.nextAt = os.clock() + 3
 		-- Leave the results screen so the next raid/story is allowed.
 		if modes.endedOwn("Boss Rush", "autoRush") then
 			task.spawn(invoke, "Rush", "leave")
@@ -1783,6 +1802,16 @@ local function onBattleEvent(name, payload)
 		end
 		modes.nextAt = os.clock() + 4
 		noteActivity(modes.lastText)
+	elseif name == "gbossend" and payload.world == true then
+		-- The World Boss wipes most teams in seconds. Go straight back in: every
+		-- fight adds damage and the boss is only there for a short while.
+		if modes.busy == "World Boss" then
+			modes.busy = nil
+		end
+		modes.lastEndAt = os.clock()
+		modes.wbHit = tonumber(payload.damage) or 0
+		modes.wbText = string.format("World Boss: %s damage so far", shortNumber(tonumber(payload.total) or 0))
+		modes.wbNextAt, modes.nextAt = os.clock() + 1, os.clock() + 1
 	elseif name == "gbossend" and payload.world ~= true and payload.dummy ~= true then
 		if modes.busy == "Guild Boss" then
 			modes.busy = nil
@@ -2029,9 +2058,9 @@ local function tryRush(d)
 	if not rush then
 		return false
 	end
-	local okRest, rest = pcall(BossRush.RestLeft, d)
+	local okRest, rest = pcall(BossRush.RestLeft, d.rushClearAt, serverNow())
 	if okRest and (tonumber(rest) or 0) > 0 then
-		modes.rushPauseUntil = os.clock() + math.min(600, tonumber(rest))
+		modes.rushPauseUntil = os.clock() + math.min(600, tonumber(rest) + 1)
 		return false
 	end
 	if (STATE.runTeamPower and STATE.runTeamPower(d) or teamPowerNow(d)) < rushRec() then
@@ -2312,8 +2341,8 @@ local function tryStory(d)
 end
 
 -- World boss: shows up every 6 hours for an hour. Loot bags depend on your
--- damage (Auto Claim opens them). One fight lasts up to 5 minutes, then the
--- hub joins again while the boss is still up.
+-- damage (Auto Claim opens them). The hub joins again right after every fight
+-- while the boss is still up.
 modes.wbFights = 0
 modes.wbNextAt = 0
 local function tryWorldBoss()
@@ -2331,15 +2360,41 @@ local function tryWorldBoss()
 		modes.wbText = string.format("World Boss in %d:%02d", wait // 60, wait % 60)
 		return false
 	end
+	-- Bags come at set damage marks. Once the next one is out of reach (and a
+	-- top 10 place too), raids and the Boss Rush are worth more.
+	local total, hit, leaves = tonumber(view.mine) or 0, tonumber(modes.wbHit) or 0, tonumber(view.leavesIn) or 3600
+	if hit > 0 and total > 0 then
+		local info = gameModule(Shared, "WorldBoss")
+		local reach = total + hit * leaves / 12
+		local goal
+		for _, mark in ipairs(info and info.BagAt or {}) do
+			if total < mark then
+				goal = mark
+				break
+			end
+		end
+		local last = type(view.top) == "table" and view.top[tonumber(info and info.TopPlaces) or 10]
+		local place = type(last) == "table" and tonumber(last.d) or 0
+		if info and info.BagAt and (not goal or reach < goal) and reach < place then
+			modes.wbNextAt = os.clock() + math.clamp(leaves, 30, 1800)
+			modes.wbText = string.format("World Boss: %s damage, the next bag is out of reach", shortNumber(total))
+			return false
+		end
+	end
 	local reply = invoke("WorldBoss", "fight")
 	if type(reply) == "table" and reply.ok then
+		modes.wbRefused = nil
 		modes.busy, modes.since = "World Boss", os.clock()
 		modes.wbFights += 1
 		modes.wbText = "Fighting the World Boss"
-		noteActivity("Joined the World Boss fight")
+		if modes.wbFights == 1 or modes.wbFights % 10 == 0 then
+			noteActivity("World Boss fight " .. modes.wbFights .. " (" .. shortNumber(total) .. " damage so far)")
+		end
 		return true
 	end
-	modes.wbNextAt = os.clock() + 120
+	-- Right after a fight the game may need a moment before the next one.
+	modes.wbRefused = (modes.wbRefused or 0) + 1
+	modes.wbNextAt = os.clock() + (modes.wbRefused <= 5 and 4 or 120)
 	modes.wbText = "World Boss: " .. replyText(reply)
 	return false
 end
@@ -3264,6 +3319,10 @@ local function stepGear()
 				local piece = d.gear[id]
 				local okNeed, need = pcall(Meta.BreakNeed, piece)
 				need = okNeed and tonumber(need) or nil
+				-- A spare Secret sells for millions, far more than one level is worth.
+				if STATE.autoSell == true and piece and (tonumber(piece.r) or 0) >= 7 then
+					need = nil
+				end
 				if piece and need and (not pickPiece or (tonumber(piece.l) or 0) < (tonumber(pickPiece.l) or 0)) then
 					local okCost, cost = pcall(Meta.BreakCost, piece)
 					local okDupes, dupes = pcall(Meta.BreakDupes, d, id)
@@ -3665,13 +3724,14 @@ end
 
 do
 	local PRICE_CAPS = { ["50K"] = 50000, ["100K"] = 100000, ["250K"] = 250000, ["500K"] = 500000, ["1M"] = 1000000, ["2.5M"] = 2500000, ["5M"] = 5000000 }
-	-- 419 real sales (2026-12-14): useful pieces mostly close at 100-300 gems per
-	-- point of team power, good deals at 30-80. Summons cost about 500.
-	local GEMS_PER_POWER = 80
+	-- Real sales (2026-12-14): small pieces mostly close at 100-300 gems per point
+	-- of team power, good deals at 30-80. The Secret pieces behind a big jump close
+	-- at 210-480, so a limit of 80 would never win one, however rich the player is.
+	local GEMS_PER_POWER, BIG_JUMP_RATE = 80, 300
 	-- Auto limit: a big jump (2%+ team power) may cost up to 80% of the gems this
-	-- player has. A small one gets half the price per power and 40% of the gems,
+	-- player has. A small one gets a low price per power and 40% of the gems,
 	-- so it doesn't eat what the next big one needs.
-	local AUTO_BIG, AUTO_SMALL = { rate = GEMS_PER_POWER, share = 0.8 }, { rate = GEMS_PER_POWER * 0.5, share = 0.4 }
+	local AUTO_BIG, AUTO_SMALL = { rate = BIG_JUMP_RATE, share = 0.8 }, { rate = GEMS_PER_POWER * 0.5, share = 0.4 }
 	local BID_AT = 20 -- seconds left when it starts bidding
 	local auction = { scanAt = 0, mailAt = 0, won = 0, spent = 0, bids = 0, text = "", lastText = "", list = {}, base = { at = -math.huge } }
 	STATE.auction = auction
@@ -3759,11 +3819,21 @@ do
 		end
 		local spare = (tonumber(d.gems) or 0) - (KEEP_VALUES[STATE.keepGems] or 0) - upgrade
 		local cap = PRICE_CAPS[STATE.auctionMax]
+		local big = gain >= auction.base.power * 0.02
 		if cap then
-			return math.floor(math.min(cap, gain * GEMS_PER_POWER - upgrade, spare))
+			return math.floor(math.min(cap, gain * (big and BIG_JUMP_RATE or GEMS_PER_POWER) - upgrade, spare))
 		end
-		local auto = gain >= auction.base.power * 0.02 and AUTO_BIG or AUTO_SMALL
+		local auto = big and AUTO_BIG or AUTO_SMALL
 		return math.floor(math.min(gain * auto.rate - upgrade, spare * auto.share))
+	end
+
+	-- Auto Sell: puts up Mythic+ gear that can't make the team stronger. The
+	-- starting price comes from what the same piece really sold for just now.
+	local sell = { nextAt = 0, learnAt = 0, mineAt = 0, sold = 0, earned = 0, text = "", lastText = "", prices = type(genv.ZinoosPixelSales) == "table" and genv.ZinoosPixelSales or {}, watch = {}, cuts = {} }
+	genv.ZinoosPixelSales = sell.prices
+	STATE.sell = sell
+	sell.key = function(piece)
+		return tostring(piece.t) .. ":" .. tostring(piece.r)
 	end
 
 	local function claimMail(Mail)
@@ -3782,6 +3852,27 @@ do
 				gear.nextAt, gear.upgradeAt = 0, 0
 				auction.base.at = -math.huge
 				auction.waitUntil = os.clock() + 5
+			elseif thing.k == "sold" then
+				local got = tonumber(thing.n) or 0
+				local what = thing.w or thing.g
+				sell.sold += 1
+				sell.earned += got
+				local okName, name = pcall(gameModule(Shared, "Auction").Name, what)
+				sell.lastText = string.format("sold %s for %s gems", okName and tostring(name) or "gear", shortNumber(got))
+				if type(what) == "table" then
+					sell.cuts[sell.key(what)] = nil
+				end
+				noteActivity("Auction: " .. sell.lastText)
+				notify("Gear sold!", sell.lastText)
+			elseif thing.k == "back" then
+				-- Nobody wanted it at that price: start lower next time.
+				local what = thing.g or thing.w
+				if type(what) == "table" then
+					local key = sell.key(what)
+					sell.cuts[key] = math.max(0.35, (sell.cuts[key] or 1) * 0.75)
+				end
+				sell.lastText = "one piece didn't sell, trying again cheaper"
+				sell.spareAt = nil
 			end
 		end
 		task.wait(0.5)
@@ -3963,9 +4054,239 @@ do
 				pick = item
 			end
 		end
-		if pick and not fight(pick, Auction, Mail) then
-			pick.done = true
+		if pick then
+			auction.fighting = true
+			local ok, later = pcall(fight, pick, Auction, Mail)
+			auction.fighting = false
+			if not ok then
+				pick.done = true
+				error(later, 0)
+			elseif not later then
+				pick.done = true
+			end
 		end
+	end
+
+	-- Gear that's safe to sell: the game allows it, nobody wears it (or is about
+	-- to), it adds nothing to the team even at +5, and no Limit Break needs it.
+	sell.spares = function(d, Auction)
+		if sell.spareAt and os.clock() - sell.spareAt < 20 then
+			return sell.list
+		end
+		local busy, keep = wornSet(d), {}
+		for _, slots in pairs(baseline(d).equip) do
+			for _, id in pairs(slots) do
+				busy[id] = true
+			end
+		end
+		local maxLevel, breakMax = tonumber(Meta.GearMaxLevel) or 5, tonumber(Meta.GearBreakMax) or 10
+		for _, hero in ipairs(d.team or {}) do
+			for _, id in pairs(baseline(d).equip[hero] or {}) do
+				local piece = d.gear[id]
+				if piece and (tonumber(piece.r) or 0) < 7 then
+					local key = sell.key(piece)
+					keep[key] = (keep[key] or 0) + math.max(0, breakMax - math.max(tonumber(piece.l) or 0, maxLevel))
+				end
+			end
+		end
+		local list = {}
+		for id, piece in pairs(d.gear) do
+			if (tonumber(piece.r) or 0) >= (tonumber(Auction.MinGearRarity) or 5) and not busy[id] and not piece.lk then
+				local okList, can = pcall(Auction.CanList, d, id)
+				local level = tonumber(piece.l) or 0
+				if okList and can == true and gainOf(d, piece, level) < 1 and gainOf(d, piece, math.max(level, maxLevel)) < 1 then
+					table.insert(list, { id = id, g = piece, key = sell.key(piece) })
+				end
+			end
+		end
+		-- The best copies stay when a Limit Break still needs some.
+		table.sort(list, function(a, b)
+			local la, lb = tonumber(a.g.l) or 0, tonumber(b.g.l) or 0
+			if la ~= lb then
+				return la > lb
+			end
+			return tostring(a.id) < tostring(b.id)
+		end)
+		local out = {}
+		for _, item in ipairs(list) do
+			if (keep[item.key] or 0) > 0 then
+				keep[item.key] -= 1
+			else
+				table.insert(out, item)
+			end
+		end
+		sell.list, sell.spareAt = out, os.clock()
+		return out
+	end
+
+	-- Watches the same pieces on the market and writes down what they sold for.
+	sell.learn = function(spares, Auction)
+		-- While it waits for a free space every second counts, so it looks at
+		-- prices only once in a while.
+		if os.clock() < sell.learnAt + (sell.full and 90 or 0) then
+			return
+		end
+		sell.learnAt = os.clock() + 15
+		local seen = {}
+		for _, item in ipairs(spares) do
+			if not seen[item.key] and #(sell.prices[item.key] or {}) < 25 then
+				seen[item.key] = true
+				local okName, name = pcall(Auction.Name, item.g)
+				for page = 1, okName and 2 or 0 do
+					local reply = ask("browse", { cat = "gear", sort = "end", page = page, q = tostring(name), buy = false })
+					for _, entry in ipairs(reply.list or {}) do
+						if type(entry.g) == "table" and sell.key(entry.g) == item.key and not sell.watch[entry.id] then
+							sell.watch[entry.id] = { key = item.key, level = tonumber(entry.g.l) or 0, ends = tonumber(entry.e) or 0 }
+						end
+					end
+					task.wait(0.9)
+				end
+			end
+		end
+		local looks = 0
+		for id, entry in pairs(sell.watch) do
+			if looks >= 4 or auction.fighting or not running() then
+				break
+			end
+			if not entry.done and entry.ends < serverNow() - 15 then
+				looks += 1
+				local live = ask("look", id)
+				if live.ok and live.st == "open" and (tonumber(live.e) or 0) > serverNow() then
+					entry.ends = tonumber(live.e)
+				else
+					entry.done = true
+					local price = tonumber(live.cur)
+					if live.ok and price then
+						local prices = sell.prices[entry.key] or {}
+						sell.prices[entry.key] = prices
+						table.insert(prices, { price = price, level = entry.level })
+					end
+				end
+				task.wait(1.1)
+			end
+		end
+	end
+
+	-- The middle of the recent sales (of upgraded copies, for an upgraded piece).
+	sell.value = function(item)
+		local all, same = {}, {}
+		local upgraded = (tonumber(item.g.l) or 0) >= 5
+		for _, sale in ipairs(sell.prices[item.key] or {}) do
+			table.insert(all, sale.price)
+			if (sale.level >= 5) == upgraded then
+				table.insert(same, sale.price)
+			end
+		end
+		local list = #same >= 8 and same or all
+		if #list < 8 then
+			return nil, #list
+		end
+		table.sort(list)
+		return list[math.ceil(#list / 2)], #list
+	end
+
+	STATE.stepSell = function()
+		if STATE.autoSell ~= true then
+			return
+		end
+		local d = data()
+		local Auction = gameModule(Shared, "Auction")
+		local Mail = gameModule(Shared, "Mail")
+		if not d or not Auction or not Mail or type(d.gear) ~= "table" then
+			return
+		end
+		if Auction.Enabled == false or not Auction.LevelOk(d, false) then
+			sell.text = Auction.Enabled == false and "the Auction House is closed" or ("opens at level " .. tostring(Auction.MinLevel))
+			return
+		end
+		if STATE.autoAuction ~= true and os.clock() >= auction.mailAt then
+			auction.mailAt = os.clock() + 5
+			claimMail(Mail)
+		end
+		local spares = sell.spares(d, Auction)
+		sell.learn(spares, Auction)
+		local now, up = serverNow(), 0
+		for _, entry in pairs(type(d.ah) == "table" and type(d.ah.out) == "table" and d.ah.out or {}) do
+			up += 1
+			if type(entry) == "table" then
+				local okName, name = pcall(Auction.Name, entry.g)
+				sell.upName = okName and tostring(name) or sell.upName
+				sell.upUntil = tonumber(entry.exp) or sell.upUntil
+			end
+		end
+		if up >= (tonumber(Auction.Slots(d)) or 1) then
+			sell.text = string.format("%s is up for sale, %d more to sell", sell.upName or "a piece", #spares)
+			-- Asking for your own auctions is what makes a finished one pay out.
+			if now > (sell.upUntil or 0) and os.clock() >= sell.mineAt then
+				sell.mineAt = os.clock() + 15
+				ask("mine")
+			end
+			return
+		end
+		if #spares == 0 then
+			sell.text = "no spare Mythic+ gear to sell"
+			return
+		end
+		local rest = tonumber(Auction.CooldownLeft(d, now)) or 0
+		if rest > 0 then
+			sell.text = string.format("next sale in %d min (%d to sell)", math.ceil(rest / 60), #spares)
+			return
+		end
+		-- The game does one auction thing at a time, so a bid goes first.
+		if os.clock() < sell.nextAt or (auction.fighting and os.clock() - (sell.triedAt or 0) < 12) then
+			return
+		end
+		sell.full = nil
+		local pick, pickValue, waiting
+		for _, item in ipairs(spares) do
+			local value, count = sell.value(item)
+			local fee = tonumber(Auction.ListFee(item.g)) or math.huge
+			if not value then
+				waiting = count
+			elseif value * 0.85 >= fee * 4 and (tonumber(d.gems) or 0) >= fee and (not pick or value > pickValue) then
+				pick, pickValue = item, value
+			end
+		end
+		if not pick then
+			sell.text = waiting and string.format("checking what your %d spares sell for (%d/8 sales seen)", #spares, waiting) or "your spares aren't worth the listing fee"
+			return
+		end
+		local price = math.max(1, math.floor(pickValue * 0.85 * (sell.cuts[pick.key] or 1)))
+		local okName, name = pcall(Auction.Name, pick.g)
+		name = okName and tostring(name) or "gear"
+		sell.nextAt, sell.triedAt = os.clock() + 20, os.clock()
+		local reply = ask("list", { k = "gear", id = pick.id, n = 1 }, { p = price, h = 0.25 })
+		if reply.ok then
+			sell.upName, sell.upUntil = name, now + 900
+			sell.spareAt = nil
+			sell.text = string.format("%s is up for sale", name)
+			noteActivity(string.format("Auction: put up %s from %s gems (they go for about %s)", name, shortNumber(price), shortNumber(pickValue)))
+		else
+			-- A refused piece comes back to the bag under a new id.
+			sell.spareAt = nil
+			local why = replyText(reply)
+			local lower = string.lower(why)
+			if string.find(lower, "full", 1, true) then
+				-- Only so many auctions fit in the whole game. Spaces open every few
+				-- seconds and go to whoever asks first.
+				sell.nextAt = os.clock() + 1
+				sell.full = true
+				sell.text = string.format("the Auction House is full, waiting for a space for %s", name)
+			elseif string.find(lower, "one thing at a time", 1, true) or string.find(lower, "wait a moment", 1, true) then
+				sell.nextAt = os.clock() + 1
+			else
+				sell.nextAt = os.clock() + 90
+				sell.text = "couldn't put up " .. name .. ": " .. why
+			end
+			sell.tries = (sell.tries or 0) + 1
+		end
+	end
+
+	STATE.sellText = function()
+		if STATE.autoSell ~= true then
+			return "Off"
+		end
+		return string.format("%s\nSold %d for %s gems%s", sell.text ~= "" and sell.text or "Looking...", sell.sold, shortNumber(sell.earned), sell.lastText ~= "" and ("\nLast: " .. sell.lastText) or "")
 	end
 
 	STATE.auctionText = function()
@@ -5431,14 +5752,14 @@ local function installHub()
 		end)
 
 		local rushBox = section(modesTab, "Boss Rush", "flame")
-		toggle(rushBox, "Auto Boss Rush", "autoRush", "Runs the Tailed Beast Rush once an hour when your team has 1.3x its power target (right at the target it loses to boss 1). You keep rewards for every boss you beat")
+		toggle(rushBox, "Auto Boss Rush", "autoRush", "Runs the Tailed Beast Rush once an hour when your team has 1.3x its power target (right at the target it loses to boss 1). Goes straight to the next boss instead of waiting 15 seconds each time")
 
 		local elemBox = section(modesTab, "Element Rush", "zap")
 		toggle(elemBox, "Auto Element Rush", "autoElemRush", "Fights the 5 element bosses (3 wins each a day, gear drops). Only one element may enter, so it builds your strongest 4 of that element, fights, then puts your team back. It's extremely hard: it only fights once that team reaches the boss's power target, and a loss waits for 5% more power")
 		toggle(elemBox, "Use Elemental Keys", "elemUseKeys", "After a boss's 3 daily wins, spends an Elemental Key for one more fight, only when the team has 1.1x the power target")
 
 		local wbBox = section(modesTab, "World Boss", "crown")
-		toggle(wbBox, "Auto World Boss", "autoWorldBoss", "Joins the World Boss fight every time it shows up (every 6 hours, for an hour). Your loot bags depend on your damage and Auto Claim opens them")
+		toggle(wbBox, "Auto World Boss", "autoWorldBoss", "Joins the World Boss fight every time it shows up (every 6 hours, for an hour). Goes straight back in after every fight, because your loot bags depend on your total damage. Auto Claim opens them")
 
 		local guildBossBox = section(modesTab, "Guild Boss", "swords")
 		toggle(guildBossBox, "Auto Guild Boss", "autoGuildBoss", "Uses your 3 free guild boss fights every day with your strongest team (60 seconds each) and claims the loot when it falls: gems, ore, crests, eggs and a guild loot bag. Keeps a fight for each harder tier so you get a hit on all of them. Never buys extra tries")
@@ -5475,6 +5796,8 @@ local function installHub()
 			STATE.auctionMax = option
 		end)
 		STATE.auctionInfo = info(auctionBox, "Auctions", "Off")
+		toggle(auctionBox, "Auto Sell Spare Gear", "autoSell", "Sells Mythic and better gear your team has no use for, one piece at a time, and collects the gems. The starting price comes from what the same piece really sold for. Never sells gear anyone wears, gear that would make your team stronger, copies your team's Limit Breaks need (except Secret and up, they're worth more sold) or gear you locked. The game takes a small listing fee and 10%. A sold piece is gone for good. Needs level 50")
+		STATE.sellInfo = info(auctionBox, "Selling", "Off")
 
 		local crestBox = section(extrasTab, "Crests", "shield")
 		toggle(crestBox, "Auto Roll Crests", "autoCrest", "Spends crest tokens on your team (weakest crest first). A new crest only replaces the old one if it's a higher rarity")
@@ -5802,6 +6125,7 @@ local function installHub()
 			local okCount, petCount = pcall(Pets.Count, d)
 			local okCap, petCap = pcall(Pets.Cap, d)
 			setInfo(STATE.auctionInfo, STATE.auctionText())
+			setInfo(STATE.sellInfo, STATE.sellText())
 			setInfo(extrasInfo, table.concat({
 				string.format("Pets: %s eggs · %s/%s pets · hatched %d, fused %d", tostring(okEggs and eggs or "?"), tostring(okCount and petCount or "?"), tostring(okCap and petCap or "?"), pets.hatched, pets.fused),
 				(function()
@@ -5927,7 +6251,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.14.3"
+STATE.version = "1.15.0"
 
 if running() then
 	elevate()
@@ -5936,6 +6260,20 @@ if running() then
 		warn("[Zinoos hub] " .. tostring(err))
 	end
 end
+
+task.spawn(function()
+	elevate()
+	task.wait(8)
+	while running() do
+		local ok, err = pcall(STATE.stepSell)
+		if not ok then
+			STATE.lastError = "selling: " .. tostring(err)
+			task.wait(15)
+		end
+		elevate()
+		task.wait(STATE.sell.full and 1 or 3)
+	end
+end)
 
 -- Summons, levels and the team.
 -- Auctions need a reaction every second, so they get their own loop.
