@@ -1213,7 +1213,12 @@ local function bestOfClass(d, class)
 	end
 	return best
 end
-local function roleTeam(d, forRun)
+-- A healer gives up its spot when a bench damage hero would add this much more
+-- team power. Tested on Abyss raids and waves: tank + 3 Secrets wins as often as
+-- tank + 2 Secrets + healer, but faster, and gets further in waves. Dropping the
+-- tank as well loses most Abyss raids, so the tank always stays.
+local HEALER_SWAP_GAIN = 1.10
+local function roleTeam(d, forRun, noHealer)
 	if os.clock() - roleCache.at > 120 or roleCache.owned ~= d.owned then
 		roleCache.at, roleCache.owned = os.clock(), d.owned
 		roleCache.tank = bestOfClass(d, "tank")
@@ -1225,6 +1230,10 @@ local function roleTeam(d, forRun)
 	end
 	if healer and d.owned[healer] == nil then
 		healer = nil
+	end
+	local benchedHealer
+	if noHealer then
+		healer, benchedHealer = nil, healer
 	end
 	-- One untrained role hero at a time, healer first.
 	local healerReady = healer and roleReady(d, healer)
@@ -1310,10 +1319,19 @@ local function roleTeam(d, forRun)
 		return soloPower(d, a) > soloPower(d, b)
 	end)
 	local team = compose(damage)
+	if healer and healerReady and tankReady then
+		local other, otherPower = roleTeam(d, forRun, true)
+		if #other == #team and otherPower >= rankPower(d, team) * HEALER_SWAP_GAIN then
+			return other, otherPower
+		end
+	end
 	if forRun then
 		return team, rankPower(d, team)
 	end
 	local notes = {}
+	if benchedHealer then
+		table.insert(notes, heroName(benchedHealer, d) .. " sits out: a third damage hero is a lot stronger here")
+	end
 	if healer then
 		table.insert(notes, heroName(healer, d) .. " heals" .. (healerReady and "" or " (training in the team)"))
 	end
@@ -1435,7 +1453,7 @@ local function stepTeam(force)
 		end
 	end
 	if #pick == 0 or same then
-		team.lastText = roleMode and ("Team is set: tank front, damage, healer back (" .. shortNumber(shown) .. " power)")
+		team.lastText = roleMode and ("Team is set: tank in front, best damage behind (" .. shortNumber(shown) .. " power)")
 			or ("Your team is already the strongest (" .. shortNumber(shown) .. " power)")
 		return
 	end
@@ -1450,7 +1468,7 @@ local function stepTeam(force)
 			end
 		end
 		if rolesMatch then
-			team.lastText = "Team is set: tank front, damage, healer back (" .. shortNumber(shown) .. " power)"
+			team.lastText = "Team is set: tank in front, best damage behind (" .. shortNumber(shown) .. " power)"
 			return
 		end
 	end
@@ -2685,6 +2703,18 @@ local function stepCrests()
 	if not pick then
 		crest.nextAt = os.clock() + 30
 		return
+	end
+	-- The game's own Auto Skip throws rolls away. If it would throw away something
+	-- better than what this hero wears, switch it off for that rarity first.
+	if type(d.crestSkip) == "table" then
+		for rarity = pickRarity + 1, maxRarity do
+			if d.crestSkip[rarity] == true then
+				fire("Setting", "crestSkip", { rarity, false })
+				d.crestSkip[rarity] = false
+				noteActivity("Crest Auto Skip off for " .. tostring(Crests.Rarities[rarity].name) .. ": it's an upgrade for " .. heroName(pick, d))
+				task.wait(0.4)
+			end
+		end
 	end
 	local reply = invoke("Crest", "roll", pick)
 	if type(reply) ~= "table" or not reply.ok or type(reply.res) ~= "table" then
@@ -5273,7 +5303,7 @@ local function installHub()
 	do
 		local teamBox = section(heroTab, "Team", "users")
 		toggle(teamBox, "Auto Best Team", "autoTeam", "Every so often puts your strongest 4 heroes in the team, using the game's own team power (team bonuses count). Only swaps when it's clearly stronger, because a swap restarts the wave")
-		choice(teamBox, "Team Style", "Healer + Tank: tank in front, 2 damage heroes, healer at the back (what the game's own power targets assume, and the power number undersells healers). Untrained healers/tanks level up fast inside the team. Max Power: just the 4 highest power numbers", TEAM_STYLE_OPTIONS, function()
+		choice(teamBox, "Team Style", "Healer + Tank (best): tank in front, 2 damage heroes, healer at the back. When you own a third damage hero that's a lot stronger, like a Secret, it takes the healer's spot. Untrained healers/tanks level up fast inside the team. Max Power: just the 4 highest power numbers", TEAM_STYLE_OPTIONS, function()
 			return STATE.teamStyle
 		end, function(option)
 			STATE.teamStyle = option
@@ -5843,7 +5873,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.14.0"
+STATE.version = "1.14.1"
 
 if running() then
 	elevate()
