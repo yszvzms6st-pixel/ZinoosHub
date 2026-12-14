@@ -90,6 +90,8 @@ local STATE = {
 	autoReforge = true,
 	autoLimitBreak = true,
 	autoUpgradeGear = false,
+	autoAuction = false,
+	auctionMax = "500K",
 	antiAfk = true,
 	autoReconnect = false,
 	noPausePopup = true,
@@ -187,6 +189,7 @@ local FLAG_KEYS = {
 	AutoReforge = "autoReforge",
 	AutoLimitBreak = "autoLimitBreak",
 	AutoUpgradeGear = "autoUpgradeGear",
+	AutoAuction = "autoAuction",
 	AntiAfk = "antiAfk",
 	AutoReconnect = "autoReconnect",
 	NoPausePopup = "noPausePopup",
@@ -203,6 +206,7 @@ local CHOICES = {
 	TeamStyle = { key = "teamStyle", options = { "Healer + Tank", "Max Power" } },
 	SummonBanner = { key = "summonBanner", options = { "Auto", "Standard", "Limited Banner" } },
 	KeepGems = { key = "keepGems", options = { "0", "1K", "5K", "10K", "25K", "50K", "100K" } },
+	AuctionMax = { key = "auctionMax", options = { "50K", "100K", "250K", "500K", "1M", "2.5M", "5M" } },
 	RaidBoss = { key = "raidBoss", options = { "Gun Devil", "Siege Golem", "Twin Devils", "Rotate" } },
 	RaidDiff = { key = "raidDiff", options = { "Auto", "Normal", "Nightmare", "Abyss" } },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
@@ -378,8 +382,11 @@ end
 STATE.data = data
 
 local function serverNow()
-	local ok, now = pcall(Defs.ServerNow)
-	return ok and tonumber(now) or os.time()
+	local Clock = gameModule(Shared, "ServerClock")
+	local ok, now = pcall(function()
+		return Clock.Now()
+	end)
+	return math.floor(ok and tonumber(now) or os.time())
 end
 
 -- Heroes ------------------------------------------------------------------------
@@ -2690,6 +2697,9 @@ local function stepCrests()
 	local res = reply.res
 	if res.pending then
 		settleCrest(d, pick, res.old or d.crests[pick], res.crest)
+	elseif res.skipped then
+		-- The game's own Auto Skip threw the roll away, so the old crest is still on.
+		d.crests[pick] = res.old or d.crests[pick]
 	elseif res.crest and res.crest ~= d.crests[pick] then
 		d.crests[pick] = res.crest
 		crest.upgrades += 1
@@ -3171,7 +3181,7 @@ STATE.equipBestGear = function()
 end
 
 local function stepGear()
-	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoCraft ~= true and STATE.autoCraftMythic ~= true and STATE.autoLimitBreak ~= true and STATE.autoReforge ~= true and STATE.autoSalvageLegendary ~= true then
+	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoAuction ~= true and STATE.autoCraft ~= true and STATE.autoCraftMythic ~= true and STATE.autoLimitBreak ~= true and STATE.autoReforge ~= true and STATE.autoSalvageLegendary ~= true then
 		return
 	end
 	local d = data()
@@ -3548,14 +3558,15 @@ local function stepGear()
 		end
 	end
 	-- Upgrades cost gems, so they keep the same gems the summons keep.
-	if STATE.autoUpgradeGear == true and os.clock() >= gear.upgradeAt then
+	-- Auto Auction prices a piece at +5, so it also levels the Mythic+ gear it wears.
+	if (STATE.autoUpgradeGear == true or STATE.autoAuction == true) and os.clock() >= gear.upgradeAt then
 		gear.upgradeAt = os.clock() + 4
 		local maxLevel = tonumber(Meta.GearMaxLevel) or 5
 		local pick, pickPiece
 		for _, key in ipairs(d.team or {}) do
 			for _, id in pairs(type(d.equip) == "table" and d.equip[key] or {}) do
 				local piece = d.gear[id]
-				if piece and (tonumber(piece.l) or 0) < maxLevel and (not pickPiece or (piece.l or 0) < (pickPiece.l or 0)) then
+				if piece and (tonumber(piece.l) or 0) < maxLevel and (STATE.autoUpgradeGear == true or (tonumber(piece.r) or 0) >= 5) and (not pickPiece or (piece.l or 0) < (pickPiece.l or 0)) then
 					pick, pickPiece = id, piece
 				end
 			end
@@ -3581,6 +3592,306 @@ local function stepGear()
 		end
 	end
 end
+
+-- Auction House -------------------------------------------------------------------
+-- A bid must be exactly the starting price or +10/20/30% on the top bid. The gems
+-- are held while you're on top and come back (by mail) when you're outbid. A bid
+-- in the last 15 s adds time, so bidding late only hides the interest.
+
+do
+	local PRICE_CAPS = { ["50K"] = 50000, ["100K"] = 100000, ["250K"] = 250000, ["500K"] = 500000, ["1M"] = 1000000, ["2.5M"] = 2500000, ["5M"] = 5000000 }
+	-- 419 real sales (2026-12-14): useful pieces mostly close at 100-300 gems per
+	-- point of team power, good deals at 30-80. Summons cost about 500.
+	local GEMS_PER_POWER = 80
+	local BID_AT = 20 -- seconds left when it starts bidding
+	local auction = { scanAt = 0, mailAt = 0, won = 0, spent = 0, bids = 0, text = "", lastText = "", list = {}, base = { at = -math.huge } }
+	STATE.auction = auction
+
+	local function ask(...)
+		for _ = 1, 4 do
+			local reply = invoke("Auction", ...)
+			if type(reply) ~= "table" then
+				return {}
+			end
+			if not reply.wait then
+				return reply
+			end
+			task.wait(0.9)
+		end
+		return {}
+	end
+
+	-- The team wearing the best gear it already owns: what a new piece has to beat.
+	local function baseline(d)
+		local base = auction.base
+		local key = table.concat(d.team or {}, ",")
+		if base.key == key and os.clock() - base.at < 45 then
+			return base
+		end
+		local equip = {}
+		for hero, slots in pairs(d.equip or {}) do
+			equip[hero] = table.clone(slots)
+		end
+		for _, move in ipairs(bestGear(d)) do
+			equip[move.hero] = equip[move.hero] or {}
+			equip[move.hero][move.slot] = move.id
+		end
+		auction.base = { at = os.clock(), key = key, equip = equip, team = table.clone(d.team or {}), power = equipPower(d, equip) }
+		return auction.base
+	end
+
+	local function gainOf(d, piece, level)
+		local base = baseline(d)
+		local copy = table.clone(piece)
+		copy.l = level
+		local view = setmetatable({ team = base.team, gear = setmetatable({ __new = copy }, { __index = d.gear }) }, { __index = d })
+		local best = 0
+		for _, hero in ipairs(base.team) do
+			for slot = 1, tonumber(Meta.GearSlots) or 2 do
+				local slots = table.clone(base.equip[hero] or {})
+				local same = false
+				for other, id in pairs(slots) do
+					if other ~= slot and d.gear[id] and d.gear[id].t == copy.t then
+						same = true
+					end
+				end
+				if not same then
+					slots[slot] = "__new"
+					local equip = table.clone(base.equip)
+					equip[hero] = slots
+					best = math.max(best, equipPower(view, equip) - base.power)
+				end
+			end
+		end
+		return best
+	end
+
+	-- What a piece adds once it's +5, and the gems it takes to get it there.
+	-- It has to help right away too, or Auto Equip would never put it on.
+	local function worth(d, piece)
+		local level = tonumber(piece.l) or 0
+		local now = gainOf(d, piece, level)
+		local maxLevel = tonumber(Meta.GearMaxLevel) or 5
+		if now < 1 or level >= maxLevel then
+			return now, 0
+		end
+		local cost = 0
+		for step = level, maxLevel - 1 do
+			local ok, gems = pcall(Meta.UpgradeCost, { r = piece.r, l = step })
+			cost += ok and tonumber(gems) or math.huge
+		end
+		return gainOf(d, piece, maxLevel), cost
+	end
+
+	-- The most it will pay. Anything under 1% of team power isn't worth a bid.
+	local function limitFor(d, gain, upgrade)
+		if gain < auction.base.power * 0.01 then
+			return 0
+		end
+		local spare = (tonumber(d.gems) or 0) - (KEEP_VALUES[STATE.keepGems] or 0) - upgrade
+		return math.floor(math.min(PRICE_CAPS[STATE.auctionMax] or 500000, gain * GEMS_PER_POWER - upgrade, spare))
+	end
+
+	local function claimMail(Mail)
+		local d = data()
+		if not d or Mail.Count(d) == 0 then
+			return
+		end
+		local things = Mail.List(d)
+		local reply = ask("claim", "all")
+		if not reply.ok then
+			auction.mailAt = os.clock() + 60
+			return
+		end
+		for _, thing in ipairs(things) do
+			if thing.k == "won" and type(thing.g) == "table" then
+				gear.nextAt, gear.upgradeAt = 0, 0
+				auction.base.at = -math.huge
+				auction.waitUntil = os.clock() + 5
+			end
+		end
+		task.wait(0.5)
+	end
+
+	local function scan(d, Auction)
+		auction.scanAt = os.clock() + 30
+		local list, pages = {}, 1
+		local page, last = 1, 0
+		while page <= math.min(pages, 8) and running() and STATE.autoAuction == true do
+			local reply = ask("browse", { cat = "gear", sort = "end", page = page, q = "", buy = false })
+			if not reply.ok then
+				break
+			end
+			pages = tonumber(reply.pages) or 1
+			local now = tonumber(reply.now) or serverNow()
+			for _, entry in ipairs(reply.list or {}) do
+				local old = auction.list[entry.id]
+				last = (tonumber(entry.e) or 0) - now
+				if old then
+					list[entry.id] = old
+				elseif last > 2 and type(entry.g) == "table" then
+					local gain, upgrade = worth(d, entry.g)
+					list[entry.id] = { id = entry.id, g = entry.g, ends = tonumber(entry.e) or 0, gain = gain, upgrade = upgrade }
+				end
+			end
+			if last > 150 then
+				break
+			end
+			page += 1
+			task.wait(0.9)
+		end
+		for id, item in pairs(auction.list) do
+			if not list[id] and item.ends > serverNow() then
+				list[id] = item
+			end
+		end
+		auction.list = list
+		local useful = 0
+		for _, item in pairs(list) do
+			if not item.done and limitFor(d, item.gain, item.upgrade) > 0 then
+				useful += 1
+			end
+		end
+		auction.text = string.format("watching %d pieces that would help", useful)
+	end
+
+	-- One auction, from the last seconds until it's won or too dear.
+	local function fight(item, Auction, Mail)
+		local okName, name = pcall(Auction.Name, item.g)
+		name = okName and tostring(name) or "gear"
+		local fails, myBid = 0, nil
+		local fresh = data()
+		if fresh then
+			-- The team or its gear may have changed since the scan.
+			item.gain, item.upgrade = worth(fresh, item.g)
+		end
+		while running() and STATE.autoAuction == true do
+			local live = ask("look", item.id)
+			if not live.ok then
+				fails += 1
+				if fails >= 3 then
+					return
+				end
+				task.wait(1.1)
+				continue
+			end
+			local left = (tonumber(live.e) or 0) - (tonumber(live.now) or serverNow())
+			item.ends = tonumber(live.e) or item.ends
+			if live.mine then
+				return
+			end
+			if left <= 0 or (live.st ~= nil and live.st ~= "open") then
+				if live.top and myBid then
+					auction.won += 1
+					auction.spent += myBid
+					auction.lastText = string.format("won %s for %s gems (+%s power)", name, shortNumber(myBid), shortNumber(item.gain))
+					noteActivity("Auction: " .. auction.lastText)
+					notify("Auction won!", name .. " for " .. shortNumber(myBid) .. " gems")
+					auction.mailAt, auction.waitUntil = 0, os.clock() + 90
+				elseif myBid then
+					auction.lastText = "lost " .. name .. " at " .. shortNumber(live.cur or 0)
+				end
+				return
+			end
+			if live.top then
+				myBid = tonumber(live.cur) or myBid
+				auction.text = string.format("on top of %s at %s gems, %ds left", name, shortNumber(live.cur or 0), left)
+			elseif left <= BID_AT then
+				if myBid then
+					claimMail(Mail) -- the outbid gems come back here
+				end
+				local d = data()
+				local price = Auction.NextBid({ cur = live.cur, sp = live.sp })
+				local limit = d and limitFor(d, item.gain, item.upgrade) or 0
+				if tonumber(live.cur) and price <= limit * 0.4 then
+					-- Far from the limit: jump 30% so a bidding war over a cheap
+					-- piece doesn't hold up the next auctions.
+					price = tonumber(Auction.BidAt({ cur = live.cur, sp = live.sp }, 3)) or price
+				end
+				if price < 1 or price > limit then
+					auction.passed = (auction.passed or 0) + 1
+					if myBid then
+						auction.lastText = string.format("let %s go at %s gems (too dear)", name, shortNumber(live.cur or 0))
+						noteActivity("Auction: " .. auction.lastText)
+					end
+					return
+				end
+				local okRoom, room = pcall(Auction.Room, d, item.g)
+				if okRoom and room == false then
+					auction.text = "gear bag is full, can't bid"
+					return
+				end
+				local reply = ask("bid", item.id, price)
+				if reply.ok then
+					myBid, fails = price, 0
+					auction.bids += 1
+					auction.text = string.format("bid %s gems on %s (+%s power)", shortNumber(price), name, shortNumber(item.gain))
+				else
+					-- Usually someone was a moment faster: look again and answer the
+					-- new price until it's too dear or over.
+					fails += 1
+					auction.missed = (auction.missed or 0) + 1
+					if fails >= 25 then
+						auction.lastText = "bid refused: " .. replyText(reply)
+						return
+					end
+				end
+			elseif left > BID_AT + 12 then
+				return true
+			end
+			task.wait(1.1)
+		end
+	end
+
+	STATE.stepAuction = function()
+		if STATE.autoAuction ~= true then
+			return
+		end
+		local d = data()
+		local Auction = gameModule(Shared, "Auction")
+		local Mail = gameModule(Shared, "Mail")
+		if not d or not Auction or not Mail or type(d.gear) ~= "table" then
+			return
+		end
+		if Auction.Enabled == false or not Auction.LevelOk(d, false) then
+			auction.text = Auction.Enabled == false and "the Auction House is closed" or ("opens at level " .. tostring(Auction.MinLevel))
+			return
+		end
+		if os.clock() >= auction.mailAt then
+			auction.mailAt = os.clock() + 5
+			claimMail(Mail)
+		end
+		if os.clock() >= auction.scanAt then
+			scan(d, Auction)
+		end
+		-- A win has to reach the bag first, or it could buy the same thing twice.
+		if os.clock() < (auction.waitUntil or 0) then
+			if os.clock() >= (auction.mineAt or 0) then
+				auction.mineAt = os.clock() + 12
+				ask("mine")
+			end
+			return
+		end
+		local now = serverNow()
+		local pick
+		for _, item in pairs(auction.list) do
+			if not item.done and item.ends - now <= BID_AT + 8 and item.ends > now and limitFor(d, item.gain, item.upgrade) > 0 and (not pick or item.gain > pick.gain) then
+				pick = item
+			end
+		end
+		if pick and not fight(pick, Auction, Mail) then
+			pick.done = true
+		end
+	end
+
+	STATE.auctionText = function()
+		if STATE.autoAuction ~= true then
+			return "Off"
+		end
+		return string.format("%s\nWon %d for %s gems · %d bids · passed on %d too dear · max %s per item%s", auction.text ~= "" and auction.text or "Looking...", auction.won, shortNumber(auction.spent), auction.bids, auction.passed or 0, tostring(STATE.auctionMax), auction.lastText ~= "" and ("\nLast: " .. auction.lastText) or "")
+	end
+end
+
 
 -- Codes ---------------------------------------------------------------------------
 
@@ -5072,6 +5383,15 @@ local function installHub()
 		toggle(gearBox, "Auto Reforge Worn Gear", "autoReforge", "Uses ORE to reroll the stats on gear your team wears (the Blacksmith's Reforge). A new roll is only taken if it raises team power, otherwise the old one stays. Works on the piece with the most to gain first. Costs no gems")
 		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades the gear your team wears (lowest first). This costs GEMS and keeps the Keep Gems amount from the Summon tab")
 
+		local auctionBox = section(extrasTab, "Auction House", "gavel")
+		toggle(auctionBox, "Auto Auction", "autoAuction", "Bids GEMS on gear that makes YOUR team stronger and collects what you win. Bids in the last seconds, stops at a fair price for the power it adds, and never goes over your max or the Keep Gems amount. Gems come back if someone outbids you. Also levels the Mythic+ gear your team wears to +5. Needs level 50")
+		choice(auctionBox, "Max Per Item", "The most gems one piece may cost. Under 250K rarely wins anything good, and Secret gear costs millions", CHOICES.AuctionMax.options, function()
+			return STATE.auctionMax
+		end, function(option)
+			STATE.auctionMax = option
+		end)
+		STATE.auctionInfo = info(auctionBox, "Auctions", "Off")
+
 		local crestBox = section(extrasTab, "Crests", "shield")
 		toggle(crestBox, "Auto Roll Crests", "autoCrest", "Spends crest tokens on your team (weakest crest first). A new crest only replaces the old one if it's a higher rarity")
 
@@ -5397,6 +5717,7 @@ local function installHub()
 			local okEggs, eggs = pcall(Pets.Eggs, d, "egg")
 			local okCount, petCount = pcall(Pets.Count, d)
 			local okCap, petCap = pcall(Pets.Cap, d)
+			setInfo(STATE.auctionInfo, STATE.auctionText())
 			setInfo(extrasInfo, table.concat({
 				string.format("Pets: %s eggs · %s/%s pets · hatched %d, fused %d", tostring(okEggs and eggs or "?"), tostring(okCount and petCount or "?"), tostring(okCap and petCap or "?"), pets.hatched, pets.fused),
 				(function()
@@ -5522,7 +5843,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.13.1"
+STATE.version = "1.14.0"
 
 if running() then
 	elevate()
@@ -5533,6 +5854,21 @@ if running() then
 end
 
 -- Summons, levels and the team.
+-- Auctions need a reaction every second, so they get their own loop.
+task.spawn(function()
+	elevate()
+	task.wait(6)
+	while running() do
+		local ok, err = pcall(STATE.stepAuction)
+		if not ok then
+			STATE.lastError = "auction: " .. tostring(err)
+			task.wait(10)
+		end
+		elevate()
+		task.wait(1.1)
+	end
+end)
+
 task.spawn(function()
 	elevate()
 	task.wait(2)
