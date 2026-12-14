@@ -49,6 +49,7 @@ local STATE = {
 	useStomp = true,
 	usePush = false,
 	holdCombo = true,
+	autoEquip = true,
 	autoWeave = false, -- not in the recommended set, the server can stop protecting weaves
 	runLow = true,
 	skipFriends = true,
@@ -122,6 +123,7 @@ local FLAG_KEYS = {
 	UseStomp = "useStomp",
 	UsePush = "usePush",
 	HoldCombo = "holdCombo",
+	AutoEquip = "autoEquip",
 	AutoWeave = "autoWeave",
 	RunLow = "runLow",
 	SkipFriends = "skipFriends",
@@ -948,6 +950,11 @@ do
 			FIGHT.goal, FIGHT.face = nil, nil
 			STATE.detail = "Knocked down"
 			return
+		end
+		-- Fists out whenever your hands are empty (after a respawn too). Another tool
+		-- in your hand, like the emojis, is left alone.
+		if STATE.autoEquip and hum.Health > 0 and not char:FindFirstChildOfClass("Tool") then
+			fist(char, hum)
 		end
 		-- Only with your fists out, so the emoji tool still works on the same button.
 		if holding() and char:FindFirstChild("Fist") then
@@ -2705,6 +2712,7 @@ local function installHub()
 	do
 		local helpBox = section(helpTab, "Helpers", "hand")
 		toggle(helpBox, "Hold To Fight", "holdCombo", "For controller and mouse. Hold or tap R2 (or left click) near somebody: it locks on and lands the best combo with slams, heavies and stomps. You move with the stick and weave with L2 (Space on a keyboard). Works with Auto Fight on too")
+		toggle(helpBox, "Auto Equip Fists", "autoEquip", "Takes your fists out whenever your hands are empty, also right after you respawn. Leaves the emojis alone while you use them")
 		toggle(helpBox, "Auto Weave", "autoWeave", "Weaves for you the moment somebody close swings at you, in Hold To Fight, Auto Fight or on your own. Careful: after a while the server can stop protecting your weaves until you change server. It tells you and pauses if that happens")
 		info(helpBox, "Hands free helpers", "You walk and aim, the hub presses the buttons. These work when Auto Fight is off.")
 		toggle(helpBox, "Auto Punch", "punchAssist", "Keeps the combo going on whoever is in front of you and in reach")
@@ -3047,7 +3055,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.0.0"
+STATE.version = "1.0.1"
 
 if running() then
 	elevate()
