@@ -4090,9 +4090,10 @@ local function boltedRacks(lot)
 	return list
 end
 
--- Plugged into its drop and linked to the network.
+-- Plugged into its drop and linked to the network. Desert servers each have their
+-- own fiber lead, so a rack out there needs no network lead.
 local function rackReady(rack)
-	return rack:GetAttribute("PduLive") == true and rack:GetAttribute("Uplinked") == true
+	return rack:GetAttribute("PduLive") == true and (rack:GetAttribute("Uplinked") == true or LocalPlayer:GetAttribute("SiteLive") == "Desert")
 end
 
 local function nodePlan(lot, room)
@@ -4484,6 +4485,30 @@ local function crateOf(lot, id)
 	return nil
 end
 
+-- Big orders come by truck in a container at the dock: nothing inside can be
+-- touched until it's opened. It drives off by itself once it's empty.
+function build.openContainers(lot)
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		if item:GetAttribute("PartId") == "Box_Container" and item:GetAttribute("Open") ~= true then
+			emptyHands(lot)
+			walkNear(item, 4)
+			invoke("PartIntent", "OpenBox", item:GetAttribute("Uid"))
+			if not STATE.settle(function()
+				return item.Parent == nil or item:GetAttribute("Open") == true
+			end, 1.5) and item.Parent and item:GetAttribute("Open") ~= true then
+				-- Too big to reach from its middle: go to what's inside it.
+				for _, load in ipairs(lot.Objects:GetChildren()) do
+					if load:GetAttribute("On") == item:GetAttribute("Uid") and item:GetAttribute("Open") ~= true then
+						walkNear(load, 3)
+						invoke("PartIntent", "OpenBox", item:GetAttribute("Uid"))
+						task.wait(0.6)
+					end
+				end
+			end
+		end
+	end
+end
+
 local function looseRack(lot)
 	for _, item in ipairs(lot.Objects:GetChildren()) do
 		if item:GetAttribute("Kind") == "Rack" and item:GetAttribute("Bolted") ~= true then
@@ -4525,7 +4550,8 @@ local function freeBay(lot, liquid)
 		end
 		-- No drop and no live overhead tap: this bay has nothing to power a rack.
 		if cools and (drop or (tap and tap:GetAttribute("Live") == true)) then
-		local busy = false
+		-- At the desert hall only the bay kept for you: the technicians have the rest.
+		local busy = build.hall ~= nil and build.hall.only ~= nil and build.hall.only ~= bay
 		for _, child in ipairs(drop and drop:GetDescendants() or {}) do
 			if child:IsA("Attachment") and child:GetAttribute("Plugged") ~= nil then
 				busy = true
@@ -4749,7 +4775,9 @@ local function setUpRack(lot, d, counter, kind)
 	local rack = looseRack(lot)
 	if not rack then
 		for _, item in ipairs(boltedRacks(lot)) do
-			if not rackReady(item) then
+			-- At the desert hall the technicians' racks are theirs.
+			local only = build.hall and build.hall.only
+			if not rackReady(item) and (not only or item:GetAttribute("Bay") == only) then
 				rack = item
 			end
 		end
@@ -4777,6 +4805,7 @@ local function setUpRack(lot, d, counter, kind)
 		end
 		if crate:GetAttribute("Kind") == "Box" then
 			counter.lastText = "Opening the rack crate"
+			build.openContainers(lot)
 			emptyHands(lot)
 			walkNear(crate, 4)
 			invoke("PartIntent", "OpenBox", crate:GetAttribute("Uid"))
@@ -4879,7 +4908,7 @@ local function setUpRack(lot, d, counter, kind)
 			return rack:GetAttribute("PduLive") == true
 		end, 1.5)
 	end
-	if rack:GetAttribute("Uplinked") ~= true then
+	if rack:GetAttribute("Uplinked") ~= true and not rackReady(rack) then
 		local host, port = uplinkTarget(lot, d, rack)
 		if not host then
 			return false, "No free network port for the rack (router and rack switches are full)"
@@ -5807,7 +5836,7 @@ do
 	liquid.hose, liquid.coolTap = hose, coolTap
 
 	-- A ready-built (or half-built) liquid node that isn't in a rack, or is but is off.
-	local function waitingNode(lot)
+	local function waitingNode(lot, id, rackUid)
 		-- On a pallet they're stacked: only the top one comes off.
 		local covered = {}
 		for _, item in ipairs(lot.Objects:GetChildren()) do
@@ -5819,9 +5848,11 @@ do
 		local best
 		for _, machine in ipairs(machines(lot)) do
 			local model = machine.model
-			if model:GetAttribute("PartId") == NODE and model:GetAttribute("Running") ~= true then
+			if model:GetAttribute("PartId") == (id or NODE) and model:GetAttribute("Running") ~= true then
 				if model:GetAttribute("Rail") ~= nil then
-					return model
+					if not rackUid or model:GetAttribute("On") == rackUid then
+						return model
+					end
 				elseif not covered[model:GetAttribute("Uid")] then
 					best = best or model
 				end
@@ -5830,11 +5861,11 @@ do
 		return best
 	end
 
-	local function builtBoxes(lot)
+	local function builtBoxes(lot, id, builtId)
 		local list = {}
 		for _, item in ipairs(lot.Objects:GetChildren()) do
 			local contains = item:GetAttribute("Contains")
-			if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") ~= true and (contains == BUILT or contains == NODE) then
+			if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") ~= true and (contains == (builtId or BUILT) or contains == (id or NODE)) then
 				table.insert(list, item)
 			end
 		end
@@ -5842,15 +5873,17 @@ do
 	end
 
 	-- Ready-built nodes land on the floor with no box. Counts those and any boxes.
-	local function arrived(lot)
-		local count = #builtBoxes(lot)
+	local function arrived(lot, id, builtId)
+		local count = #builtBoxes(lot, id, builtId)
 		for _, machine in ipairs(machines(lot)) do
-			if machine.model:GetAttribute("PartId") == NODE and machine.model:GetAttribute("Rail") == nil then
+			if machine.model:GetAttribute("PartId") == (id or NODE) and machine.model:GetAttribute("Rail") == nil then
 				count += 1
 			end
 		end
 		return count
 	end
+
+	liquid.waitingNode, liquid.builtBoxes, liquid.arrived = waitingNode, builtBoxes, arrived
 
 	local function orderNodes(lot, cash, siteLeft, want)
 		local each = nodeCost() * 1.3
@@ -6262,7 +6295,7 @@ end
 -- (which unlocks technicians), then rack orders for the technicians.
 build.hall = { waitUntil = 0, away = 0, laid = 0, ordered = 0, taken = {}, idleAt = nil }
 do
-	local hall = build.hall
+	local hall, liquid = build.hall, build.liquid
 	local RACK = "RackR4L"
 	local ROWS = { "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L" }
 
@@ -6726,15 +6759,191 @@ do
 		end
 		return count
 	end
-	-- Builds one next-gen server by hand, in the first rack.
+	-- Bays the technicians are still working on.
+	function hall.orderedBays(d)
+		local bays = {}
+		for _, order in pairs(type(d.Staff) == "table" and type(d.Staff.Orders) == "table" and d.Staff.Orders or {}) do
+			if type(order) == "table" and not (order.State == "Done" and order.Placed) then
+				bays[tostring(order.Bay)] = true
+			end
+		end
+		return bays
+	end
+	-- A rack of yours that isn't finished: no cord, no hose or free rails. Racks from
+	-- the technicians land full, but can take a moment to load in.
+	hall.odd, hall.own = {}, {}
+	function hall.halfRack(lot, d)
+		local ordered = hall.orderedBays(d)
+		for _, item in ipairs(boltedRacks(lot)) do
+			local uid, bay = item:GetAttribute("Uid"), tostring(item:GetAttribute("Bay"))
+			if item:GetAttribute("PartId") == RACK and not ordered[bay] and (not rackReady(item) or item:GetAttribute("CoolantLive") ~= true or freeRail(lot, item)) then
+				hall.odd[uid] = hall.odd[uid] or os.clock()
+				if hall.own[bay] or os.clock() - hall.odd[uid] > 20 then
+					return item
+				end
+			elseif uid then
+				hall.odd[uid] = nil
+			end
+		end
+		return nil
+	end
+	-- The bays you build in yourself: the last ones with power, coolant and fiber that
+	-- the technicians don't have. Keeps up to `many` of them for you.
+	function hall.myBays(lot, d, many)
+		local ordered, used = hall.orderedBays(d), {}
+		for _, rack in ipairs(boltedRacks(lot)) do
+			used[tostring(rack:GetAttribute("Bay"))] = true
+		end
+		local list = {}
+		for pass = 1, 2 do
+			for row = #ROWS, 1, -1 do
+				for number = 10, 1, -1 do
+					local bay = ROWS[row] .. number
+					-- The ones already kept for you first, then new ones.
+					if #list < many and (hall.own[bay] == true) == (pass == 1) and not used[bay] and not ordered[bay] and hall.live(lot, bay) and isLaid(lot, d, ROWS[row]) then
+						hall.own[bay], hall.taken[bay] = true, true
+						table.insert(list, bay)
+					end
+				end
+			end
+		end
+		return list
+	end
+	function hall.pickBay(lot, d)
+		return hall.myBays(lot, d, 1)[1]
+	end
+
+	-- Keeps the next rack, its ready-built servers and the leads coming while you work,
+	-- so you never stand about waiting for a delivery.
+	local READY = { GenA = "NodeGenABuilt", GenB = "NodeGenBBuilt" }
+	function hall.restock()
+		local d, lot = data(), myLot()
+		local kind, def = hall.kind, hall.kind and kinds()[hall.kind]
+		if not d or not lot or not def or me("SiteLive") ~= "Desert" or not lot:FindFirstChild("Building") then
+			return
+		end
+		local cash = tonumber(d.Economy and d.Economy.Cash) or 0
+		local half, rails = hall.halfRack(lot, d), 0
+		if half then
+			rails = 4
+			for _, item in ipairs(lot.Objects:GetChildren()) do
+				if item:GetAttribute("Rail") ~= nil and item:GetAttribute("On") == half:GetAttribute("Uid") then
+					rails -= 1
+				end
+			end
+		end
+		local spare = cash - num("StaffWage") * 10
+		local each = nodeCost(kind) * 1.3
+		local here = liquid.arrived(lot, def.Chassis, READY[kind]) + build.pending(READY[kind])
+		-- Two more racks after this one, when there are bays and the money for them.
+		local ahead = 0
+		if hall.more == true then
+			ahead = math.clamp(math.floor((spare - 200000) / each + here - rails) // 4, 0, 2)
+			ahead = #hall.myBays(lot, d, ahead)
+		end
+		local crates = build.pending(RACK)
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			local box = item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") ~= true and item:GetAttribute("Contains") == RACK
+			if box or item:GetAttribute("PartId") == RACK and item:GetAttribute("Kind") == "Rack" and item:GetAttribute("Bolted") ~= true then
+				crates += 1
+			end
+		end
+		if crates < ahead then
+			-- One at a time: two in one order come in a container at the dock.
+			buy(RACK)
+		end
+		local want = math.min(rails + ahead * 4 - here, math.floor(spare / each), 8)
+		if want > 0 and (want >= 4 or here == 0) then
+			local ok, why = buy(READY[kind], want)
+			if not ok then
+				build.lastText = "Couldn't buy ready-built servers: " .. tostring(why)
+			end
+		end
+		if ahead == 0 and rails == 0 then
+			return
+		end
+		local free = {}
+		for _, cable in ipairs(lot.Cables:GetChildren()) do
+			local a, b = cable:FindFirstChild("EndA"), cable:FindFirstChild("EndB")
+			local id = cable:GetAttribute("CableId")
+			if type(id) == "string" and a and b and a:GetAttribute("State") ~= "Plugged" and b:GetAttribute("State") ~= "Plugged" then
+				free[id] = (free[id] or 0) + 1
+			end
+		end
+		-- They come many to a box, which is one order instead of one each.
+		for id, amount in pairs({ PatchPower = 16, FiberLead = 16, RackCord = 4, CoolantHose = 4 }) do
+			local _, boxed = build.leadBox(lot, id)
+			if (free[id] or 0) + boxed + build.pending(id) < amount / 4 then
+				buy(id, amount)
+			end
+		end
+	end
+	function hall.keepStocked(kind)
+		hall.kind = kind
+		hall.stockTill = os.clock() + 60
+		if hall.stocking then
+			return
+		end
+		hall.stocking = true
+		task.spawn(function()
+			while running() and STATE.autoBuild == true and os.clock() < hall.stockTill do
+				local ok, err = pcall(hall.restock)
+				if not ok then
+					STATE.lastError = tostring(err)
+				end
+				task.wait(2)
+			end
+			hall.stocking = false
+		end)
+	end
+	-- Technicians are the slow part, so you build racks next to them.
+	function hall.extra(lot, d, cash)
+		local kind = genReady("GenB", d) and handBuilt("GenB", d) and "GenB" or handBuilt("GenA", d) and "GenA" or nil
+		if not kind then
+			return nil
+		end
+		if hall.halfRack(lot, d) then
+			return kind
+		end
+		-- A whole rack's worth, so one never stands half empty.
+		local wages = num("StaffWage") * 10
+		if hall.more == true and cash >= nodeCost(kind) * 1.3 * 4 + wages and hall.pickBay(lot, d) then
+			return kind
+		end
+		return nil
+	end
+	-- Builds one next-gen server by hand.
 	function hall.byHand(lot, d, cash, kind)
 		local def, parts = kinds()[kind], recipe(kind)
 		if not def or not parts then
 			return false, "the game has no " .. kind .. " server"
 		end
-		local rack
-		for _, item in ipairs(boltedRacks(lot)) do
-			if item:GetAttribute("PartId") == RACK and rackReady(item) and item:GetAttribute("CoolantLive") == true and freeRail(lot, item) then
+		local again = handBuilt(kind, d) and READY[kind] ~= nil
+		if again then
+			hall.keepStocked(kind)
+			build.openContainers(lot)
+			-- Empty pallets and boxes pile up where the van unloads, and then nothing
+			-- more can land.
+			local rubbish = 0
+			for _, item in ipairs(lot.Objects:GetChildren()) do
+				if item:GetAttribute("Kind") == "Box" and item:GetAttribute("Open") == true and (item:GetAttribute("Flat") == true or item:GetAttribute("Items") == 0) then
+					rubbish += 1
+				end
+			end
+			if rubbish >= 3 then
+				build.planText = "Now: clearing the empty pallets and boxes"
+				emptyHands(lot)
+				recycleBoxes(lot)
+			end
+		end
+		local rack = hall.halfRack(lot, d)
+		local half = rack
+		if rack and not (rackReady(rack) and rack:GetAttribute("CoolantLive") == true and freeRail(lot, rack)) then
+			rack = nil
+		end
+		local ordered = hall.orderedBays(d)
+		for _, item in ipairs(rack and {} or boltedRacks(lot)) do
+			if item:GetAttribute("PartId") == RACK and rackReady(item) and item:GetAttribute("CoolantLive") == true and freeRail(lot, item) and not ordered[tostring(item:GetAttribute("Bay"))] then
 				rack = rack or item
 			end
 		end
@@ -6747,14 +6956,40 @@ do
 					return build.liquid.hose(lot, item, tap)
 				end
 			end
-			build.planText = "Now: setting up the first desert rack"
-			local ok, why = setUpRack(lot, d, build, RACK)
+			local bay = again and (half and half:GetAttribute("Bay") or hall.pickBay(lot, d)) or nil
+			build.planText = bay and "Now: setting up a rack by hand in bay " .. bay or "Now: setting up the first desert rack"
+			if bay and not half and build.pending(RACK) > 0 then
+				waitFor(function()
+					return crateOf(lot, RACK) or looseRack(lot)
+				end, 90, build, "Waiting for the rack")
+			end
+			hall.only = bay
+			local fine, ok, why = pcall(setUpRack, lot, d, build, RACK)
+			hall.only = nil
+			if not fine then
+				return false, tostring(ok)
+			end
 			return ok, why or "waiting for the rack"
 		end
-		local node
-		for _, machine in ipairs(machines(lot)) do
-			if machine.model:GetAttribute("PartId") == def.Chassis and machine.model:GetAttribute("Running") ~= true then
-				node = node or machine.model
+		local uid = rack:GetAttribute("Uid")
+		local node = liquid.waitingNode(lot, def.Chassis, uid)
+		if not node and again then
+			-- Ready-built: no parts to fit, just rack it and plug it in.
+			build.planText = string.format("Now: filling rack %s by hand", tostring(rack:GetAttribute("Bay")))
+			waitFor(function()
+				return liquid.arrived(lot, def.Chassis, READY[kind]) > 0
+			end, 100, build, "Waiting for the ready-built servers")
+			node = liquid.waitingNode(lot, def.Chassis, uid)
+			local box = liquid.builtBoxes(lot, def.Chassis, READY[kind])[1]
+			if not node and box then
+				emptyHands(lot)
+				walkNear(box, 3)
+				invoke("PartIntent", "OpenBox", box:GetAttribute("Uid"))
+				task.wait(1)
+				node = liquid.waitingNode(lot, def.Chassis, uid)
+			end
+			if not node then
+				return false, "the ready-built servers didn't arrive yet"
 			end
 		end
 		local plan = { rack = rack, steps = {}, wanted = {}, nodeId = def.Chassis, building = node, fiber = true }
@@ -6781,6 +7016,10 @@ do
 		if done then
 			build.built += 1
 			build.lastText = (first and "First " or "Another ") .. tostring(def.NodeName) .. " running"
+			if not first and not freeRail(lot, rack) then
+				hall.handRacks = (hall.handRacks or 0) + 1
+				build.lastText = "Finished rack " .. tostring(rack:GetAttribute("Bay")) .. " by hand"
+			end
 			noteActivity(build.lastText)
 		end
 		return done, why
@@ -6810,6 +7049,7 @@ do
 		local tap, ctap = taps and taps:FindFirstChild("Tap" .. bay), ctaps and ctaps:FindFirstChild("CTap" .. bay)
 		return tap ~= nil and ctap ~= nil and tap:GetAttribute("Live") == true and ctap:GetAttribute("Live") == true
 	end
+	hall.live = bayLive
 	local function racked(lot)
 		local used = {}
 		for _, rack in ipairs(boltedRacks(lot)) do
@@ -6848,7 +7088,9 @@ do
 					want = want or (not crewDone(d, id) and id) or nil
 				end
 			end
-			if want and open > 4 then
+			-- Sooner when there's the cash to fill those bays as well.
+			local price = want and jobs[want] and tonumber(jobs[want].Price) or math.huge
+			if want and open > 4 and cash < price * 1.05 + (open + 2) * nodeCost(hall.kind or "GenA") * 1.3 * 4 then
 				return
 			end
 		end
@@ -7008,11 +7250,46 @@ do
 		for _, rack in ipairs(boltedRacks(lot)) do
 			hall.taken[tostring(rack:GetAttribute("Bay"))] = true
 		end
+		-- You put a rack in far faster than they do, so they only keep enough to stay
+		-- busy. Ones they haven't started are cancelled (all the money comes back) and
+		-- you build those. They get everything if building by hand keeps failing.
+		local most = tonumber(Core.Staff.MaxOrders) or 24
+		if handBuilt(kind, d) and READY[kind] and (hall.failed or 0) < 3 then
+			most = math.min(most, (tonumber(Core.Staff.MaxHired) or 4) + 2)
+			local waiting = {}
+			for _, order in pairs(type(d.Staff.Orders) == "table" and d.Staff.Orders or {}) do
+				if type(order) == "table" and order.State == "Waiting" and (tonumber(order.Work) or 0) == 0 and order.Id ~= nil then
+					table.insert(waiting, order)
+				end
+			end
+			table.sort(waiting, function(a, b)
+				return (tonumber(a.Id) or 0) > (tonumber(b.Id) or 0)
+			end)
+			local back = 0
+			for _, order in ipairs(waiting) do
+				if active <= most or not running() then
+					break
+				end
+				if not ask("Cancel", order.Id) then
+					break
+				end
+				active -= 1
+				back += 1
+				cash += tonumber(order.Price) or 0
+				hall.taken[tostring(order.Bay)] = nil
+				task.wait(0.3)
+			end
+			if back > 0 then
+				build.lastText = string.format("Took %d waiting racks off the technicians to build by hand", back)
+				noteActivity(build.lastText)
+			end
+		end
 		-- Enough for what you're training now: more than that earns nothing.
 		local gen = tonumber(d.Training and d.Training.Gen) or 0
 		local aim = genDef(gen + 1) or genDef(gen)
 		local goal = aim and tonumber(aim.DemandCap) or math.huge
 		local have = num("SiteCompute") + num("AwayCompute") + active * rackTF
+		hall.more = jam == 0 and have < goal
 		local short, placed = jam > 0, 0
 		for _, letter in ipairs(ROWS) do
 			for number = 1, 10 do
@@ -7021,7 +7298,7 @@ do
 				end
 				local bay = letter .. number
 				if def.Fiber ~= true or isLaid(lot, d, letter) then
-					if not hall.taken[bay] and bayLive(lot, bay) and placed < 8 and active < (tonumber(Core.Staff.MaxOrders) or 24) and have < goal and running() then
+					if not hall.taken[bay] and bayLive(lot, bay) and placed < 8 and active < most and have < goal and running() then
 						if cash < price + wage * 4 * 10 then
 							short = true
 						else
@@ -7146,6 +7423,8 @@ do
 		-- Row A's fiber, then the first server by hand, then the other rows.
 		local byHand = not handBuilt("GenA", d) and "GenA" or genReady("GenB", d) and not handBuilt("GenB", d) and "GenB" or nil
 		byHand = byHand or (hall.openRack(lot, "GenB") and "GenB") or (hall.openRack(lot, "GenA") and "GenA") or nil
+		-- Nothing else to do out here: build a rack alongside the technicians.
+		byHand = byHand or (#todo == 0 and me("StaffUnlocked") == true and hall.extra(lot, d, cash)) or nil
 		local ok, why
 		local place = freeBay(lot, true) ~= nil or #boltedRacks(lot) > 0
 		if todo[1] == "A" or (todo[1] and not (byHand and place)) then
@@ -7159,6 +7438,27 @@ do
 			build.planText = "Waiting for the game to unlock technicians"
 			return
 		else
+			-- Every row is wired and there's no bay left for you: spare leads and
+			-- empty boxes go.
+			if crewDone(d, "DesertLoop6") and (hall.kind or hall.more == false) and not hall.halfRack(lot, d) and #hall.myBays(lot, d, 1) == 0 then
+				local sold = false
+				for _, item in ipairs(lot.Objects:GetChildren()) do
+					if item:GetAttribute("PartId") == "Box_LeadBox" and item:GetAttribute("State") == "Loose" and running() then
+						emptyHands(lot)
+						walkNear(item, 4)
+						invoke("ShopIntent", "Sell", item:GetAttribute("Uid"))
+						STATE.settle(function()
+							return item.Parent == nil
+						end, 0.6)
+						sold = true
+					end
+				end
+				recycleBoxes(lot)
+				if sold then
+					hall.stockTill = 0
+					emptyHands(lot)
+				end
+			end
 			return
 		end
 		if ok == true then
@@ -10004,7 +10304,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.40"
+STATE.version = "1.3.41"
 
 if running() then
 	elevate()
