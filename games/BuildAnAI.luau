@@ -490,6 +490,79 @@ end
 -- compute only serves the model you have. The hub starts the next run as soon
 -- as the last one is done, and resumes a paused one.
 local train = { started = 0, nextAt = 0, lastText = "", shipped = 0 }
+-- The second a run starts decides which glitch it gets near the end (the game's own
+-- PickGlitch). A tripped breaker is one press at the panel, a loose cord has to be
+-- found, picked up and plugged back in, so runs start on a second that gives a breaker.
+-- About half of them do. Two in a row, so a slow connection doesn't matter. Nil when it
+-- makes no difference (the first runs always get a fixed one) or can't be worked out.
+function STATE.breakerSecond(training, gen)
+	if STATE.trainRules == nil then
+		STATE.trainRules = STATE.load(ReplicatedStorage.Shared.Core.Training) or false
+	end
+	local rules = STATE.trainRules
+	if not rules or type(rules.PickGlitch) ~= "function" then
+		return nil
+	end
+	local function breaker(second)
+		local ok, kind = pcall(rules.PickGlitch, { Run = { Gen = gen, StartedAt = second }, Seen = type(training.Seen) == "table" and training.Seen or {} }, 1)
+		return ok and kind == "PowerBlip"
+	end
+	local now = math.floor(Workspace:GetServerTimeNow())
+	for second = now + 1, now + 40 do
+		if breaker(second) and breaker(second + 1) then
+			return second
+		end
+	end
+	return nil
+end
+-- What happened in each run: which glitch came, how fast it was fixed, the grade. Shown
+-- on the status page and kept in a small file, so a missed A can be explained later.
+STATE.runLog = { lastText = "" }
+STATE.runLog.signal = LocalPlayer:GetAttributeChangedSignal("Glitch"):Connect(function()
+	local log = STATE.runLog
+	if not running() then
+		log.signal:Disconnect()
+		return
+	end
+	local kind = LocalPlayer:GetAttribute("Glitch")
+	if type(kind) == "string" and kind ~= "" then
+		log.kind, log.at, log.took = kind, os.clock(), nil
+	elseif log.at and not log.took then
+		log.took = os.clock() - log.at
+	end
+end)
+function STATE.watchRun()
+	local log = STATE.runLog
+	local d = data()
+	local t = d and d.Training
+	if type(t) ~= "table" or type(t.Run) ~= "table" then
+		return
+	end
+	local run = t.Run
+	if log.gen and (run.Active ~= true or run.StartedAt ~= log.startedAt) then
+		if t.Gen == log.gen then
+			local what = "no glitch came"
+			if log.kind then
+				local name = log.kind == "PowerBlip" and "breaker tripped" or log.kind == "LooseCord" and "cord came loose" or log.kind
+				what = name .. (log.took and string.format(", over in %.1f s", log.took) or "")
+			end
+			log.lastText = string.format("Gen %d: grade %s (%s)", log.gen, tostring(t.Grade), what)
+			noteActivity(log.lastText)
+			if typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function" then
+				pcall(function()
+					local path = CONFIG_PATH .. ".runs.txt"
+					local old = isfile(path) and readfile(path) or ""
+					writefile(path, string.sub(old, -4000) .. string.format("%s v%s %s fixed=%s shaky=%s trouble=%s glitches=%s startedAt=%s\n", os.date("!%Y-%m-%d %H:%M"), tostring(STATE.version), log.lastText, tostring(log.fixed), tostring(log.shaky), tostring(log.trouble), tostring(log.glitches), tostring(log.startedAt)))
+				end)
+			end
+		end
+		log.gen, log.kind, log.at, log.took = nil, nil, nil, nil
+	end
+	if run.Active == true then
+		log.gen, log.startedAt = run.Gen, run.StartedAt
+		log.fixed, log.shaky, log.trouble, log.glitches = run.Fixed, run.Shaky, run.Trouble, run.Glitches
+	end
+end
 -- The gameplay functions live in here so the script stays under the 200-local
 -- limit. Some executors refuse to run it at all once that limit is crossed.
 local function boot()
@@ -517,6 +590,14 @@ local function stepTrain()
 	if not def then
 		train.lastText = "Every generation is trained"
 		train.nextAt = os.clock() + 60
+		return
+	end
+	local second = STATE.breakerSecond(t, nextGen)
+	while second and running() and STATE.autoTrain == true and Workspace:GetServerTimeNow() < second + 0.4 do
+		train.lastText = string.format("Starting Gen %d in a moment, on a second that makes an A easy", nextGen)
+		task.wait()
+	end
+	if STATE.autoTrain ~= true or not running() then
 		return
 	end
 	train.nextAt = os.clock() + 15
@@ -664,7 +745,8 @@ local function fixBreakers()
 		if on == false and os.clock() >= (glitch.flipAt[i] or 0) then
 			local watts = tonumber(panel:GetAttribute("Breaker" .. i .. "Watts")) or 0
 			local capacity = tonumber(panel:GetAttribute("Breaker" .. i .. "Capacity")) or math.huge
-			glitch.flipAt[i] = os.clock() + 20
+			-- 25 s is all you get for the better grade: retry sooner while it counts.
+			glitch.flipAt[i] = os.clock() + (LocalPlayer:GetAttribute("Glitch") == "PowerBlip" and 3 or 20)
 			if watts <= capacity then
 				-- The switch only works when you're at the panel.
 				if STATE.goToPanel then
@@ -10975,6 +11057,9 @@ local function installHub()
 		if train.lastText ~= "" then
 			rows[#rows + 1] = train.lastText
 		end
+		if STATE.runLog.lastText ~= "" then
+			rows[#rows + 1] = "Last run: " .. STATE.runLog.lastText
+		end
 		if glitch.lastText ~= "" then
 			rows[#rows + 1] = "Glitches: " .. glitch.lastText
 		end
@@ -11126,7 +11211,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.47"
+STATE.version = "1.3.48"
 
 if running() then
 	elevate()
@@ -11143,7 +11228,7 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
-		for _, step in ipairs({ stepGlitches, STATE.stepPrize, stepTrain, stepDaily, stepCodes }) do
+		for _, step in ipairs({ stepGlitches, STATE.watchRun, STATE.stepPrize, stepTrain, stepDaily, stepCodes }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
