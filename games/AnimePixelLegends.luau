@@ -75,6 +75,9 @@ local STATE = {
 	autoRamen = true,
 	autoTavern = true,
 	autoGuild = true,
+	autoGuildBoss = true,
+	autoGuildBags = true,
+	autoGuildShop = true,
 	autoGear = true,
 	autoCraft = true,
 	autoWorldBoss = true,
@@ -168,6 +171,9 @@ local FLAG_KEYS = {
 	AutoRamen = "autoRamen",
 	AutoTavern = "autoTavern",
 	AutoGuild = "autoGuild",
+	AutoGuildBoss = "autoGuildBoss",
+	AutoGuildBags = "autoGuildBags",
+	AutoGuildShop = "autoGuildShop",
 	AutoGear = "autoGear",
 	AutoCraft = "autoCraft",
 	AutoWorldBoss = "autoWorldBoss",
@@ -1338,6 +1344,7 @@ STATE.runTeamPower = function(d)
 	end
 	return runPowerCache.value
 end
+STATE.strongestTeam = bestTeam
 STATE.prepareRunTeam = function()
 	local d = data()
 	if not d or STATE.autoTeam ~= true or STATE.teamStyle == "Max Power" then
@@ -1725,6 +1732,20 @@ local function onBattleEvent(name, payload)
 		end
 		modes.nextAt = os.clock() + 4
 		noteActivity(modes.lastText)
+	elseif name == "gbossend" and payload.world ~= true and payload.dummy ~= true then
+		if modes.busy == "Guild Boss" then
+			modes.busy = nil
+		end
+		modes.lastEndAt = os.clock()
+		modes.gbLast = tonumber(payload.damage) or 0
+		modes.gbTeam = table.clone((data() or {}).team or {})
+		modes.lastText = string.format("Guild Boss: %s damage, %s HP left%s", shortNumber(modes.gbLast), shortNumber(tonumber(payload.left) or 0), payload.fell and " (it fell!)" or "")
+		modes.gbText = modes.lastText
+		modes.gbNextAt = os.clock() + 8
+		modes.nextAt = os.clock() + 5
+		noteActivity(modes.lastText)
+		-- Close the results screen so waves and runs carry on.
+		task.delay(3, invoke, "Guild", "bossquit")
 	elseif name == "secret" and payload.op == "offer" then
 		-- A Secret Boss shows up now and then during waves or story: gems,
 		-- scrolls and a shot at Mythic+ gear. Losing sends the waves back to the
@@ -2263,8 +2284,85 @@ local function tryWorldBoss()
 	return false
 end
 
+-- Guild boss: 3 free fights a day, 60 seconds each, the whole guild shares its
+-- HP. It has tiers (Normal, Hard, Nightmare) and each one that falls pays its
+-- own loot, so one fight is kept for every tier still to come; leftovers are
+-- used in the last 2 hours of its day. Damage is all that counts, so it goes
+-- in with the strongest team.
+modes.gbFights = 0
+modes.gbNextAt = 0
+modes.gbText = ""
+local function tryGuildBoss(d)
+	if STATE.autoGuildBoss ~= true or os.clock() < modes.gbNextAt then
+		return false
+	end
+	modes.gbNextAt = os.clock() + 120
+	if (d.guild or "") == "" then
+		modes.gbText = "Guild Boss: join a guild first"
+		modes.gbNextAt = os.clock() + 600
+		return false
+	end
+	local view = invoke("Guild", "view")
+	local boss = type(view) == "table" and view.ok and type(view.guild) == "table" and view.guild.boss
+	if type(boss) ~= "table" then
+		return false
+	end
+	local tries, tier, tiers = tonumber(boss.tries) or 0, tonumber(boss.tier) or 1, tonumber(boss.tiers) or 1
+	if boss.claim == true then
+		local reply = invoke("Guild", "bossclaim")
+		if type(reply) == "table" and reply.ok then
+			local got = type(reply.msg) == "table" and reply.msg or {}
+			noteActivity(string.format("Guild boss loot: +%s gems, +%s ore", shortNumber(tonumber(got.gems) or 0), shortNumber(tonumber(got.ore) or 0)))
+			STATE.guildState.nextAt = 0
+		end
+	end
+	local left = tonumber(boss.left) or 0
+	local resetText = string.format("new one in %dh %02dm", left // 3600, left % 3600 // 60)
+	if boss.dead == true then
+		modes.gbText = "Guild Boss: every tier beaten today, " .. resetText
+		modes.gbNextAt = os.clock() + 600
+		return false
+	end
+	if tries <= 0 then
+		modes.gbText = "Guild Boss: all fights used, " .. resetText
+		modes.gbNextAt = os.clock() + 600
+		return false
+	end
+	if tries <= tiers - tier and left > 7200 then
+		modes.gbText = string.format("Guild Boss: keeping %d fight%s for the next tier%s", tries, tries == 1 and "" or "s", tries == 1 and "" or "s")
+		modes.gbNextAt = os.clock() + 300
+		return false
+	end
+	closeStoryResults()
+	if STATE.autoTeam == true and type(STATE.strongestTeam) == "function" then
+		local ok, pick = pcall(STATE.strongestTeam, d)
+		if ok and type(pick) == "table" and #pick > 0 and fire("SetTeam", pick) then
+			d.team = table.clone(pick)
+			task.wait(0.6)
+			if STATE.equipBestGear then
+				pcall(STATE.equipBestGear)
+			end
+		end
+	end
+	local reply = invoke("Guild", "bossstart")
+	if type(reply) == "table" and reply.ok then
+		modes.busy, modes.since = "Guild Boss", os.clock()
+		modes.gbFights += 1
+		modes.gbText = "Guild Boss: fighting " .. tostring(boss.name or "it")
+		noteActivity("Fighting the guild boss (" .. tries .. " fight" .. (tries == 1 and "" or "s") .. " left)")
+		return true
+	end
+	if handleBusyRefusal(reply) then
+		modes.gbNextAt = os.clock() + 10
+		return true
+	end
+	modes.gbText = "Guild Boss: " .. replyText(reply)
+	modes.gbNextAt = os.clock() + 300
+	return false
+end
+
 local function stepModes()
-	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true and STATE.autoElemRush ~= true then
+	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true and STATE.autoElemRush ~= true and STATE.autoGuildBoss ~= true then
 		return
 	end
 	if modes.busy then
@@ -2296,7 +2394,7 @@ local function stepModes()
 			return
 		end
 		modes.idleChecks = 0
-		local limit = modes.busy == "World Boss" and 320 or (running and 1500 or 480)
+		local limit = modes.busy == "World Boss" and 320 or modes.busy == "Guild Boss" and 120 or (running and 1500 or 480)
 		if age > limit then
 			modes.busy = nil
 		end
@@ -2312,7 +2410,7 @@ local function stepModes()
 	end
 	-- World Boss while it's up, then Boss Rush (once an hour), then raids and
 	-- story take turns (raids that always win would otherwise starve story).
-	if tryWorldBoss() or tryRush(d) or tryElemRush(d) then
+	if tryWorldBoss() or tryGuildBoss(d) or tryRush(d) or tryElemRush(d) then
 		return
 	end
 	-- A turn only counts once a run really started: a start refused while the
@@ -2782,30 +2880,155 @@ end
 
 -- Guild ---------------------------------------------------------------------------
 
-local guild = { nextAt = 0, lastText = "" }
+local guild = { nextAt = 0, lastText = "", bagText = "", shopText = "", bags = 0, bought = 0 }
 STATE.guildState = guild
+
+-- Quests (weekly) and milestones pay gems only once you press their button.
+local function claimGuildGoals(info)
+	local function claimList(list, action, label)
+		for _, goal in pairs(type(list) == "table" and list or {}) do
+			if type(goal) == "table" and goal.got ~= true and (tonumber(goal.have) or 0) >= (tonumber(goal.goal) or math.huge) then
+				local reply = invoke("Guild", action, goal.id)
+				if type(reply) == "table" and reply.ok then
+					noteActivity(string.format("Claimed a guild %s (+%s gems)", label, shortNumber(tonumber(reply.msg) or 0)))
+				end
+				task.wait(0.4)
+			end
+		end
+	end
+	claimList(type(info.quests) == "table" and info.quests.list, "quest", "quest")
+	claimList(info.milestones, "milestone", "milestone")
+end
+
+-- Guild loot bags (boss, chest, shop) hold Legendary to Secret gear. Opened
+-- while the gear bag has room, so nothing gets lost.
+local function openGuildBags(d)
+	if STATE.autoGuildBags ~= true then
+		return
+	end
+	local field = Pets and type(Pets.LootBag) == "table" and Pets.LootBag.field or "lootBags"
+	local opened = 0
+	local room = (tonumber(Meta.GearCap) or 100) - (STATE.gearCount and STATE.gearCount() or 0) - 5
+	local bags = math.floor(tonumber(d[field]) or 0)
+	while opened < bags and opened < room and opened < 10 and running() do
+		local reply = invoke("Guild", "openbag")
+		if type(reply) ~= "table" or not reply.ok then
+			break
+		end
+		opened += 1
+		guild.bags += 1
+		local got = type(reply.msg) == "table" and reply.msg or {}
+		if got.unit then
+			notify("8-star hero from a guild bag!", heroName(got.unit, d))
+			noteActivity("Guild bag: " .. heroName(got.unit, d) .. "!")
+		elseif type(got.item) == "table" then
+			local okName, name = pcall(Meta.GearName, got.item)
+			local rarity = type(Meta.GearRarities) == "table" and Meta.GearRarities[got.item.r]
+			local text = tostring(okName and name or "gear") .. (rarity and (" (" .. tostring(rarity.name) .. ")") or "")
+			guild.bagText = text
+			noteActivity("Guild bag: " .. text)
+			if (tonumber(got.item.r) or 0) >= 5 then
+				notify("Guild bag", text)
+			end
+		end
+		task.wait(0.6)
+	end
+end
+
+-- Guild token shop: buys from the top of this list down and saves up for the
+-- next one. In the last day before the weekly restock it stops saving and
+-- buys whatever it can still afford, because unsold stock doesn't carry over.
+-- Elemental Keys only once Element Rush is beatable.
+local GUILD_SHOP_ORDER = { "mtoken", "bag", "crest", "egg", "ore", "scroll" }
+local function guildShop(d)
+	if STATE.autoGuildShop ~= true then
+		return
+	end
+	local TokenShop = gameModule(Shared, "TokenShop")
+	local Guild = gameModule(Shared, "Guild")
+	if not (TokenShop and Guild and Tavern) then
+		return
+	end
+	local okNow, now = pcall(Tavern.Now)
+	if not okNow then
+		return
+	end
+	local okWeek, week = pcall(function()
+		return Guild.Week(Meta.Day(now))
+	end)
+	local okLeft, weekLeft = pcall(Guild.WeekLeft, now)
+	if not okWeek or not okLeft then
+		return
+	end
+	local order = table.clone(GUILD_SHOP_ORDER)
+	if string.sub(modes.erText or "", 1, 19) == "Element Rush: ready" or (modes.erWins or 0) > 0 then
+		table.insert(order, 1, "ekey")
+	end
+	guild.shopText = "everything bought this week"
+	local tries = 0
+	for _, id in ipairs(order) do
+		while running() and tries < 30 do
+			tries += 1
+			d = data() or d
+			local item = TokenShop.Item("guild", id)
+			local okStock, stock = pcall(TokenShop.Left, d, "guild", id, week, d.day)
+			if not item or not okStock or (tonumber(stock) or 0) <= 0 then
+				break
+			end
+			local coins = tonumber(TokenShop.Coins(d, "guild")) or 0
+			if coins < item.price then
+				guild.shopText = string.format("%d/%d tokens for %s", coins, item.price, string.lower(tostring(item.name)))
+				if weekLeft > 86400 then
+					return
+				end
+				break
+			end
+			local reply = invoke("TokenShop", "buy", "guild", id)
+			if type(reply) ~= "table" or not reply.ok then
+				guild.shopText = "shop refused: " .. replyText(reply)
+				return
+			end
+			guild.bought += 1
+			noteActivity("Guild shop: bought " .. string.lower(tostring(item.name)))
+			task.wait(0.8)
+		end
+	end
+end
+
 local function stepGuild()
-	if STATE.autoGuild ~= true or os.clock() < guild.nextAt then
+	if (STATE.autoGuild ~= true and STATE.autoGuildBags ~= true and STATE.autoGuildShop ~= true) or os.clock() < guild.nextAt then
 		return
 	end
 	guild.nextAt = os.clock() + 600
 	local d = data()
-	if not d or (d.guild or "") == "" then
-		guild.lastText = "Not in a guild"
+	if not d then
 		return
 	end
-	local checkin = invoke("Guild", "checkin")
-	if type(checkin) == "table" and checkin.ok then
-		noteActivity("Guild daily check-in done")
+	if (d.guild or "") == "" then
+		guild.lastText = "Not in a guild"
+		openGuildBags(d)
+		return
 	end
-	local claim = invoke("Guild", "claim")
-	if type(claim) == "table" and claim.ok then
-		noteActivity("Claimed guild rewards")
+	if STATE.autoGuild == true then
+		local checkin = invoke("Guild", "checkin")
+		if type(checkin) == "table" and checkin.ok then
+			noteActivity("Guild daily check-in done")
+		end
+		local claim = invoke("Guild", "claim")
+		if type(claim) == "table" and claim.ok then
+			noteActivity("Opened the guild chest")
+		end
+		local boss = invoke("Guild", "bossclaim")
+		if type(boss) == "table" and boss.ok then
+			noteActivity("Claimed guild boss rewards")
+		end
+		local view = invoke("Guild", "view")
+		if type(view) == "table" and view.ok and type(view.guild) == "table" then
+			claimGuildGoals(view.guild)
+		end
 	end
-	local boss = invoke("Guild", "bossclaim")
-	if type(boss) == "table" and boss.ok then
-		noteActivity("Claimed guild boss rewards")
-	end
+	guildShop(d)
+	openGuildBags(data() or d)
 	guild.lastText = "Checked the guild " .. os.date("%H:%M")
 end
 
@@ -4672,7 +4895,7 @@ local function installHub()
 			Icon = "sparkles",
 			Callback = function()
 				elevate()
-				confirm("Use the recommended settings?", "Turns on every feature: best team (tank + healer), scrolls, grade ups, awakening, training your next best hero, free + gem summons (keeps " .. tostring(STATE.keepGems) .. " gems), max speed, auto claim, story, raids, boss rush, pets, crests, ramen, tavern and guild. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on every feature: best team (tank + healer), scrolls, grade ups, awakening, training your next best hero, free + gem summons (keeps " .. tostring(STATE.keepGems) .. " gems), max speed, auto claim, story, raids, boss rush, pets, crests, ramen, tavern, guild boss and guild shop. Your look settings stay as they are.", function()
 					for key, value in pairs(STATE.recommended or {}) do
 						STATE[key] = value
 					end
@@ -4783,6 +5006,9 @@ local function installHub()
 		local wbBox = section(modesTab, "World Boss", "crown")
 		toggle(wbBox, "Auto World Boss", "autoWorldBoss", "Joins the World Boss fight every time it shows up (every 6 hours, for an hour). Your loot bags depend on your damage and Auto Claim opens them")
 
+		local guildBossBox = section(modesTab, "Guild Boss", "swords")
+		toggle(guildBossBox, "Auto Guild Boss", "autoGuildBoss", "Uses your 3 free guild boss fights every day with your strongest team (60 seconds each) and claims the loot when it falls: gems, ore, crests, eggs and a guild loot bag. Keeps a fight for each harder tier so you get a hit on all of them. Never buys extra tries")
+
 		local secretBox = section(modesTab, "Secret Boss", "star")
 		toggle(secretBox, "Auto Secret Boss", "autoSecretBoss", "When the rare Secret Boss shows up, fights him if your team has 1.2x his power target (gems, scrolls, a shot at Mythic+ gear), otherwise skips him. Losing would send your waves back to the start, so it plays safe")
 
@@ -4815,7 +5041,9 @@ local function installHub()
 
 		local tavernBox = section(extrasTab, "Tavern & Guild", "beer")
 		toggle(tavernBox, "Auto Tavern Quests", "autoTavern", "Sends heroes that aren't in your team on tavern quests and collects them. The game only allows this in a guild")
-		toggle(tavernBox, "Auto Guild Check-in", "autoGuild", "Daily guild check-in plus guild and guild boss rewards (only when you're in a guild)")
+		toggle(tavernBox, "Auto Guild Check-in", "autoGuild", "Daily guild check-in, guild chest, guild boss loot, weekly guild quests and guild milestones (only when you're in a guild)")
+		toggle(tavernBox, "Auto Open Guild Bags", "autoGuildBags", "Opens guild loot bags while your gear bag has room (Legendary and Mythic guild gear, with a tiny shot at Secret gear or an 8-star hero)")
+		toggle(tavernBox, "Auto Guild Shop", "autoGuildShop", "Spends GUILD TOKENS in the guild shop, best thing first: Mythic Token, loot bag, crest tokens, pet eggs, ore, XP scrolls. Saves up for the next one, then spends what's left on the last day before the weekly restock. Never uses gems or Robux")
 
 		extrasInfo = info(extrasTab, "Extras", "Loading...")
 	end
@@ -5110,6 +5338,7 @@ local function installHub()
 					and string.format("Boss Rush: team needs %s power (has %s)", shortNumber(STATE.rushRec()), shortNumber(power))
 					or ("Boss Rush: ready once an hour" .. wait(modes.rushPauseUntil)),
 				STATE.autoElemRush == true and (STATE.elemRushText and STATE.elemRushText() ~= "" and STATE.elemRushText() or "Element Rush: checking...") or "Element Rush: off",
+				STATE.autoGuildBoss == true and (modes.gbText ~= "" and modes.gbText or "Guild Boss: checking...") or "Guild Boss: off",
 				"World Boss: " .. tostring(modes.wbText or "checking...") .. " · joined " .. tostring(modes.wbFights or 0) .. "x",
 				string.format("Won %d stories (%d lost) · %d star replays · %d raids (%d lost) · %d boss rushes · %d element bosses (%d lost) · %d secret bosses · +%s gems", modes.stories, modes.storyLosses, modes.starReplays or 0, modes.raids, modes.raidLosses, modes.rushes, modes.erWins or 0, modes.erLosses or 0, modes.secrets or 0, shortNumber(modes.gems)),
 			}
@@ -5140,7 +5369,9 @@ local function installHub()
 				string.format("Crests: %s tokens · %d/%d team heroes have one · rolled %d, upgraded %d", shortNumber(d.crestTokens or 0), crestsDone, #(d.team or {}), crest.rolls, crest.upgrades),
 				mealId and string.format("Ramen: %s for %d:%02d more · ate %d", mealName(mealId), mealLeftSec // 60, mealLeftSec % 60, ramen.eaten) or ("Ramen: no meal buff · ate " .. ramen.eaten),
 				"Tavern: " .. ((d.guild or "") == "" and "join a guild to use the tavern board" or (tavern.lastText ~= "" and tavern.lastText or ("sent " .. tavern.sent .. ", collected " .. tavern.collected))),
-				"Guild: " .. ((d.guild or "") == "" and "not in a guild" or (guild.lastText ~= "" and guild.lastText or "waiting")),
+				"Guild: " .. ((d.guild or "") == "" and "not in a guild" or (guild.lastText ~= "" and guild.lastText or "waiting"))
+					.. (STATE.autoGuildBags == true and guild.bags > 0 and string.format(" · opened %d bags", guild.bags) or "")
+					.. (STATE.autoGuildShop == true and guild.shopText ~= "" and (d.guild or "") ~= "" and (" · shop: " .. guild.shopText) or ""),
 			}, "\n"))
 		end
 		local okSpeed, maxSpeed = pcall(Defs.MaxSpeed, d)
@@ -5251,7 +5482,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.12.0"
+STATE.version = "1.13.0"
 
 if running() then
 	elevate()
