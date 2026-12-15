@@ -2236,12 +2236,24 @@ local function tryRaid(d)
 		if handleBusyRefusal(reply) then
 			return true
 		end
-		modes.raidPauseUntil = os.clock() + 300
-		noteActivity("Raid refused: " .. replyText(reply))
+		-- "The next raid can start in 2s" is a short cooldown, not a reason to
+		-- stop raiding for 5 minutes.
+		local soon = tonumber(string.match(string.lower(replyText(reply)), "in (%d+)%s*s"))
+		modes.raidPauseUntil = os.clock() + (soon and soon <= 60 and soon + 1 or 300)
+		if not (soon and soon <= 60) then
+			noteActivity("Raid refused: " .. replyText(reply))
+		end
 		return false
 	end
 	task.wait(0.4)
 	local started = invoke("Raid", "start")
+	local soon = type(started) == "table" and not started.ok and tonumber(string.match(string.lower(replyText(started)), "in (%d+)%s*s"))
+	if soon and soon <= 15 then
+		-- Raid cooldown of a few seconds: wait it out and start the same raid.
+		task.wait(soon + 0.5)
+		started = invoke("Raid", "start")
+		soon = type(started) == "table" and not started.ok and tonumber(string.match(string.lower(replyText(started)), "in (%d+)%s*s"))
+	end
 	if type(started) == "table" and started.ok then
 		local def = Raid.Bosses and Raid.Bosses[boss]
 		modes.busy, modes.since = "Raid", os.clock()
@@ -2252,8 +2264,10 @@ local function tryRaid(d)
 		return true
 	end
 	invoke("Raid", "leave")
-	modes.raidPauseUntil = os.clock() + 300
-	noteActivity("Raid start refused: " .. replyText(started))
+	modes.raidPauseUntil = os.clock() + (soon and soon <= 60 and soon + 1 or 300)
+	if not (soon and soon <= 60) then
+		noteActivity("Raid start refused: " .. replyText(started))
+	end
 	return false
 end
 
@@ -3993,6 +4007,7 @@ do
 		name = okName and tostring(name) or "gear"
 		local fails, blind, myBid, onTop, lastLook = 0, 0, nil, false, -math.huge
 		local fresh = data()
+		local startGems = fresh and tonumber(fresh.gems) or 0
 		if fresh then
 			-- The team or its gear may have changed since the scan.
 			item.gain, item.upgrade = worth(fresh, item.g)
@@ -4050,6 +4065,13 @@ do
 				end
 				local price = Auction.NextBid({ cur = live.cur, sp = live.sp })
 				local limit = d and limitFor(d, item.gain, item.upgrade) or 0
+				local have = d and tonumber(d.gems) or 0
+				if d and myBid and have < startGems - myBid * 0.5 then
+					-- Outbid, but the game hasn't handed the held gems back yet:
+					-- they're still ours. Count them, and if the bid is refused for
+					-- now, the loop tries again once they land.
+					limit = limitFor(setmetatable({ gems = have + myBid }, { __index = d }), item.gain, item.upgrade)
+				end
 				if tonumber(live.cur) and price <= limit * 0.4 then
 					-- Far from the limit: jump 30% so a bidding war over a cheap
 					-- piece doesn't hold up the next auctions.
@@ -6376,7 +6398,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.16.2"
+STATE.version = "1.16.3"
 
 if running() then
 	elevate()
