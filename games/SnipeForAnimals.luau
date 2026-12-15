@@ -2997,9 +2997,29 @@ do
 			end)
 			focus, ideal = list[1], 0
 		end
+		-- Boxed in (3+ close, or low HP with any close): stop lining up shots and
+		-- just get out through the widest gap.
+		local close, hp = 0, tonumber(attr("GunGameHP")) or 100
+		for _, other in ipairs(list) do
+			if not other.shut and flat(here, other.pos) < 16 then
+				close += 1
+			end
+		end
+		local crowded = not gg.waking and (close >= 3 or (hp < 40 and close >= 1))
+		gg.crowded = crowded
+		local function gap(spot)
+			local nearest = math.huge
+			for _, other in ipairs(list) do
+				if not other.shut then
+					local ahead = other.pos + Vector3.new(other.vel.X, 0, other.vel.Z) * 0.5
+					nearest = math.min(nearest, flat(spot, ahead))
+				end
+			end
+			return math.min(nearest, 30)
+		end
 		local function engage(spot)
-			if not focus then
-				return 0
+			if not focus or crowded then
+				return crowded and -gap(spot) * 0.6 or 0
 			end
 			local off = math.abs(flat(spot, focus.pos) - ideal)
 			local blocked = Workspace:Raycast(spot + Vector3.yAxis * 1.5, focus.pos - spot - Vector3.yAxis * 1.5, sight) ~= nil
@@ -3012,7 +3032,7 @@ do
 			local hit = Workspace:Raycast(here - Vector3.yAxis, dir * 16, sight)
 			local room = hit and hit.Distance or 16
 			if room > 5 then
-				local step = math.min(room - 3, 12)
+				local step = math.min(room - 3, crowded and 14 or 12)
 				local spot = here + dir * step
 				local score = danger(spot, list, floor) * 0.65 + danger(here + dir * step * 0.5, list, floor) * 0.35 + engage(spot)
 				score += (16 - room) * 0.35 - dir:Dot(gg.lastDir) * 1.2
@@ -3059,10 +3079,13 @@ do
 			gg.throws[#gg.throws + 1] = { pos = pos, land = os.clock() + flight, radius = type(radius) == "number" and radius or 4 }
 		end
 	end)
-	listen("GunGameOver", function(kind, wave, kills, respawns)
+	listen("GunGameOver", function(kind, wave, kills, respawns, _, paid)
 		if kind == "down" then
 			gg.respawns = respawns == true
 			gg.downAt = os.clock()
+			if tonumber(paid) then
+				gg.paid = tonumber(paid)
+			end
 		end
 	end)
 
@@ -3132,14 +3155,21 @@ do
 				if inside() and not gg.was then
 					gg.was = true
 					gg.canes, gg.kills, gg.wave = canes(), 0, 0
+					gg.earned, gg.paid = 0, nil
 				end
+				-- Count only canes coming in, so Pass buys mid-run don't hide them.
+				local nowCanes = canes()
+				if inside() and nowCanes > (gg.canes or nowCanes) then
+					gg.earned = (gg.earned or 0) + nowCanes - gg.canes
+				end
+				gg.canes = nowCanes
 				if inside() then
 					gg.kills = math.max(gg.kills or 0, tonumber(attr("GunGameKills")) or 0)
 					gg.wave = math.max(gg.wave or 0, tonumber(runInfo("Wave")) or 0)
 				elseif gg.was then
 					gg.was = false
 					if STATE.gunGame == true then
-						local won = canes() - (gg.canes or canes())
+						local won = math.max(gg.paid or 0, gg.earned or 0)
 						notify("Gun Game finished", string.format("Wave %d  ·  %d kills  ·  +%s Candy Canes", gg.wave or 0, gg.kills or 0, shortNumber(math.max(won, 0))))
 					end
 				end
@@ -3239,7 +3269,7 @@ do
 	end
 	STATE.gunGameText = function()
 		if inside() then
-			local won = canes() - (gg.canes or canes())
+			local won = gg.earned or 0
 			return string.format("Wave %d  ·  %d enemies left  ·  %d kills\n%d HP  ·  +%s Candy Canes this run", tonumber(runInfo("Wave")) or 0, tonumber(runInfo("Left")) or 0, tonumber(attr("GunGameKills")) or 0, math.ceil(tonumber(attr("GunGameHP")) or 0), shortNumber(math.max(won, 0)))
 		end
 		local open, untilAt = portal()
@@ -5167,7 +5197,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.9.1"
+STATE.version = "1.9.2"
 
 if running() then
 	elevate()
