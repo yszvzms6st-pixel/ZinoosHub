@@ -2344,7 +2344,7 @@ function nearestMoth()
 end
 local FROST_COST = { 1000, 2000, 5000 }
 local FROST_TRACK = { 1, 3, 5, 10, 20, 30 }
-local frost = { rollAt = 0, moths = 0 }
+local frost = { rollAt = 0, moths = 0, skip = {} }
 do
 	local caught = Remotes:FindFirstChild("FrostFlyerCaught")
 	if caught then
@@ -2363,12 +2363,45 @@ local function frostAfford()
 	end
 	return step
 end
+-- The machine only takes animals you caught (not Boost ones from passes or
+-- eggs) whose mutation has a chance. Pick the one that gains the most on
+-- average: chance x (Frost cash - cash now).
+local frostMods = {}
+local function frostModule(name, path)
+	if frostMods[name] == nil then
+		local ok, mod = pcall(function()
+			local node = Shared
+			for _, part in ipairs(path) do
+				node = node:FindFirstChild(part)
+			end
+			return require(node)
+		end)
+		frostMods[name] = ok and type(mod) == "table" and mod or false
+	end
+	return frostMods[name] or nil
+end
 local function frostPet()
-	local best = nil
+	local config = frostModule("config", { "Events", "FrostWeather", "Config" })
+	local pets = frostModule("pets", { "Pets" })
+	local best, bestGain = nil, -math.huge
 	for _, pet in ipairs(STATE.petList and STATE.petList() or {}) do
-		if type(pet) == "table" and pet.Id and pet.Mutation ~= "Frost" then
-			if not best or (tonumber(pet.Cash) or 0) > (tonumber(best.Cash) or 0) then
-				best = pet
+		if type(pet) == "table" and pet.Id and not pet.Boost and pet.Mutation ~= "Frost" and (frost.skip[pet.Id] or 0) < os.clock() then
+			local cash = tonumber(pet.Cash) or 0
+			local chance, gain = 1, cash
+			if config and type(config.chance) == "function" then
+				local ok, value = pcall(config.chance, pet.Animal, pet.Mutation)
+				chance = ok and tonumber(value) or 0
+			end
+			if chance > 0 then
+				if pets and type(pets.cash) == "function" then
+					local ok, frostCash = pcall(pets.cash, { animal = pet.Animal, scale = pet.Scale, mutation = "Frost" })
+					if ok and tonumber(frostCash) then
+						gain = chance * (tonumber(frostCash) - cash)
+					end
+				end
+				if gain > 0 and gain > bestGain then
+					best, bestGain = pet, gain
+				end
 			end
 		end
 	end
@@ -2455,6 +2488,7 @@ local function stepFrost()
 		else
 			local text = type(result) == "table" and tostring(result.Text or result.Error or "The roll didn't go through") or tostring(result)
 			notify("Frost Machine", text)
+			frost.skip[pet.Id] = os.clock() + 600
 			frost.rollAt = os.clock() + 20
 		end
 		return true
@@ -5133,7 +5167,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.9.0"
+STATE.version = "1.9.1"
 
 if running() then
 	elevate()
