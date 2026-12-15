@@ -2683,7 +2683,9 @@ do
 		local last = attr("GunGameAllGuns") == true and #guns or math.clamp(math.max(tonumber(attr("GunGameUnlocked")) or 1, held), 1, #guns)
 		-- Kills only count towards the next gun while you hold your newest one,
 		-- so hold that until every gun is unlocked. A boss gets the hardest hitter.
-		local boss = gg.target ~= nil and gg.target.Name == "Nutcracker"
+		-- While a boss is alive, keep the hardest hitter out the whole time:
+		-- swapping guns back and forth loses the spin-up.
+		local boss = gg.boss == true or (gg.target ~= nil and gg.target.Name == "Nutcracker")
 		local best, bestWorth = held, -1
 		if last < #guns and not boss then
 			best = last
@@ -2959,8 +2961,14 @@ do
 			local throw = gg.throws[index]
 			if clock > throw.land + 0.2 then
 				table.remove(gg.throws, index)
-			elseif flat(spot, throw.pos) < throw.radius + 3 then
-				total += 25
+			else
+				-- Incoming throws: get well clear of where they land.
+				local d = flat(spot, throw.pos)
+				if d < throw.radius + 4 then
+					total += 80
+				elseif d < throw.radius + 9 then
+					total += 15
+				end
 			end
 		end
 		if floor and floor.Parent then
@@ -2983,7 +2991,7 @@ do
 			ideal += 15
 		end
 		local focus = entry or list[1]
-		if focus and (focus.mob.Name == "Nutcracker" or focus.mob:GetAttribute("Grown") ~= nil) then
+		if gg.boss or (focus and (focus.mob.Name == "Nutcracker" or focus.mob:GetAttribute("Grown") ~= nil)) then
 			ideal = math.max(ideal, 45)
 		end
 		-- Only closed presents left: walk up to one so it wakes up and can be shot.
@@ -3005,7 +3013,13 @@ do
 				close += 1
 			end
 		end
-		local crowded = not gg.waking and (close >= 3 or (hp < 40 and close >= 1))
+		local incoming = false
+		for _, throw in ipairs(gg.throws) do
+			if os.clock() <= throw.land + 0.2 and flat(here, throw.pos) < throw.radius + 4 then
+				incoming = true
+			end
+		end
+		local crowded = not gg.waking and (incoming or close >= 3 or (hp < 40 and close >= 1))
 		gg.crowded = crowded
 		local function gap(spot)
 			local nearest = math.huge
@@ -3132,6 +3146,12 @@ do
 		refreshSight()
 		pickGun()
 		local list = scan()
+		gg.boss = false
+		for _, other in ipairs(list) do
+			if other.mob.Name == "Nutcracker" and not other.shut then
+				gg.boss = true
+			end
+		end
 		local entry = chooseTarget(list, camera.CFrame.Position)
 		gg.target = entry and entry.mob or nil
 		if entry then
@@ -5197,7 +5217,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.9.2"
+STATE.version = "1.9.4"
 
 if running() then
 	elevate()
