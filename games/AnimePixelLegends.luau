@@ -4041,6 +4041,13 @@ do
 				auction.text = string.format("on top of %s at %s gems, %ds left", name, shortNumber(live.cur or 0), left)
 			elseif left <= BID_AT then
 				local d = data()
+				if myBid and d and Mail.Count(d) > 0 then
+					-- Just outbid: the held gems came back to the mail. Claim them
+					-- first, or the hub thinks it's poorer and gives up (and the game
+					-- would refuse the bid anyway).
+					claimMail(Mail)
+					d = data()
+				end
 				local price = Auction.NextBid({ cur = live.cur, sp = live.sp })
 				local limit = d and limitFor(d, item.gain, item.upgrade) or 0
 				if tonumber(live.cur) and price <= limit * 0.4 then
@@ -6369,7 +6376,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.16.1"
+STATE.version = "1.16.2"
 
 if running() then
 	elevate()
