@@ -92,6 +92,7 @@ local STATE = {
 	autoUpgradeGear = false,
 	autoAuction = false,
 	auctionMax = "Auto",
+	junkGrade = "Off",
 	autoSell = false,
 	antiAfk = true,
 	autoReconnect = false,
@@ -209,6 +210,7 @@ local CHOICES = {
 	SummonBanner = { key = "summonBanner", options = { "Auto", "Standard", "Limited Banner" } },
 	KeepGems = { key = "keepGems", options = { "0", "1K", "5K", "10K", "25K", "50K", "100K" } },
 	AuctionMax = { key = "auctionMax", options = { "Auto", "50K", "100K", "250K", "500K", "1M", "2.5M", "5M" } },
+	JunkGrade = { key = "junkGrade", options = { "Off", "Below B", "Below A", "Below S" } },
 	RaidBoss = { key = "raidBoss", options = { "Gun Devil", "Siege Golem", "Twin Devils", "Rotate" } },
 	RaidDiff = { key = "raidDiff", options = { "Auto", "Normal", "Nightmare", "Abyss" } },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
@@ -3301,7 +3303,7 @@ STATE.equipBestGear = function()
 end
 
 local function stepGear()
-	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoAuction ~= true and STATE.autoCraft ~= true and STATE.autoCraftMythic ~= true and STATE.autoLimitBreak ~= true and STATE.autoReforge ~= true and STATE.autoSalvageLegendary ~= true then
+	if STATE.autoGear ~= true and STATE.autoSalvage ~= true and STATE.autoUpgradeGear ~= true and STATE.autoAuction ~= true and STATE.autoCraft ~= true and STATE.autoCraftMythic ~= true and STATE.autoLimitBreak ~= true and STATE.autoReforge ~= true and STATE.autoSalvageLegendary ~= true and (STATE.junkGrade or "Off") == "Off" then
 		return
 	end
 	local d = data()
@@ -3498,6 +3500,71 @@ local function stepGear()
 					end
 					gear.salvaged += #list
 					noteActivity("Salvaged " .. #list .. " common gear for ore")
+				end
+			end
+		end
+		-- Junk filter (asked for by players): Epic and Legendary gear under the
+		-- grade you pick goes to ore right away instead of waiting for a full
+		-- bag. Never worn, locked, upgraded or perfect (X) gear, nothing that
+		-- would make the team stronger, and the best copies your worn gear
+		-- still needs for Limit Break stay.
+		local junkRank = ({ ["Below B"] = 3, ["Below A"] = 4, ["Below S"] = 5 })[STATE.junkGrade or "Off"]
+		if junkRank then
+			local Equip = gameModule(Shared, "Equip")
+			local rankOf = { D = 1, C = 2, B = 3, A = 4, S = 5, X = 6 }
+			local worn = wornSet(d)
+			local wanted = {}
+			for _, move in ipairs(bestGear(d)) do
+				wanted[move.id] = true
+			end
+			local breakMax = tonumber(Meta.GearBreakMax) or 10
+			local keep = {}
+			for id in pairs(worn) do
+				local piece = d.gear[id]
+				if piece then
+					keep[piece.t] = (keep[piece.t] or 0) + math.max(0, breakMax - math.max(tonumber(piece.l) or 0, tonumber(Meta.GearMaxLevel) or 5))
+				end
+			end
+			local byKind = {}
+			for id, piece in pairs(d.gear) do
+				local rarity = tonumber(piece.r) or 0
+				if (rarity == 3 or rarity == 4) and not worn[id] and not wanted[id] and not piece.lk and (tonumber(piece.l) or 0) == 0 and not (type(d.smithPending) == "table" and d.smithPending.id == id) then
+					local okGrade, grade = pcall(function()
+						return Equip.Grade(piece)
+					end)
+					local rank = okGrade and type(grade) == "table" and rankOf[tostring(grade.id)] or nil
+					if rank then
+						byKind[piece.t] = byKind[piece.t] or {}
+						table.insert(byKind[piece.t], { id = id, rank = rank })
+					end
+				end
+			end
+			local list = {}
+			for kind, pieces in pairs(byKind) do
+				-- Best grades first: those are the ones kept for Limit Break.
+				table.sort(pieces, function(a, b)
+					if a.rank ~= b.rank then
+						return a.rank > b.rank
+					end
+					return tostring(a.id) < tostring(b.id)
+				end)
+				for index, entry in ipairs(pieces) do
+					if index > (keep[kind] or 0) and entry.rank < junkRank then
+						table.insert(list, entry.id)
+					end
+				end
+			end
+			if #list > 0 then
+				local reply = invoke("Gear", "salvagemany", list)
+				if type(reply) == "table" and reply.ok then
+					for _, id in ipairs(list) do
+						d.gear[id] = nil
+					end
+					gear.salvaged += #list
+					gear.junked = (gear.junked or 0) + #list
+					noteActivity("Salvaged " .. #list .. " Epic/Legendary gear " .. string.lower(STATE.junkGrade) .. " for ore")
+				else
+					noteActivity("Junk salvage refused: " .. replyText(reply))
 				end
 			end
 		end
@@ -5783,6 +5850,11 @@ local function installHub()
 		toggle(gearBox, "Salvage Epics When Bag Is Full", "autoSalvageEpic", "When the bag hits 90/100, turns Epic gear you don't wear into ore (spare copies first) until it's back to 75, so Legendary drops and crafts aren't lost. Worn, locked and upgraded gear and Legendary and up are never touched")
 		toggle(gearBox, "Auto Craft Legendary Gear", "autoCraft", "Crafts a Legendary as soon as a story map has 150 fragments (fragments are all it costs). Picks the one you own the fewest of")
 		toggle(gearBox, "Auto Craft Mythic Hero", "autoCraftMythic", "With 10 Mythic tokens (from extra copies of a +5 Mythic, or trades) crafts the Mythic that's strongest when maxed at the Blacksmith")
+		choice(gearBox, "Salvage Gear Below Grade", "Turns Epic and Legendary gear under the grade you pick into ore as soon as it drops, instead of waiting for a full bag. Never touches gear anyone wears, locked or upgraded gear, perfect X rolls, gear that would make your team stronger, or the best copies your worn gear still needs for Limit Break. Off by default", CHOICES.JunkGrade.options, function()
+			return STATE.junkGrade or "Off"
+		end, function(option)
+			STATE.junkGrade = option
+		end)
 		toggle(gearBox, "Salvage Spare Legendaries When Bag Is Full", "autoSalvageLegendary", "Still full after the Epics? Turns Legendaries you have piles of into ore (25 each) until the bag is back to 75, and when a Mythic you're training needs ore for its awakening medal, just enough of them to pay for it (keeping 1 of each then). Always keeps 2 of every piece plus the copies your worn gear still needs for Limit Break. Worn, locked and upgraded gear is never touched")
 		toggle(gearBox, "Auto Limit Break Worn Gear", "autoLimitBreak", "Takes gear your team wears past +5 (up to +10) by using up a spare copy of the same piece, the game's Limit Break. Costs no gems or ore. Only copies nobody wears and that aren't locked are used, weakest copy first")
 		toggle(gearBox, "Auto Reforge Worn Gear", "autoReforge", "Uses ORE to reroll the stats on gear your team wears (the Blacksmith's Reforge). A new roll is only taken if it raises team power, otherwise the old one stays. Works on the piece with the most to gain first. Costs no gems")
@@ -6263,7 +6335,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.15.1"
+STATE.version = "1.16.0"
 
 if running() then
 	elevate()
