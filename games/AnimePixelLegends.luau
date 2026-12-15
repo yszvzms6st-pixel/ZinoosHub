@@ -5671,11 +5671,11 @@ local function installHub()
 	end
 
 	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
-	local heroTab = Window:Tab({ Title = "Heroes", Icon = "swords" })
+	local heroTab = Window:Tab({ Title = "Heroes", Icon = "users" })
 	local summonTab = Window:Tab({ Title = "Summon", Icon = "sparkles" })
-	local battleTab = Window:Tab({ Title = "Battle", Icon = "zap" })
-	local modesTab = Window:Tab({ Title = "Modes", Icon = "map" })
-	local extrasTab = Window:Tab({ Title = "Extras", Icon = "package" })
+	local battleTab = Window:Tab({ Title = "Battle", Icon = "swords" })
+	local gearTab = Window:Tab({ Title = "Gear", Icon = "shield" })
+	local extrasTab = Window:Tab({ Title = "More", Icon = "package" })
 	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
 	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
 	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
@@ -5744,8 +5744,8 @@ local function installHub()
 	local heroInfo
 	do
 		local teamBox = section(heroTab, "Team", "users")
-		toggle(teamBox, "Auto Best Team", "autoTeam", "Every so often puts your strongest 4 heroes in the team, using the game's own team power (team bonuses count). Only swaps when it's clearly stronger, because a swap restarts the wave")
-		choice(teamBox, "Team Style", "Healer + Tank (best): tank in front, 2 damage heroes, healer at the back. When you own a third damage hero that's a lot stronger, like a Secret, it takes the healer's spot. Untrained healers/tanks level up fast inside the team. Max Power: just the 4 highest power numbers", TEAM_STYLE_OPTIONS, function()
+		toggle(teamBox, "Auto Best Team", "autoTeam", "Puts your strongest 4 heroes in. Only swaps when it's clearly better, because a swap restarts the wave")
+		choice(teamBox, "Team Style", "Healer + Tank (best): tank in front, 2 damage heroes, healer at the back. Max Power: just the 4 highest numbers", TEAM_STYLE_OPTIONS, function()
 			return STATE.teamStyle
 		end, function(option)
 			STATE.teamStyle = option
@@ -5754,30 +5754,31 @@ local function installHub()
 		heroInfo = info(teamBox, "Your Team", "Loading...")
 
 		local growBox = section(heroTab, "Level Up", "trending-up")
-		toggle(growBox, "Auto Use XP Scrolls", "autoLevel", "Uses your XP scrolls (large first) on the lowest-level hero in your team")
-		toggle(growBox, "Auto Grade Up (Dupes)", "autoGrade", "Uses duplicate heroes to grade them up (+1 to +5), like the GRADE UP button")
-		toggle(growBox, "Auto Awaken", "autoAwaken", "Awakens team heroes at level 60 when you have the gems. Summons leave those gems alone when a team hero is close")
-		toggle(growBox, "Train Next Best Hero", "autoTrain", "Once your team is maxed, scrolls and awakening go to the benched hero that will be strongest when maxed (a new Mythic counts too), but only if it will beat your weakest team hero. Auto Best Team puts it in once it's actually stronger")
+		toggle(growBox, "Auto Use XP Scrolls", "autoLevel", "Levels the lowest hero in your team, big scrolls first")
+		toggle(growBox, "Auto Grade Up", "autoGrade", "Uses duplicate heroes to grade them up (+1 to +5)")
+		toggle(growBox, "Auto Awaken", "autoAwaken", "Awakens team heroes at level 60 when you have the gems")
+		toggle(growBox, "Train Next Best Hero", "autoTrain", "Once your team is maxed, levels the benched hero that will end up strongest")
 	end
 
 	local summonInfo
 	do
 		local summonBox = section(summonTab, "Summon", "sparkles")
+		summonInfo = info(summonBox, "Summons", "Loading...")
 		toggle(summonBox, "Auto Free Summon", "autoFreeSummon", "Uses the free x10 summon every day")
-		toggle(summonBox, "Auto Summon With Gems", "autoSummon", "Keeps summoning on the main banner while you have more gems than the amount you keep")
-		toggle(summonBox, "Stop On Mythic+", "stopOnMythic", "Turns Auto Summon With Gems off as soon as you pull a Mythic or Secret hero")
-		choice(summonBox, "Summon Banner", "Auto is best: your Mythic comes from pity (5000), and Auto saves it for the hero that adds the most to YOUR team (team-ups count), waiting for that hero to be featured on Standard. Standard / Limited Banner pull there no matter which Mythic you get", BANNER_OPTIONS, function()
+		toggle(summonBox, "Auto Summon With Gems", "autoSummon", "Keeps summoning while you have more gems than Keep Gems")
+		toggle(summonBox, "Stop On Mythic+", "stopOnMythic", "Stops gem summons when you pull a Mythic or Secret")
+		choice(summonBox, "Summon Banner", "Auto (best): saves your Mythic pity for the hero that helps your team most", BANNER_OPTIONS, function()
 			return STATE.summonBanner
 		end, function(option)
 			STATE.summonBanner = option
 			bannerPick.at = -math.huge
 		end)
-		choice(summonBox, "Summon Size", "x10 is the usual pull. x50 needs enough gems for 50", SUMMON_OPTIONS, function()
+		choice(summonBox, "Summon Size", "x50 needs enough gems for 50 pulls", SUMMON_OPTIONS, function()
 			return STATE.summonCount
 		end, function(option)
 			STATE.summonCount = option
 		end)
-		choice(summonBox, "Keep Gems", "Gems the hub never spends on summons", KEEP_OPTIONS, function()
+		choice(summonBox, "Keep Gems", "Gems the hub never spends on summons, upgrades or auctions", KEEP_OPTIONS, function()
 			return STATE.keepGems
 		end, function(option)
 			STATE.keepGems = option
@@ -5788,110 +5789,111 @@ local function installHub()
 				notify(ok and "Summoned" or "Summon failed", ok and tostring(summon.lastText) or tostring(why))
 			end)
 		end)
-		summonInfo = info(summonBox, "Summons", "Loading...")
+
+		local mythicBox = section(summonTab, "Mythic Tokens", "gem")
+		toggle(mythicBox, "Auto Craft Mythic Hero", "autoCraftMythic", "With 10 Mythic tokens, crafts the Mythic that's strongest for your team")
 	end
 
 	local battleInfo
-	do
-		local battleBox = section(battleTab, "Waves", "zap")
-		toggle(battleBox, "Keep Auto On", "autoBattle", "Keeps the game's AUTO button on so your heroes use their specials by themselves")
-		toggle(battleBox, "Max Battle Speed", "maxSpeed", "Keeps battles at the fastest speed you have unlocked")
-		battleInfo = info(battleBox, "Waves", "Loading...")
-	end
-
 	local modesInfo
 	do
-		local storyBox = section(modesTab, "Story", "book-open")
-		toggle(storyBox, "Auto Story", "autoStory", "Plays the next story stage over and over (gems, pet eggs, fragments, gear). If a stage is lost twice it goes back to waves for 15 min so your team can grow")
-		toggle(storyBox, "Replay For 3 Stars", "autoStars", "When there's no new stage your team can beat, replays beaten stages that have under 3 stars (easiest first) for the star gems. Needs Auto Story on")
+		modesInfo = info(battleTab, "Status", "Loading...")
 
-		local raidBox = section(modesTab, "Raids", "skull")
-		toggle(raidBox, "Auto Raid", "autoRaid", "Starts solo raids (medals for awakening, gear). A lost raid waits 20 min before trying again")
-		choice(raidBox, "Raid Boss", "Which raid boss to fight. Rotate takes turns", RAID_BOSS_OPTIONS, function()
+		local battleBox = section(battleTab, "Waves", "zap")
+		toggle(battleBox, "Keep Game AUTO On", "autoBattle", "Your heroes use their specials by themselves")
+		toggle(battleBox, "Max Battle Speed", "maxSpeed", "Fastest speed you have unlocked")
+		battleInfo = info(battleBox, "Waves", "Loading...")
+
+		local storyBox = section(battleTab, "Story", "book-open")
+		toggle(storyBox, "Auto Story", "autoStory", "Plays the next stage. After 2 losses it farms waves for 15 min to get stronger")
+		toggle(storyBox, "Replay For 3 Stars", "autoStars", "Replays beaten stages under 3 stars for gems (needs Auto Story)")
+
+		local raidBox = section(battleTab, "Raids", "skull")
+		toggle(raidBox, "Auto Raid", "autoRaid", "Solo raids for awakening medals and gear. Waits 20 min after a loss")
+		choice(raidBox, "Raid Boss", "Rotate takes turns", RAID_BOSS_OPTIONS, function()
 			return STATE.raidBoss
 		end, function(option)
 			STATE.raidBoss = option
 		end)
-		choice(raidBox, "Raid Difficulty", "Auto picks the hardest one your team clearly beats (1.5x its power target)", RAID_DIFF_OPTIONS, function()
+		choice(raidBox, "Raid Difficulty", "Auto (best): the hardest one your team clearly beats", RAID_DIFF_OPTIONS, function()
 			return STATE.raidDiff
 		end, function(option)
 			STATE.raidDiff = option
 		end)
 
-		local rushBox = section(modesTab, "Boss Rush", "flame")
-		toggle(rushBox, "Auto Boss Rush", "autoRush", "Runs the Tailed Beast Rush once an hour when your team has 1.3x its power target (right at the target it loses to boss 1). Goes straight to the next boss instead of waiting 15 seconds each time")
+		local rushBox = section(battleTab, "Boss Rush", "flame")
+		toggle(rushBox, "Auto Boss Rush", "autoRush", "Runs it every hour once your team is strong enough")
 
-		local elemBox = section(modesTab, "Element Rush", "zap")
-		toggle(elemBox, "Auto Element Rush", "autoElemRush", "Fights the 5 element bosses (3 wins each a day, gear drops). Only one element may enter, so it builds your strongest 4 of that element, fights, then puts your team back. It's extremely hard: it only fights once that team reaches the boss's power target, and a loss waits for 5% more power")
-		toggle(elemBox, "Use Elemental Keys", "elemUseKeys", "After a boss's 3 daily wins, spends an Elemental Key for one more fight, only when the team has 1.1x the power target")
+		local elemBox = section(battleTab, "Element Rush", "droplets")
+		toggle(elemBox, "Auto Element Rush", "autoElemRush", "Fights each element boss with your best heroes of that element, then puts your team back")
+		toggle(elemBox, "Use Elemental Keys", "elemUseKeys", "One more fight after the 3 daily wins, only when your team is well ahead")
 
-		local wbBox = section(modesTab, "World Boss", "crown")
-		toggle(wbBox, "Auto World Boss", "autoWorldBoss", "Joins the World Boss fight every time it shows up (every 6 hours, for an hour). Goes straight back in after every fight, because your loot bags depend on your total damage. Auto Claim opens them")
-
-		local guildBossBox = section(modesTab, "Guild Boss", "swords")
-		toggle(guildBossBox, "Auto Guild Boss", "autoGuildBoss", "Uses your 3 free guild boss fights every day with your strongest team (60 seconds each) and claims the loot when it falls: gems, ore, crests, eggs and a guild loot bag. Keeps a fight for each harder tier so you get a hit on all of them. Never buys extra tries")
-
-		local secretBox = section(modesTab, "Secret Boss", "star")
-		toggle(secretBox, "Auto Secret Boss", "autoSecretBoss", "When the rare Secret Boss shows up, fights him if your team has 1.2x his power target (gems, scrolls, a shot at Mythic+ gear), otherwise skips him. Losing would send your waves back to the start, so it plays safe")
-
-		modesInfo = info(modesTab, "Runs", "Loading...")
+		local bossBox = section(battleTab, "Bosses", "crown")
+		toggle(bossBox, "Auto World Boss", "autoWorldBoss", "Joins every World Boss (every 6 hours) and keeps hitting for bigger loot")
+		toggle(bossBox, "Auto Guild Boss", "autoGuildBoss", "Uses your 3 free guild boss fights a day. Never buys more")
+		toggle(bossBox, "Auto Secret Boss", "autoSecretBoss", "Fights the rare Secret Boss only when your team clearly wins")
 	end
 
-	local extrasInfo
+	local gearInfo
 	do
-		local petBox = section(extrasTab, "Pets", "paw-print")
-		toggle(petBox, "Auto Hatch Eggs", "autoHatch", "Hatches your pet and beast eggs (10 at a time). The game puts your best pet on by itself")
-		toggle(petBox, "Auto Fuse Pet Copies", "autoFusePets", "Feeds copies of the same pet into it for stars (your equipped pet first). Locked and skinned pets are never used")
-		toggle(petBox, "Auto Pet Skins", "autoPetSkins", "Opens your Pet Capsule Tokens and keeps your best skin on your active pet (skins give the whole team +2% to +8% HP and ATK, only on the active pet). Moves it over when your active pet changes")
+		gearInfo = info(gearTab, "Status", "Loading...")
 
-		local gearBox = section(extrasTab, "Gear", "sword")
-		toggle(gearBox, "Auto Equip Best Gear", "autoGear", "Puts the gear that adds the most team power on your team (2 slots per hero, the same item doesn't stack)")
-		toggle(gearBox, "Auto Salvage Commons", "autoSalvage", "When your gear bag passes 60/100, turns Common gear you don't wear into ore so new drops aren't lost. Epic and up, upgraded and locked gear are never touched")
-		toggle(gearBox, "Salvage Epics When Bag Is Full", "autoSalvageEpic", "When the bag hits 90/100, turns Epic gear you don't wear into ore (spare copies first) until it's back to 75, so Legendary drops and crafts aren't lost. Worn, locked and upgraded gear and Legendary and up are never touched")
-		toggle(gearBox, "Auto Craft Legendary Gear", "autoCraft", "Crafts a Legendary as soon as a story map has 150 fragments (fragments are all it costs). Picks the one you own the fewest of")
-		toggle(gearBox, "Auto Craft Mythic Hero", "autoCraftMythic", "With 10 Mythic tokens (from extra copies of a +5 Mythic, or trades) crafts the Mythic that's strongest when maxed at the Blacksmith")
-		choice(gearBox, "Salvage Gear Below Grade", "Turns Epic and Legendary gear under the grade you pick into ore as soon as it drops, instead of waiting for a full bag. Never touches gear anyone wears, locked or upgraded gear, perfect X rolls, gear that would make your team stronger, or the best copies your worn gear still needs for Limit Break. Off by default", CHOICES.JunkGrade.options, function()
+		local gearBox = section(gearTab, "Equip & Upgrade", "sword")
+		toggle(gearBox, "Auto Equip Best Gear", "autoGear", "Puts the gear that adds the most power on your team")
+		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades worn gear, lowest first. Costs gems (keeps Keep Gems)")
+		toggle(gearBox, "Auto Limit Break Worn Gear", "autoLimitBreak", "Takes worn gear past +5 with spare copies. Free")
+		toggle(gearBox, "Auto Reforge Worn Gear", "autoReforge", "Rerolls worn gear stats with ore and only keeps better rolls")
+		toggle(gearBox, "Auto Craft Legendary Gear", "autoCraft", "Crafts a Legendary when a story map has 150 fragments")
+
+		local bagBox = section(gearTab, "Clean Up Bag", "trash-2")
+		info(bagBox, "Always Safe", "Gear that's worn, locked or upgraded is never salvaged")
+		choice(bagBox, "Salvage Gear Below Grade", "Epic and Legendary gear under this grade turns into ore as it drops. Keeps anything that makes your team stronger", CHOICES.JunkGrade.options, function()
 			return STATE.junkGrade or "Off"
 		end, function(option)
 			STATE.junkGrade = option
 		end)
-		toggle(gearBox, "Salvage Spare Legendaries When Bag Is Full", "autoSalvageLegendary", "Still full after the Epics? Turns Legendaries you have piles of into ore (25 each) until the bag is back to 75, and when a Mythic you're training needs ore for its awakening medal, just enough of them to pay for it (keeping 1 of each then). Always keeps 2 of every piece plus the copies your worn gear still needs for Limit Break. Worn, locked and upgraded gear is never touched")
-		toggle(gearBox, "Auto Limit Break Worn Gear", "autoLimitBreak", "Takes gear your team wears past +5 (up to +10) by using up a spare copy of the same piece, the game's Limit Break. Costs no gems or ore. Only copies nobody wears and that aren't locked are used, weakest copy first")
-		toggle(gearBox, "Auto Reforge Worn Gear", "autoReforge", "Uses ORE to reroll the stats on gear your team wears (the Blacksmith's Reforge). A new roll is only taken if it raises team power, otherwise the old one stays. Works on the piece with the most to gain first. Costs no gems")
-		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades the gear your team wears (lowest first). This costs GEMS and keeps the Keep Gems amount from the Summon tab")
+		toggle(bagBox, "Auto Salvage Commons", "autoSalvage", "Commons turn into ore once your bag passes 60")
+		toggle(bagBox, "Salvage Epics When Bag Is Full", "autoSalvageEpic", "At 90 in the bag, Epics turn into ore until it's back to 75")
+		toggle(bagBox, "Salvage Spare Legendaries When Bag Is Full", "autoSalvageLegendary", "Still full? Spare Legendary copies turn into ore. Keeps 2 of each and your Limit Break copies")
 
-		local auctionBox = section(extrasTab, "Auction House", "gavel")
-		toggle(auctionBox, "Auto Auction", "autoAuction", "Bids GEMS on gear that makes YOUR team stronger and collects what you win. Bids in the last seconds, stops at a fair price for the power it adds, and never goes over your max or the Keep Gems amount. Gems come back if someone outbids you. Also levels the Mythic+ gear your team wears to +5. Needs level 50")
-		choice(auctionBox, "Max Per Item", "The most gems one piece may cost. Auto (best): pays more for a big power jump, less for a small one, and never uses all your gems on one piece. Or pick your own limit: under 250K rarely wins anything good, and Secret gear costs millions", CHOICES.AuctionMax.options, function()
+		local auctionBox = section(gearTab, "Auction House", "gavel")
+		STATE.auctionInfo = info(auctionBox, "Auctions", "Off")
+		toggle(auctionBox, "Auto Auction", "autoAuction", "Bids gems on gear that makes your team stronger, at a fair price. Needs level 50")
+		choice(auctionBox, "Max Per Item", "Most gems for one piece. Auto (best) pays more for bigger upgrades", CHOICES.AuctionMax.options, function()
 			return STATE.auctionMax
 		end, function(option)
 			STATE.auctionMax = option
 		end)
-		STATE.auctionInfo = info(auctionBox, "Auctions", "Off")
-		toggle(auctionBox, "Auto Sell Spare Gear", "autoSell", "Sells Mythic and better gear your team has no use for, one piece at a time, and collects the gems. The starting price comes from what the same piece really sold for. Never sells gear anyone wears, gear that would make your team stronger, copies your team's Limit Breaks need (except Secret and up, they're worth more sold) or gear you locked. The game takes a small listing fee and 10%. A sold piece is gone for good. Needs level 50")
 		STATE.sellInfo = info(auctionBox, "Selling", "Off")
+		toggle(auctionBox, "Auto Sell Spare Gear", "autoSell", "Sells Mythic+ gear your team can't use. Sold gear is gone for good. Needs level 50")
+	end
 
-		local crestBox = section(extrasTab, "Crests", "shield")
-		toggle(crestBox, "Auto Roll Crests", "autoCrest", "Spends crest tokens on your team (weakest crest first). A new crest only replaces the old one if it's a higher rarity")
+	local extrasInfo
+	do
+		extrasInfo = info(extrasTab, "Status", "Loading...")
 
-		local ramenBox = section(extrasTab, "Ramen", "soup")
-		toggle(ramenBox, "Auto Cook + Eat", "autoRamen", "Keeps a meal buff on: cooks the best meal your ingredients allow and eats it when the last one runs out")
+		local petBox = section(extrasTab, "Pets", "paw-print")
+		toggle(petBox, "Auto Hatch Eggs", "autoHatch", "Hatches pet and beast eggs, 10 at a time")
+		toggle(petBox, "Auto Fuse Pet Copies", "autoFusePets", "Fuses copies for stars. Never locked or skinned pets")
+		toggle(petBox, "Auto Pet Skins", "autoPetSkins", "Opens capsule tokens and keeps your best skin on your active pet")
 
-		local tavernBox = section(extrasTab, "Tavern & Guild", "beer")
-		toggle(tavernBox, "Auto Tavern Quests", "autoTavern", "Sends heroes that aren't in your team on tavern quests and collects them. The game only allows this in a guild")
-		toggle(tavernBox, "Auto Guild Check-in", "autoGuild", "Daily guild check-in, guild chest, guild boss loot, weekly guild quests and guild milestones (only when you're in a guild)")
-		toggle(tavernBox, "Auto Open Guild Bags", "autoGuildBags", "Opens guild loot bags while your gear bag has room (Legendary and Mythic guild gear, with a tiny shot at Secret gear or an 8-star hero)")
-		toggle(tavernBox, "Auto Guild Shop", "autoGuildShop", "Spends GUILD TOKENS in the guild shop, best thing first: Mythic Token, loot bag, crest tokens, pet eggs, ore, XP scrolls. Saves up for the next one, then spends what's left on the last day before the weekly restock. Never uses gems or Robux")
+		local crestBox = section(extrasTab, "Crests & Ramen", "shield")
+		toggle(crestBox, "Auto Roll Crests", "autoCrest", "Spends crest tokens. Only keeps a crest of higher rarity")
+		toggle(crestBox, "Auto Cook + Eat", "autoRamen", "Keeps the best ramen buff on")
 
-		extrasInfo = info(extrasTab, "Extras", "Loading...")
+		local tavernBox = section(extrasTab, "Guild & Tavern", "beer")
+		toggle(tavernBox, "Auto Guild Check-in", "autoGuild", "Check-in, chest, quests and milestones (needs a guild)")
+		toggle(tavernBox, "Auto Tavern Quests", "autoTavern", "Sends benched heroes on tavern quests (needs a guild)")
+		toggle(tavernBox, "Auto Open Guild Bags", "autoGuildBags", "Opens guild loot bags while your gear bag has room")
+		toggle(tavernBox, "Auto Guild Shop", "autoGuildShop", "Spends guild tokens on the best items. Never gems or Robux")
 	end
 
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
-		toggle(claimBox, "Auto Claim", "autoClaim", "Daily gift, missions + bonus, achievements, Index collection rewards, offline rewards and World Boss bags")
+		toggle(claimBox, "Auto Claim", "autoClaim", "Daily gift, missions, achievements, Index, offline rewards and World Boss bags")
 
 		local codeBox = section(rewardTab, "Codes", "ticket")
-		toggle(codeBox, "Auto Redeem Codes", "autoCodes", "Redeems every working code by itself (gems, ore and crest tokens). Codes that need a higher level are tried again every 15 min")
+		toggle(codeBox, "Auto Redeem Codes", "autoCodes", "Redeems every working code. Ones that need a higher level are retried every 15 min")
 		local typedCode = ""
 		if type(codeBox) == "table" and type(codeBox.Input) == "function" then
 			elevate()
@@ -5916,11 +5918,11 @@ local function installHub()
 
 	do
 		local clientBox = section(playerTab, "Performance & AFK", "cpu")
-		toggle(clientBox, "Anti AFK", "antiAfk", "Stops Roblox kicking you and stops the game moving you to a new server after ~18 min AFK")
+		toggle(clientBox, "Anti AFK", "antiAfk", "Stops Roblox and the game kicking you for being AFK")
 		toggle(clientBox, "Auto Reconnect on Kick", "autoReconnect")
 		toggle(clientBox, "Hide Roblox Pause Popup", "noPausePopup")
-		toggle(clientBox, "Potato Mode", "fpsBoost", "Lowest graphics: plain materials, no decals, flat water, no shadows, fog, glow, particles or lights. Turn off to get it all back")
-		toggle(clientBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK: stops drawing the world so your PC runs cool. The hub still opens on top")
+		toggle(clientBox, "Potato Mode", "fpsBoost", "Lowest graphics for a smoother game. Turn off to get it all back")
+		toggle(clientBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK, so your PC runs cool")
 
 		local serverBox = section(playerTab, "Server", "server")
 		info(serverBox, "This Server", "Job " .. string.sub(game.JobId, 1, 8) .. "... · Place " .. tostring(game.PlaceId))
@@ -6085,30 +6087,40 @@ local function installHub()
 			ownedCount += 1
 		end
 		setInfo(overview, string.format(
-			"%s\n%s gems  ·  Player level %s  ·  Best wave %s\nTeam power %s  ·  %d heroes  ·  Scrolls %d/%d/%d\nSession %s",
-			tostring(STATE.status or "Waiting"),
+			"%s gems  ·  Level %s  ·  Best wave %s\nTeam power %s  ·  %d heroes\nXP scrolls: %s big · %s mid · %s small\nRunning for %s",
 			shortNumber(d.gems or 0),
 			tostring(d.level or "?"),
 			tostring(d.best or 0),
 			shortNumber(power),
 			ownedCount,
-			tonumber(scrolls.l) or 0,
-			tonumber(scrolls.m) or 0,
-			tonumber(scrolls.s) or 0,
+			shortNumber(tonumber(scrolls.l) or 0),
+			shortNumber(tonumber(scrolls.m) or 0),
+			shortNumber(tonumber(scrolls.s) or 0),
 			clock
 		))
-		local lines = {
-			string.format("Summoned %d heroes (%d Legendary+, %d new)", stats.summons, stats.bigPulls, stats.newHeroes),
-			string.format("Scrolls used %d (+%d levels)  ·  Grade ups %d  ·  Awakened %d", stats.scrolls, stats.levels, stats.grades, stats.awakened),
-			string.format("Team changes %d  ·  Rewards claimed %d", stats.teamChanges, stats.claimed),
-		}
+		local lines = {}
+		do
+			-- Only what actually happened this session, so it stays short.
+			local parts = {}
+			for _, part in ipairs({
+				{ stats.summons, "summons" }, { stats.newHeroes, "new heroes" }, { stats.levels, "levels gained" }, { stats.grades, "grade ups" },
+				{ stats.awakened, "awakened" }, { stats.teamChanges, "team changes" }, { stats.claimed, "rewards claimed" },
+			}) do
+				if (tonumber(part[1]) or 0) > 0 then
+					parts[#parts + 1] = tostring(part[1]) .. " " .. part[2]
+				end
+			end
+			if #parts > 0 then
+				lines[1] = table.concat(parts, " · ")
+			end
+		end
 		if STATE.antiAfk == true then
-			lines[#lines + 1] = STATE.antiAfkOperational == true and "Anti AFK active" or "Anti AFK waiting for idle"
+			lines[#lines + 1] = STATE.antiAfkOperational == true and "Anti AFK on" or nil
 		end
 		for _, item in ipairs(STATE.activity) do
 			lines[#lines + 1] = tostring(item)
 		end
-		setInfo(activityInfo, table.concat(lines, "\n"))
+		setInfo(activityInfo, #lines > 0 and table.concat(lines, "\n") or "Nothing done yet this session")
 
 		local teamLines = {}
 		for slot, key in ipairs(d.team or {}) do
@@ -6178,7 +6190,7 @@ local function installHub()
 			local diffDef = okStory and Story.Diffs and Story.Diffs[diff]
 			local raidIndex, raidDef = STATE.raidDiffNow()
 			local rows = {
-				modes.busy and ("Now playing: " .. modes.busy) or "Now: infinite waves",
+				modes.busy and ("Playing: " .. modes.busy) or "Playing: waves",
 				string.format("Story: next stage %s%s%s", tostring(okStory and stage or "?"), diffDef and diff > 1 and (" (" .. tostring(diffDef.name) .. ")") or "",
 					modes.storyWait and modes.storyWait.stage == stage and os.clock() < modes.storyWait.untilAt
 						and string.format(" (lost %dx, waiting for %s power or %d min)", modes.storyWait.fails, shortNumber(modes.storyWait.need), math.max(1, math.ceil((modes.storyWait.untilAt - os.clock()) / 60)))
@@ -6191,8 +6203,22 @@ local function installHub()
 				STATE.autoElemRush == true and (STATE.elemRushText and STATE.elemRushText() ~= "" and STATE.elemRushText() or "Element Rush: checking...") or "Element Rush: off",
 				STATE.autoGuildBoss == true and (modes.gbText ~= "" and modes.gbText or "Guild Boss: checking...") or "Guild Boss: off",
 				(STATE.autoWorldBoss ~= true and "World Boss: off" or modes.wbText or modes.wbComesAt and "World Boss in " .. countdown(modes.wbComesAt - os.clock()) or "World Boss: checking...") .. " · joined " .. tostring(modes.wbFights or 0) .. "x",
-				string.format("Won %d stories (%d lost) · %d star replays · %d raids (%d lost) · %d boss rushes · %d element bosses (%d lost) · %d secret bosses · +%s gems", modes.stories, modes.storyLosses, modes.starReplays or 0, modes.raids, modes.raidLosses, modes.rushes, modes.erWins or 0, modes.erLosses or 0, modes.secrets or 0, shortNumber(modes.gems)),
 			}
+			do
+				-- Session totals: only what actually happened, so it stays short.
+				local parts = {}
+				for _, part in ipairs({
+					{ modes.stories, "stories" }, { modes.starReplays or 0, "star replays" }, { modes.raids, "raids" },
+					{ modes.rushes, "boss rushes" }, { modes.erWins or 0, "element bosses" }, { modes.secrets or 0, "secret bosses" },
+				}) do
+					if (tonumber(part[1]) or 0) > 0 then
+						parts[#parts + 1] = tostring(part[1]) .. " " .. part[2]
+					end
+				end
+				local lost = (modes.storyLosses or 0) + (modes.raidLosses or 0) + (modes.erLosses or 0)
+				rows[#rows + 1] = #parts == 0 and "Won this session: nothing yet"
+					or ("Won this session: " .. table.concat(parts, " · ") .. (lost > 0 and (" (" .. lost .. " lost)") or "") .. ((tonumber(modes.gems) or 0) > 0 and (" · +" .. shortNumber(modes.gems) .. " gems") or ""))
+			end
 			if modes.lastText ~= "" then
 				rows[#rows + 1] = "Last: " .. modes.lastText
 			end
@@ -6210,6 +6236,15 @@ local function installHub()
 			local okCap, petCap = pcall(Pets.Cap, d)
 			setInfo(STATE.auctionInfo, STATE.auctionText())
 			setInfo(STATE.sellInfo, STATE.sellText())
+			setInfo(gearInfo, (function()
+				local parts = {}
+				for _, part in ipairs({ { gear.equipped, "put on" }, { gear.crafted or 0, "crafted" }, { gear.salvaged, "salvaged" }, { gear.upgrades, "upgraded" }, { gear.breaks or 0, "limit broken" }, { gear.reforgeKept or 0, "reforged better" } }) do
+					if (tonumber(part[1]) or 0) > 0 then
+						parts[#parts + 1] = tostring(part[1]) .. " " .. part[2]
+					end
+				end
+				return string.format("Bag: %d/%s", STATE.gearCount(), tostring(Meta.GearCap or 100)) .. "\nThis session: " .. (#parts > 0 and table.concat(parts, " · ") or "nothing yet")
+			end)())
 			setInfo(extrasInfo, table.concat({
 				string.format("Pets: %s eggs · %s/%s pets · hatched %d, fused %d", tostring(okEggs and eggs or "?"), tostring(okCount and petCount or "?"), tostring(okCap and petCap or "?"), pets.hatched, pets.fused),
 				(function()
@@ -6218,7 +6253,6 @@ local function installHub()
 					local sk = STATE.skinState or { opened = 0, worn = 0 }
 					return string.format("Pet skin: %s · %s capsule tokens · opened %d", def and (def.name .. " (+" .. math.floor((Pets.SkinBoostOf(skinKey) or 0) * 100 + 0.5) .. "% HP/ATK)") or "none on your active pet", shortNumber(d.capSpins or 0), sk.opened)
 				end)(),
-				string.format("Gear: %d/%s in bag · put on %d, crafted %d, salvaged %d, upgraded %d, limit broke %d, reforged %d (better %d)", STATE.gearCount(), tostring(Meta.GearCap or 100), gear.equipped, gear.crafted or 0, gear.salvaged, gear.upgrades, gear.breaks or 0, gear.reforges or 0, gear.reforgeKept or 0),
 				string.format("Crests: %s tokens · %d/%d team heroes have one · rolled %d, upgraded %d", shortNumber(d.crestTokens or 0), crestsDone, #(d.team or {}), crest.rolls, crest.upgrades),
 				mealId and string.format("Ramen: %s for %d:%02d more · ate %d", mealName(mealId), mealLeftSec // 60, mealLeftSec % 60, ramen.eaten) or ("Ramen: no meal buff · ate " .. ramen.eaten),
 				"Tavern: " .. ((d.guild or "") == "" and "join a guild to use the tavern board" or (tavern.lastText ~= "" and tavern.lastText or ("sent " .. tavern.sent .. ", collected " .. tavern.collected))),
@@ -6335,7 +6369,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.16.0"
+STATE.version = "1.16.1"
 
 if running() then
 	elevate()
