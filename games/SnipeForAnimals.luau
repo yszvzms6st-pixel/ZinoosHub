@@ -64,6 +64,7 @@ local STATE = {
 	huntWeather = true,
 	snowGlobe = true,
 	gunGame = true,
+	gunGameGoal = "Highest Wave",
 	frostEvent = true,
 	adminAbuse = true,
 	autoEquip = true,
@@ -180,6 +181,7 @@ local SELL_KEEP_OPTIONS = { "Never sell Epic+", "Never sell Legendary+", "Never 
 local SPEED_OPTIONS = { "16", "24", "32", "50", "75", "100" }
 local BOARD_OPTIONS = { "Balanced (Money)", "Range", "Animals Caught", "Luck" }
 local PASS_OPTIONS = { "Best (Pass XP, then eggs)", "Aurora Eggs", "x2 Training", "x2 Money" }
+local GUN_GOAL_OPTIONS = { "Highest Wave", "Candy Canes" }
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
 local CHOICES = {
 	HuntMinutes = { key = "huntMinutes", options = MINUTE_OPTIONS, number = true },
@@ -188,6 +190,7 @@ local CHOICES = {
 	SellKeep = { key = "sellKeep", options = SELL_KEEP_OPTIONS },
 	BoardMode = { key = "boardMode", options = BOARD_OPTIONS },
 	PassBuy = { key = "passBuy", options = PASS_OPTIONS },
+	GunGameGoal = { key = "gunGameGoal", options = GUN_GOAL_OPTIONS },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	WindTheme = { key = "windTheme" },
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
@@ -357,6 +360,13 @@ local function fire(name, ...)
 end
 -- The game now takes a second argument: whether Lucky Snipe is on. A shot
 -- with only the herd id is ignored, so nothing is caught.
+-- Since the Dec 15 update every shot (and training boost) also carries a number
+-- that goes up by one each time, the way the game counts its own.
+local counters = { shot = 0, boost = 0 }
+function counters.nextShot()
+	counters.shot += 1
+	return counters.shot
+end
 local function luckySnipeOn()
 	if type(LuckySnipeSwitch) == "table" and type(LuckySnipeSwitch.isOn) == "function" then
 		local ok, on = pcall(LuckySnipeSwitch.isOn)
@@ -635,7 +645,10 @@ do
 		end
 	end
 	local function frame()
-		if STATE.freeMouse == true and running() and scoped() then
+		-- Also in the Gun Game while the hub plays it: it aims the camera itself,
+		-- so your mouse stays yours (moving it doesn't fight the aim).
+		local autoGun = STATE.gunGame == true and type(STATE.inGunGame) == "function" and STATE.inGunGame()
+		if STATE.freeMouse == true and running() and (scoped() or autoGun) then
 			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
 			UserInputService.MouseIconEnabled = true
 		end
@@ -646,7 +659,7 @@ do
 end
 
 -- Hunting -----------------------------------------------------------------------
-local hunt = { lastShot = 0, lockUntil = 0, shots = {} }
+local hunt = { lastShot = 0, lockUntil = 0, shots = {}, gone = {}, refusedAt = 0, refusedRun = 0 }
 local far = { cache = {}, next = 1, misses = {}, skip = {}, watched = "", activeStage = nil }
 -- The server only lists and spawns animals for the stages you're watching
 -- (HerdWatch, max Herd.MaxStagesDrawn). Keep the stages your scope looks at,
@@ -1199,7 +1212,7 @@ local function bestTarget()
 	local best, bestScore, bestValue, bestWhy = nil, -1, 0, nil
 	for _, model in ipairs(view and view:GetChildren() or {}) do
 		local id = model:GetAttribute("HerdId")
-		if id and model:IsA("Model") then
+		if id and model:IsA("Model") and (hunt.gone[id] or 0) < os.clock() then
 			local okPivot, pivot = pcall(model.GetPivot, model)
 			if okPivot then
 				local okShoot, can = pcall(ScopeReach.canShoot, LocalPlayer, pivot.Position.Z)
@@ -1236,6 +1249,17 @@ local function bestTarget()
 	return best, bestValue
 end
 do
+	-- "It got away!": that animal is gone on the server, so stop shooting it.
+	local refused = Remotes:FindFirstChild("HerdRefused")
+	if refused then
+		trackConnection(refused.OnClientEvent:Connect(function(id, reason)
+			if reason == "Gone" and id ~= nil then
+				hunt.gone[id] = os.clock() + 30
+				hunt.refusedRun += 1
+				hunt.refusedAt = os.clock()
+			end
+		end))
+	end
 	local kill = Remotes:FindFirstChild("HerdKill")
 	if kill then
 		trackConnection(kill.OnClientEvent:Connect(function(id, userId, name, scale, mutation, ...)
@@ -1247,6 +1271,7 @@ do
 				end
 				return
 			end
+			hunt.refusedRun = 0
 			playShot(id, name, scale, mutation, { ... })
 			for _, entry in pairs(far.cache) do
 				for index2 = #entry.list, 1, -1 do
@@ -1407,7 +1432,7 @@ local function stepHunt()
 		end
 		hunt.lastShot = os.clock()
 		fire("ShotFx", Vector3.new(0, tonumber(farHerd.Y) or 0, tonumber(farHerd.Z) or 0))
-		fire("HerdShoot", farHerd.Id, luckySnipeOn())
+		fire("HerdShoot", farHerd.Id, luckySnipeOn(), counters.nextShot())
 		stats.shots += 1
 		hunt.target = farHerd.Name
 		-- An animal that won't go down after a few shots gets skipped for a bit.
@@ -1452,11 +1477,16 @@ local function stepHunt()
 			hunt.shots[id] = { model = copy, hit = pivot.Position, time = os.clock() }
 		end
 	end
-	fire("HerdShoot", id, luckySnipeOn())
+	fire("HerdShoot", id, luckySnipeOn(), counters.nextShot())
 	stats.shots += 1
 	hunt.target = target.Name
 	local reason = hunt.why == "quest" and " · for your quest" or hunt.why == "index" and " · new for your Index" or ""
 	STATE.status = string.format("Hunting · %s ($%s/s)%s · Stage %s", target.Name, shortNumber(value), reason, tostring(reachStage()))
+	if hunt.refusedRun >= 40 and os.clock() - hunt.refusedAt < 10 then
+		-- Every shot comes back "It got away!" (the game's own shots too): the
+		-- server isn't letting this account catch right now.
+		STATE.status = "Hunting · the game keeps saying \"It got away!\" on every shot. Try rejoining another server"
+	end
 end
 
 -- Training (AFK station) ----------------------------------------------------------
@@ -1503,7 +1533,8 @@ local function stepTrain()
 	end
 	if STATE.trainBoost == true and os.clock() - trainState.boostAt > ((AfkConfig and AfkConfig.Boost and tonumber(AfkConfig.Boost.Cooldown)) or 2.5) + 0.1 then
 		trainState.boostAt = os.clock()
-		fire("AfkBoost")
+		counters.boost += 1
+		fire("AfkBoost", counters.boost)
 	end
 	local passLeft = STATE.passTrainLeft()
 	STATE.status = passLeft and string.format("Training · for your Christmas Pass · %s shots to go", shortNumber(passLeft))
@@ -2629,6 +2660,10 @@ do
 		return attr("GunGame") == true
 	end
 	STATE.inGunGame = inside
+	-- Highest Wave: survive first, kills second.
+	function gg.pushing()
+		return STATE.gunGameGoal ~= "Candy Canes"
+	end
 
 	-- The game's plan: every gun with its damage, speed and kills needed.
 	local planRaw, plan
@@ -2687,7 +2722,7 @@ do
 		-- swapping guns back and forth loses the spin-up.
 		local boss = gg.boss == true or (gg.target ~= nil and gg.target.Name == "Nutcracker")
 		local best, bestWorth = held, -1
-		if last < #guns and not boss then
+		if last < #guns and not boss and not gg.pushing() then
 			best = last
 		else
 			for index = 1, last do
@@ -2840,9 +2875,24 @@ do
 			if entry.mob.Name == "Nutcracker" then
 				score += 30
 			end
-			-- Nearly dead ones first: kills unlock the better guns.
 			local damage = gun and (tonumber(gun.Damage) or 50) * (tonumber(gun.Pellets) or 1) or 50
-			score += math.min((tonumber(entry.mob:GetAttribute("HP")) or damage) / damage, 12) * 1.5
+			if gg.pushing() then
+				-- Whatever is about to reach you dies first: fast goblins and
+				-- anything running straight at you.
+				local toward = (from - entry.pos) * Vector3.new(1, 0, 1)
+				local closing = toward.Magnitude > 0.1 and Vector3.new(entry.vel.X, 0, entry.vel.Z):Dot(toward.Unit) or 0
+				score -= math.clamp(closing, 0, 40) * 0.6
+				if (entry.mob.Name == "FrostGoblin" or entry.mob.Name == "PresentMimic") and distance < 40 then
+					score -= 12
+				end
+				if distance < 18 then
+					score -= 15
+				end
+				score += math.min((tonumber(entry.mob:GetAttribute("HP")) or damage) / damage, 12) * 0.5
+			else
+				-- Nearly dead ones first: kills unlock the better guns.
+				score += math.min((tonumber(entry.mob:GetAttribute("HP")) or damage) / damage, 12) * 1.5
+			end
 			entry.score = (entry.shut or distance > range) and math.huge or score
 		end
 		table.sort(list, function(a, b)
@@ -2950,10 +3000,18 @@ do
 			local ahead = entry.pos + Vector3.new(entry.vel.X, 0, entry.vel.Z) * 0.4
 			local distance = math.max(flat(spot, ahead), 1)
 			if entry.shut then
-				total += gg.waking and 0 or distance < 14 and 4 or 0
+				-- A closed present is a mimic waiting to jump out: in Highest Wave
+				-- mode give it room so it doesn't wake up right next to you.
+				total += gg.waking and 0 or distance < (gg.safe and 20 or 14) and (gg.safe and 10 or 4) or 0
 			elseif distance < 70 then
 				local big = entry.mob.Name == "Nutcracker" or entry.mob:GetAttribute("Grown") ~= nil
-				total += (distance < (big and 26 or 12) and 12 or 0) + (big and 150 or 60) / distance
+				local near = big and 26 or 12
+				local weight = big and 150 or 60
+				if gg.safe then
+					near += 6
+					weight *= (entry.mob.Name == "FrostGoblin" or entry.mob.Name == "PresentMimic") and 1.6 or 1.2
+				end
+				total += (distance < near and 12 or 0) + weight / distance
 			end
 		end
 		local clock = os.clock()
@@ -2990,6 +3048,9 @@ do
 		if (tonumber(attr("GunGameHP")) or 100) < 50 then
 			ideal += 15
 		end
+		if gg.safe then
+			ideal += 10
+		end
 		local focus = entry or list[1]
 		if gg.boss or (focus and (focus.mob.Name == "Nutcracker" or focus.mob:GetAttribute("Grown") ~= nil)) then
 			ideal = math.max(ideal, 45)
@@ -3008,9 +3069,10 @@ do
 		-- Boxed in (3+ close, or low HP with any close): stop lining up shots and
 		-- just get out through the widest gap.
 		local close, hp = 0, tonumber(attr("GunGameHP")) or 100
+		local reach = gg.safe and 22 or 16
 		for _, other in ipairs(list) do
-			if not other.shut and flat(here, other.pos) < 16 then
-				close += 1
+			if not other.shut and flat(here, other.pos) < reach then
+				close += (gg.safe and (other.mob.Name == "FrostGoblin" or other.mob.Name == "PresentMimic")) and 1.5 or 1
 			end
 		end
 		local incoming = false
@@ -3019,7 +3081,7 @@ do
 				incoming = true
 			end
 		end
-		local crowded = not gg.waking and (incoming or close >= 3 or (hp < 40 and close >= 1))
+		local crowded = not gg.waking and (incoming or close >= (gg.safe and 2 or 3) or (hp < (gg.safe and 60 or 40) and close >= 1))
 		gg.crowded = crowded
 		local function gap(spot)
 			local nearest = math.huge
@@ -3029,7 +3091,7 @@ do
 					nearest = math.min(nearest, flat(spot, ahead))
 				end
 			end
-			return math.min(nearest, 30)
+			return math.min(nearest, gg.safe and 40 or 30)
 		end
 		local function engage(spot)
 			if not focus or crowded then
@@ -3118,7 +3180,7 @@ do
 		end
 	end
 	hubCleanup(stopPlaying)
-	local function canes()
+	function gg.caneCount()
 		return tonumber(attr("CandyCanes")) or 0
 	end
 	local function play()
@@ -3144,6 +3206,7 @@ do
 			return
 		end
 		refreshSight()
+		gg.safe = gg.pushing()
 		pickGun()
 		local list = scan()
 		gg.boss = false
@@ -3174,11 +3237,12 @@ do
 			local ok, err = pcall(function()
 				if inside() and not gg.was then
 					gg.was = true
-					gg.canes, gg.kills, gg.wave = canes(), 0, 0
+					gg.canes, gg.kills, gg.wave = gg.caneCount(), 0, 0
 					gg.earned, gg.paid = 0, nil
+					gg.bestBefore = tonumber(attr("GunGameDayWave")) or 0
 				end
 				-- Count only canes coming in, so Pass buys mid-run don't hide them.
-				local nowCanes = canes()
+				local nowCanes = gg.caneCount()
 				if inside() and nowCanes > (gg.canes or nowCanes) then
 					gg.earned = (gg.earned or 0) + nowCanes - gg.canes
 				end
@@ -3190,7 +3254,8 @@ do
 					gg.was = false
 					if STATE.gunGame == true then
 						local won = math.max(gg.paid or 0, gg.earned or 0)
-						notify("Gun Game finished", string.format("Wave %d  ·  %d kills  ·  +%s Candy Canes", gg.wave or 0, gg.kills or 0, shortNumber(math.max(won, 0))))
+						local record = (gg.wave or 0) > (gg.bestBefore or 0) and "  ·  New best today!" or ""
+						notify("Gun Game finished", string.format("Wave %d  ·  %d kills  ·  +%s Candy Canes%s", gg.wave or 0, gg.kills or 0, shortNumber(math.max(won, 0)), record))
 					end
 				end
 				if STATE.gunGame == true and inside() then
@@ -3209,7 +3274,7 @@ do
 		end
 	end)
 
-	local function zone()
+	function gg.zone()
 		for _, part in ipairs(game:GetService("CollectionService"):GetTagged("SleighRunPortalZone")) do
 			if part:IsA("BasePart") and part:IsDescendantOf(Workspace) then
 				return part
@@ -3230,7 +3295,7 @@ do
 		if not open or not untilAt or untilAt - now() < 8 then
 			return false
 		end
-		local door = zone()
+		local door = gg.zone()
 		if not door then
 			return false
 		end
@@ -3290,14 +3355,16 @@ do
 	STATE.gunGameText = function()
 		if inside() then
 			local won = gg.earned or 0
-			return string.format("Wave %d  ·  %d enemies left  ·  %d kills\n%d HP  ·  +%s Candy Canes this run", tonumber(runInfo("Wave")) or 0, tonumber(runInfo("Left")) or 0, tonumber(attr("GunGameKills")) or 0, math.ceil(tonumber(attr("GunGameHP")) or 0), shortNumber(math.max(won, 0)))
+			return string.format("Wave %d  ·  %d enemies left  ·  %d kills\n%d HP  ·  +%s Candy Canes this run\nBest today: wave %d", tonumber(runInfo("Wave")) or 0, tonumber(runInfo("Left")) or 0, tonumber(attr("GunGameKills")) or 0, math.ceil(tonumber(attr("GunGameHP")) or 0), shortNumber(math.max(won, 0)), tonumber(attr("GunGameDayWave")) or 0)
 		end
+		local best = tonumber(attr("GunGameDayWave")) or 0
+		local bestText = best > 0 and string.format("\nBest today: wave %d", best) or ""
 		local open, untilAt = portal()
 		if not untilAt then
-			return "The Christmas Portal isn't running right now"
+			return "The Christmas Portal isn't running right now" .. bestText
 		end
 		local left = math.max(0, math.floor(untilAt - now()))
-		return string.format(open and "The portal is open  ·  closes in %d:%02d" or "The portal opens in %d:%02d", left // 60, left % 60)
+		return string.format(open and "The portal is open  ·  closes in %d:%02d" or "The portal opens in %d:%02d", left // 60, left % 60) .. bestText
 	end
 end
 
@@ -4826,6 +4893,11 @@ local function installHub()
 
 		local gunBox = section(huntTab, "Gun Game", "swords")
 		toggle(gunBox, "Auto Gun Game", "gunGame", "Every half hour the Christmas Portal opens. Goes in, shoots the waves, dodges and unlocks the next guns, for Candy Canes. Goes back to hunting after. Never buys the Robux respawn")
+		choice(gunBox, "Gun Game Goal", "Highest Wave: plays it safe to last as long as it can, for the daily best-wave board. Shoots whatever is rushing you first, keeps its distance, runs from crowds early and always uses your best gun. Candy Canes: goes for kills and holds your newest gun until every gun is unlocked", GUN_GOAL_OPTIONS, function()
+			return STATE.gunGameGoal
+		end, function(option)
+			STATE.gunGameGoal = option
+		end)
 		gunGameInfo = info(gunBox, "Christmas Portal", "Loading")
 
 		local boardBox = section(huntTab, "Leaderboard Mode", "trophy")
@@ -4901,7 +4973,7 @@ local function installHub()
 			STATE.speed = tonumber(option) or STATE.speed
 		end)
 
-		toggle(moveBox, "Free Mouse While Sniping", "freeMouse", "The scope locks your mouse to the middle of the screen. This keeps it free so you can click the hub, other windows and so on while it snipes")
+		toggle(moveBox, "Free Mouse While Sniping", "freeMouse", "The scope and the Gun Game lock your mouse to the middle of the screen. This keeps it free so you can click the hub, other windows and so on while it snipes or plays the Gun Game")
 
 		local clientBox = section(playerTab, "Performance & AFK", "cpu")
 		toggle(clientBox, "Anti AFK", "antiAfk")
@@ -5217,7 +5289,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.9.4"
+STATE.version = "1.10.0"
 
 if running() then
 	elevate()
