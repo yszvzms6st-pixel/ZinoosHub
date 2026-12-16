@@ -206,7 +206,7 @@ local FLAG_KEYS = {
 local KEY_OPTIONS = { "RightControl", "RightShift", "LeftAlt", "Insert", "End", "Home" }
 local CHOICES = {
 	SummonCount = { key = "summonCount", options = { "x1", "x10", "x50" } },
-	TeamStyle = { key = "teamStyle", options = { "Healer + Tank", "Max Power" } },
+	TeamStyle = { key = "teamStyle", options = { "Healer + Tank", "Tank + 3 Damage", "Max Power" } },
 	SummonBanner = { key = "summonBanner", options = { "Auto", "Standard", "Limited Banner" } },
 	KeepGems = { key = "keepGems", options = { "0", "1K", "5K", "10K", "25K", "50K", "100K" } },
 	AuctionMax = { key = "auctionMax", options = { "Auto", "50K", "100K", "250K", "500K", "1M", "2.5M", "5M" } },
@@ -503,6 +503,17 @@ local function pickTrainee(d)
 		return train.key
 	end
 	train.checkedAt = os.clock()
+	-- The team picker knows who it's missing; the power check below is only the
+	-- backup for when it can't tell.
+	if STATE.wantedTrainee then
+		local ok, key, replaces = pcall(STATE.wantedTrainee, d)
+		if ok then
+			train.key, train.weakest, train.planned = key, replaces, true
+			train.text = key and "" or "Everyone in your best team is trained"
+			return key
+		end
+	end
+	train.planned = false
 	local weakest, weakPower = nil, math.huge
 	-- In a Healer + Tank team only the damage heroes are compared: the
 	-- healer and tank train inside the team.
@@ -1193,208 +1204,466 @@ local function stepAwaken()
 	end
 end
 
--- Best team: starts from the strongest single heroes, then swaps one at a time
--- while the game's team power goes up (team bonuses count). It only changes
--- the team when the new one is clearly stronger, because a team change
+-- Auto Best Team only changes the team when it has to, because a team change
 -- restarts the wave.
 local team = { nextAt = 0, lastText = "" }
-local function bestTeam(d)
-	local owned = {}
-	for key in pairs(d.owned) do
-		table.insert(owned, { key = key, power = soloPower(d, key) })
-	end
-	table.sort(owned, function(a, b)
-		return a.power > b.power
-	end)
-	local size = math.min(teamSize(), #owned)
-	local pick = {}
-	for index = 1, size do
-		pick[index] = owned[index].key
-	end
-	local best = rankPower(d, pick)
-	-- Every hero is tried: some only shine next to a team-up partner.
-	local pool = #owned
-	for _ = 1, 3 do
-		local improved = false
-		for slot = 1, size do
-			for index = 1, pool do
-				local key = owned[index].key
-				if not table.find(pick, key) then
-					local try = table.clone(pick)
-					try[slot] = key
-					local power = rankPower(d, try)
-					if power > best then
-						best, pick, improved = power, try, true
-					end
-				end
-			end
-		end
-		if not improved then
-			break
-		end
-	end
-	return pick, best
-end
--- Role team ("Healer + Tank"). The game's own power targets assume a team of
--- tank + damage + damage + healer, and its power number only counts healing at
--- 0.3x even though a healer heals all 4 heroes on every hit. Slot 1 stands at
--- the front (enemies hit it first), slot 4 at the back.
--- Heroes in the team get kill XP (about 1.3K a minute each), so an untrained
--- healer or tank is trained by putting it in the team: the healer first (it's
--- targeted last so it survives), then the tank, which goes to the front once
--- it's level 60.
-local TEAM_STYLE_OPTIONS = { "Healer + Tank", "Max Power" }
+-- Team picker. Both styles work from the same three things:
+--   1. The priority list below: these heroes are picked first when owned.
+--   2. Power WITH gear: every hero is rated wearing the gear it would really
+--      get. With Auto Equip on that's the best matching pieces in the bag
+--      (gear moves to whoever joins), with it off it's what the hero wears now.
+--   3. Gear that fits the role: tanks want HP and Defense, damage heroes ATK,
+--      Special and Crit, healers and supports Energy, Attack Speed and Special.
+-- A hero that isn't trained yet is trained on the bench first (see
+-- STATE.wantedTrainee), so a level 1 favourite never loses you a raid.
+local TEAM_STYLE_OPTIONS = { "Healer + Tank", "Tank + 3 Damage", "Max Power" }
 local ROLE_READY_LEVEL = 60
 local function roleReady(d, key)
 	return levelOf(d, key) >= ROLE_READY_LEVEL or (type(d.evo) == "table" and d.evo[key] == true)
 end
-local roleCache = { at = -math.huge }
-local function bestOfClass(d, class)
-	local best, bestPotential
-	for key in pairs(d.owned) do
-		if classOf(key) == class then
-			local potential = heroPotential(d, key)
-			if not best or potential > bestPotential then
-				best, bestPotential = key, potential
+local roleCache = { text = "" }
+STATE.roleState = roleCache
+do
+	local Equip = gameModule(Shared, "Equip")
+	local PRIORITY = { "soulking", "herox", "lioness", "moonfang", "sorcerer", "overseer", "scientist", "golden", "goddess" }
+	-- How much a favourite counts for in Max Power, on top of its real power.
+	local BONUS = { soulking = 0.5, herox = 0.3, lioness = 0.28, moonfang = 0.26, sorcerer = 0.15, overseer = 0.15, scientist = 0.08, golden = 0.05, goddess = 0.05 }
+	local RANK = {}
+	for index, key in ipairs(PRIORITY) do
+		RANK[key] = index
+	end
+	local GEAR_WEIGHTS = {
+		tank = { hp = 1, dr = 1, dodge = 0.5, heal = 0.2, ls = 0.3, en = 0.2, atk = 0.1, sp = 0.1 },
+		damage = { atk = 1, sp = 0.9, crit = 0.8, critDmg = 0.8, spd = 0.6, en = 0.5, ls = 0.2, hp = 0.1, dr = 0.1 },
+		support = { en = 1, spd = 0.9, sp = 0.9, atk = 0.5, crit = 0.2, critDmg = 0.2, hp = 0.2, dr = 0.2 },
+		healer = { en = 1, spd = 0.9, heal = 0.9, sp = 0.8, atk = 0.6, hp = 0.2, dr = 0.2 },
+	}
+	local PLACE = { tank = 1, fighter = 2, ranged = 3, support = 4, healer = 5 }
+	local function roleOf(key)
+		local class = classOf(key)
+		return GEAR_WEIGHTS[class] and class or "damage"
+	end
+	roleCache.roleOf = roleOf
+
+	-- Gear scores, remembered for a few seconds. A stat counts compared to the
+	-- best one in the bag; fit is how much of the piece is useful for the role.
+	local function gearBook(d)
+		local book = roleCache.book
+		if book and book.gear == d.gear and os.clock() - book.at < 5 then
+			return book
+		end
+		book = { gear = d.gear, at = os.clock(), values = {}, top = {}, scores = {}, lists = {} }
+		for id, piece in pairs(type(d.gear) == "table" and d.gear or {}) do
+			local ok, values = pcall(Equip.Value, piece)
+			if ok and type(values) == "table" then
+				book.values[id] = values
+				for stat, amount in pairs(values) do
+					book.top[stat] = math.max(book.top[stat] or 0, tonumber(amount) or 0)
+				end
 			end
 		end
+		roleCache.book = book
+		return book
 	end
-	return best
-end
--- A healer gives up its spot when a bench damage hero would add this much more
--- team power. Tested on Abyss raids and waves: tank + 3 Secrets wins as often as
--- tank + 2 Secrets + healer, but faster, and gets further in waves. Dropping the
--- tank as well loses most Abyss raids, so the tank always stays.
-local HEALER_SWAP_GAIN = 1.10
-local function roleTeam(d, forRun, noHealer)
-	if os.clock() - roleCache.at > 120 or roleCache.owned ~= d.owned then
-		roleCache.at, roleCache.owned = os.clock(), d.owned
-		roleCache.tank = bestOfClass(d, "tank")
-		roleCache.healer = bestOfClass(d, "healer")
-	end
-	local tank, healer = roleCache.tank, roleCache.healer
-	if tank and d.owned[tank] == nil then
-		tank = nil
-	end
-	if healer and d.owned[healer] == nil then
-		healer = nil
-	end
-	local benchedHealer
-	if noHealer then
-		healer, benchedHealer = nil, healer
-	end
-	-- One untrained role hero at a time, healer first.
-	local healerReady = healer and roleReady(d, healer)
-	local useTank = tank and (healerReady or not healer)
-	local tankReady = useTank and roleReady(d, tank)
-	-- Story, raids and boss rush get the strongest READY team: a hero still
-	-- training only plays normal waves (where it gets its kill XP).
-	if forRun then
-		if healer and not healerReady then
-			healer = nil
+	function roleCache.gearScore(d, key, id)
+		local book = gearBook(d)
+		local role = roleOf(key)
+		local scores = book.scores[role]
+		if not scores then
+			scores = {}
+			book.scores[role] = scores
 		end
-		if useTank and not tankReady then
-			useTank = false
+		if not scores[id] then
+			local score, total = 0, 0
+			for stat, amount in pairs(book.values[id] or {}) do
+				local share = (book.top[stat] or 0) > 0 and (tonumber(amount) or 0) / book.top[stat] or 0
+				score += share * (GEAR_WEIGHTS[role][stat] or 0)
+				total += share
+			end
+			scores[id] = { score = score, fit = total > 0 and math.min(1, score / total) or 0 }
+		end
+		return scores[id].score, scores[id].fit
+	end
+	-- The two pieces a hero would play with.
+	local function gearFor(d, key, used)
+		if STATE.autoGear ~= true or type(d.gear) ~= "table" then
+			return type(d.equip) == "table" and d.equip[key] or {}
+		end
+		local book = gearBook(d)
+		local role = roleOf(key)
+		local list = book.lists[role]
+		if not list then
+			list = {}
+			for id in pairs(book.values) do
+				table.insert(list, id)
+			end
+			table.sort(list, function(a, b)
+				local sa, sb = roleCache.gearScore(d, key, a), roleCache.gearScore(d, key, b)
+				if sa ~= sb then
+					return sa > sb
+				end
+				return a < b
+			end)
+			book.lists[role] = list
+		end
+		local slots = tonumber(Meta.GearSlots) or 2
+		local pick, kinds = {}, {}
+		for _, id in ipairs(list) do
+			local piece = d.gear[id]
+			if piece and not used[id] and not kinds[piece.t] then
+				kinds[piece.t], used[id] = true, true
+				table.insert(pick, id)
+				if #pick >= slots then
+					break
+				end
+			end
+		end
+		return pick
+	end
+	-- Team power with gear on, times how well that gear fits. An empty slot
+	-- counts as no fit, so a fully geared hero beats one that's missing gear.
+	local function gearedPower(d, keys)
+		local slots = tonumber(Meta.GearSlots) or 2
+		local equip, used, fit = {}, {}, 0
+		for _, key in ipairs(keys) do
+			local pieces = gearFor(d, key, used)
+			equip[key] = pieces
+			for slot = 1, slots do
+				local id = pieces[slot]
+				if id and id ~= "" and type(d.gear) == "table" and d.gear[id] then
+					local _, share = roleCache.gearScore(d, key, id)
+					fit += share
+				end
+			end
+		end
+		local proxy = setmetatable({ team = keys, equip = equip }, { __index = d })
+		local ok, power = pcall(Meta.TeamPower, proxy)
+		return (ok and tonumber(power) or 0) * (1 + 0.3 * fit / math.max(1, #keys * slots))
+	end
+	roleCache.gearedPower = gearedPower
+
+	local function newContext(d, trained)
+		local ctx = { d = d, trained = trained == true, values = {}, best = 0 }
+		if ctx.trained then
+			local lv, evo = {}, {}
+			for key in pairs(d.owned) do
+				lv[key], evo[key] = maxLevelOf(d, key), true
+			end
+			ctx.d = setmetatable({ lv = lv, evo = evo }, { __index = d })
+		else
+			for key in pairs(d.owned) do
+				ctx.best = math.max(ctx.best, soloPower(d, key))
+			end
+		end
+		ctx.inTeam = {}
+		for _, key in ipairs(d.team or {}) do
+			ctx.inTeam[key] = true
+		end
+		return ctx
+	end
+	local function value(ctx, key)
+		if not ctx.values[key] then
+			local power = gearedPower(ctx.d, { key })
+			-- The hero that's already in (or already being trained) keeps its
+			-- spot in a close call, so the team doesn't flip back and forth.
+			if ctx.inTeam[key] or (ctx.trained and train.key == key) then
+				power *= 1.05
+			end
+			ctx.values[key] = power
+		end
+		return ctx.values[key]
+	end
+	-- Trained, or at least half as strong as your best hero (so new accounts
+	-- can use their favourites straight away).
+	local function usable(ctx, key)
+		return ctx.trained or roleReady(ctx.d, key) or soloPower(ctx.d, key) >= ctx.best * 0.5
+	end
+	-- Priority heroes first, in order. Two that are next to each other swap when
+	-- the lower one is clearly stronger with its gear. Everyone else follows by
+	-- power with gear.
+	local function ordered(ctx, accept)
+		local first, rest = {}, {}
+		for _, key in ipairs(PRIORITY) do
+			if ctx.d.owned[key] ~= nil and accept(key) and usable(ctx, key) then
+				table.insert(first, key)
+			end
+		end
+		local index = 1
+		while index < #first do
+			local a, b = first[index], first[index + 1]
+			if a ~= "soulking" and value(ctx, b) > value(ctx, a) * 1.15 then
+				first[index], first[index + 1] = b, a
+				index += 1
+			end
+			index += 1
+		end
+		for key in pairs(ctx.d.owned) do
+			if not RANK[key] and accept(key) and usable(ctx, key) then
+				table.insert(rest, key)
+			end
+		end
+		table.sort(rest, function(a, b)
+			local va, vb = value(ctx, a), value(ctx, b)
+			if va ~= vb then
+				return va > vb
+			end
+			return a < b
+		end)
+		return table.move(rest, 1, #rest, #first + 1, first)
+	end
+	local function ofClass(class)
+		return function(key)
+			return classOf(key) == class
 		end
 	end
-	local fixed = {}
-	if healer then
-		table.insert(fixed, healer)
+	local function isDamage(key)
+		return roleOf(key) == "damage"
 	end
-	if useTank then
-		table.insert(fixed, tank)
+	-- Slots 1-2 are the front row, 3-4 the back row: tank, fighters, ranged,
+	-- support, healer. A role hero still training always stands at the very back.
+	local function place(keys, trainee)
+		local at = {}
+		for index, key in ipairs(keys) do
+			at[key] = index
+		end
+		table.sort(keys, function(a, b)
+			local pa = a == trainee and 9 or PLACE[classOf(a)] or 3
+			local pb = b == trainee and 9 or PLACE[classOf(b)] or 3
+			if pa ~= pb then
+				return pa < pb
+			end
+			return at[a] < at[b]
+		end)
+		return keys
 	end
-	local need = teamSize() - #fixed
-	local pool = {}
-	for key in pairs(d.owned) do
-		local class = classOf(key)
-		if class ~= "tank" and class ~= "healer" then
-			table.insert(pool, { key = key, power = soloPower(d, key) })
+
+	local function composeRoles(ctx, forRun)
+		local info = {}
+		local wantHealer = STATE.teamStyle ~= "Tank + 3 Damage"
+		local tank = ordered(ctx, ofClass("tank"))[1]
+		local healer = wantHealer and ordered(ctx, ofClass("healer"))[1] or nil
+		-- Nobody trained for the job yet: one at a time learns it in the team on
+		-- normal waves, the healer first. Runs go with the heroes that are ready.
+		if not forRun then
+			if wantHealer and not healer then
+				healer = ordered(newContext(ctx.d, true), ofClass("healer"))[1]
+				info.trainee = healer
+			elseif not tank then
+				tank = ordered(newContext(ctx.d, true), ofClass("tank"))[1]
+				info.trainee = tank
+			end
 		end
-	end
-	table.sort(pool, function(a, b)
-		return a.power > b.power
-	end)
-	-- Pick the damage heroes with the game's team power (team bonuses count).
-	local damage = {}
-	for index = 1, math.min(need, #pool) do
-		damage[index] = pool[index].key
-	end
-	local function compose(list)
-		local team = {}
-		if tankReady then
-			table.insert(team, tank)
+		local keys = {}
+		if tank then
+			table.insert(keys, tank)
 		end
-		for _, key in ipairs(list) do
-			table.insert(team, key)
+		local spots = teamSize() - #keys - (healer and 1 or 0)
+		local pool = ordered(ctx, isDamage)
+		-- Sorcerer King + Pure-White Devil: +30% ATK, +30% Special, +20% DEF.
+		if tank == "overseer" then
+			local at = table.find(pool, "sorcerer")
+			if at and at > spots and spots > 0 then
+				table.remove(pool, at)
+				table.insert(pool, spots, "sorcerer")
+			end
 		end
-		if healer then
-			table.insert(team, healer)
-		end
-		if useTank and not tankReady then
-			-- Still training: safest at the very back.
-			table.insert(team, tank)
-		end
-		return team
-	end
-	local best = rankPower(d, compose(damage))
-	local poolSize = #pool
-	for _ = 1, 2 do
-		local improved = false
-		for slot = 1, #damage do
-			for index = 1, poolSize do
-				local key = pool[index].key
-				if not table.find(damage, key) then
-					local try = table.clone(damage)
-					try[slot] = key
-					local power = rankPower(d, compose(try))
-					if power > best then
-						best, damage, improved = power, try, true
+		for _, accept in ipairs({ ofClass("support"), ofClass("tank"), ofClass("healer") }) do
+			if #pool < spots then
+				for _, key in ipairs(ordered(ctx, accept)) do
+					if key ~= tank and key ~= healer then
+						table.insert(pool, key)
 					end
 				end
 			end
 		end
-		if not improved then
-			break
+		for index = 1, math.min(spots, #pool) do
+			table.insert(keys, pool[index])
+		end
+		if healer then
+			table.insert(keys, healer)
+		end
+		info.tank, info.healer = tank, healer
+		return place(keys, info.trainee), info
+	end
+
+	local function teamScore(ctx, keys)
+		local bonus = 0
+		for _, key in ipairs(keys) do
+			bonus += BONUS[key] or 0
+		end
+		local score = gearedPower(ctx.d, keys) * (1 + bonus / math.max(1, #keys))
+		if table.find(keys, "sorcerer") and table.find(keys, "overseer") then
+			score *= 1.15
+		end
+		return score
+	end
+	roleCache.score = function(d, keys)
+		return teamScore({ d = d }, keys)
+	end
+	local function composePower(ctx)
+		local all = {}
+		for key in pairs(ctx.d.owned) do
+			if usable(ctx, key) then
+				table.insert(all, key)
+			end
+		end
+		table.sort(all, function(a, b)
+			local va = value(ctx, a) * (1 + (BONUS[a] or 0))
+			local vb = value(ctx, b) * (1 + (BONUS[b] or 0))
+			if va ~= vb then
+				return va > vb
+			end
+			return a < b
+		end)
+		local size = math.min(teamSize(), #all)
+		local function climb(keys)
+			local best = teamScore(ctx, keys)
+			for _ = 1, 3 do
+				local improved = false
+				for slot = 1, size do
+					for index, key in ipairs(all) do
+						if (index <= 14 or RANK[key]) and not table.find(keys, key) then
+							local try = table.clone(keys)
+							try[slot] = key
+							local score = teamScore(ctx, try)
+							if score > best then
+								best, keys, improved = score, try, true
+							end
+						end
+					end
+				end
+				if not improved then
+					break
+				end
+			end
+			return keys, best
+		end
+		local keys, best = climb(table.move(all, 1, size, 1, {}))
+		if size >= 2 and table.find(all, "sorcerer") and table.find(all, "overseer") then
+			local pair = { "sorcerer", "overseer" }
+			for _, key in ipairs(all) do
+				if #pair < size and not table.find(pair, key) then
+					table.insert(pair, key)
+				end
+			end
+			local other, score = climb(pair)
+			if score > best then
+				keys = other
+			end
+		end
+		return place(keys), {}
+	end
+
+	-- Why these heroes, and why a favourite you own is on the bench.
+	local function explain(d, keys, info, style)
+		local lines = {}
+		local function name(key)
+			return heroName(key, d)
+		end
+		local damage = {}
+		for _, key in ipairs(keys) do
+			if key ~= info.tank and key ~= info.healer then
+				table.insert(damage, name(key))
+			end
+		end
+		if style == "Max Power" then
+			table.insert(lines, "Strongest 4 with gear on, favourites first: " .. table.concat(damage, ", "))
+		else
+			if info.tank then
+				table.insert(lines, name(info.tank) .. (info.trainee == info.tank and " is learning to tank (at the back for now)" or " tanks up front (best tank you have ready)"))
+			end
+			table.insert(lines, table.concat(damage, ", ") .. " do the damage (highest on the priority list)")
+			if info.healer then
+				table.insert(lines, name(info.healer) .. (info.trainee == info.healer and " is training as your healer" or " heals from the back"))
+			end
+		end
+		if table.find(keys, "sorcerer") and table.find(keys, "overseer") then
+			table.insert(lines, "Team-Up on: +30% ATK, +30% Special, +20% DEF")
+		end
+		local out = {}
+		for _, key in ipairs(PRIORITY) do
+			if d.owned[key] ~= nil and not table.find(keys, key) then
+				local why
+				local role = roleOf(key)
+				if not roleReady(d, key) then
+					why = "Lv " .. tostring((levelOf(d, key))) .. (role == "healer" and info.healer and ", your healer is already trained" or ", needs training")
+				elseif style == "Max Power" then
+					why = "weaker than the 4 picked"
+				elseif role == "support" then
+					why = "supports only play in Max Power"
+				elseif role == "healer" then
+					why = info.healer and "healer spot is taken" or "no healer in this style"
+				elseif role == "tank" then
+					why = "tank spot is taken"
+				else
+					why = "damage spots are full"
+				end
+				table.insert(out, name(key) .. " (" .. why .. ")")
+			end
+		end
+		if #out > 0 then
+			table.insert(lines, "On the bench: " .. table.concat(out, ", "))
+		end
+		return table.concat(lines, "\n")
+	end
+
+	roleCache.pick = function(d, style, forRun)
+		local ctx = newContext(d)
+		local keys, info
+		if style == "Max Power" then
+			keys, info = composePower(ctx)
+		else
+			keys, info = composeRoles(ctx, forRun)
+		end
+		if not forRun and style == STATE.teamStyle then
+			roleCache.text = explain(d, keys, info, style)
+		end
+		return keys, rankPower(d, keys)
+	end
+
+	-- The hero to train next: the first one that would be in the team if
+	-- everybody was fully trained, but isn't trained yet.
+	STATE.wantedTrainee = function(d)
+		local ctx = newContext(d, true)
+		local keys
+		if STATE.teamStyle == "Max Power" then
+			keys = composePower(ctx)
+		else
+			keys = composeRoles(ctx, true)
+		end
+		table.sort(keys, function(a, b)
+			return (RANK[a] or 99) < (RANK[b] or 99)
+		end)
+		-- A second healer isn't worth the scrolls and gems: in Abyss raids Golden
+		-- Gangstar won exactly as often as an already trained healer.
+		local haveHealer = false
+		for key in pairs(d.owned) do
+			if classOf(key) == "healer" and roleReady(d, key) then
+				haveHealer = true
+			end
+		end
+		for _, key in ipairs(keys) do
+			local awakened = type(d.evo) == "table" and d.evo[key] == true
+			local spare = haveHealer and classOf(key) == "healer" and not roleReady(d, key)
+			if not spare and not ctx.inTeam[key] and not (awakened and levelOf(d, key) >= maxLevelOf(d, key)) then
+				local replaces
+				for _, member in ipairs(d.team or {}) do
+					if not table.find(keys, member) and (not replaces or roleOf(member) == roleOf(key)) then
+						replaces = member
+					end
+				end
+				return key, replaces
+			end
 		end
 	end
-	table.sort(damage, function(a, b)
-		-- Fighters (melee) in front of ranged heroes.
-		local fa, fb = classOf(a) == "fighter", classOf(b) == "fighter"
-		if fa ~= fb then
-			return fa
-		end
-		return soloPower(d, a) > soloPower(d, b)
-	end)
-	local team = compose(damage)
-	if healer and healerReady and tankReady then
-		local other, otherPower = roleTeam(d, forRun, true)
-		if #other == #team and otherPower >= rankPower(d, team) * HEALER_SWAP_GAIN then
-			return other, otherPower
-		end
-	end
-	if forRun then
-		return team, rankPower(d, team)
-	end
-	local notes = {}
-	if benchedHealer then
-		table.insert(notes, heroName(benchedHealer, d) .. " sits out: a third damage hero is a lot stronger here")
-	end
-	if healer then
-		table.insert(notes, heroName(healer, d) .. " heals" .. (healerReady and "" or " (training in the team)"))
-	end
-	if useTank then
-		table.insert(notes, heroName(tank, d) .. " tanks" .. (tankReady and " up front" or " (training at the back)"))
-	elseif tank then
-		table.insert(notes, heroName(tank, d) .. " joins as tank once the healer is level " .. ROLE_READY_LEVEL)
-	end
-	if (healer and not healerReady) or (useTank and not tankReady) then
-		table.insert(notes, "story, raids and boss rush use your ready heroes instead")
-	end
-	roleCache.text = table.concat(notes, " · ")
-	return team, rankPower(d, team)
 end
-STATE.roleState = roleCache
+
+local function bestTeam(d)
+	return roleCache.pick(d, "Max Power")
+end
+local function roleTeam(d, forRun)
+	return roleCache.pick(d, STATE.teamStyle == "Tank + 3 Damage" and "Tank + 3 Damage" or "Healer + Tank", forRun)
+end
 
 local function pickTeam(d)
 	if STATE.teamStyle == "Max Power" then
@@ -1501,26 +1770,11 @@ local function stepTeam(force)
 		end
 	end
 	if #pick == 0 or same then
-		team.lastText = roleMode and ("Team is set: tank in front, best damage behind (" .. shortNumber(shown) .. " power)")
+		team.lastText = roleMode and ("Your best team is in (" .. shortNumber(shown) .. " power with gear)")
 			or ("Your team is already the strongest (" .. shortNumber(shown) .. " power)")
 		return
 	end
-	if not force and roleMode and power < now * 1.03 then
-		-- Healer/tank already where they belong: don't restart the wave for a
-		-- tiny damage gain.
-		local rolesMatch = #pick == #current
-		for index, key in ipairs(pick) do
-			local class = classOf(key)
-			if (class == "tank" or class == "healer") and current[index] ~= key then
-				rolesMatch = false
-			end
-		end
-		if rolesMatch then
-			team.lastText = "Team is set: tank in front, best damage behind (" .. shortNumber(shown) .. " power)"
-			return
-		end
-	end
-	if not force and not roleMode and power < now * 1.03 then
+	if not force and not roleMode and roleCache.score(d, pick) < roleCache.score(d, current) * 1.03 then
 		team.lastText = "Best team found is only a little stronger; keeping yours"
 		return
 	end
@@ -3263,8 +3517,10 @@ local function equipPower(d, equip)
 	return ok and tonumber(power) or 0
 end
 
--- Greedy: keeps putting the one piece that adds the most team power into the
--- best slot until nothing helps. The same item twice on one hero doesn't stack.
+-- Greedy: keeps putting the piece that helps most into the best slot until
+-- nothing helps. A piece counts for the team power it adds plus how well its
+-- stats fit the hero's role: the power number alone put a damage bow on the
+-- tank. The same item twice on one hero doesn't stack.
 local function bestGear(d)
 	local slots = tonumber(Meta.GearSlots) or 2
 	local equip = {}
@@ -3286,6 +3542,10 @@ local function bestGear(d)
 		pool[index] = nil
 	end
 	local moves = {}
+	local roleWorth = rankPower(d, d.team or {}) / math.max(1, #(d.team or {})) * 0.15
+	local function worth(hero, id)
+		return id and id ~= "" and d.gear[id] and (roleCache.gearScore(d, hero, id)) * roleWorth or 0
+	end
 	for _ = 1, #(d.team or {}) * slots do
 		local current = equipPower(d, equip)
 		local best, bestHero, bestSlot, bestId = 0, nil, nil, nil
@@ -3312,7 +3572,7 @@ local function bestGear(d)
 						end
 						if not same then
 							equip[hero][slot] = id
-							local gain = equipPower(d, equip) - current
+							local gain = equipPower(d, equip) - current + worth(hero, id) - worth(hero, old)
 							if gain > best then
 								best, bestHero, bestSlot, bestId = gain, hero, slot, id
 							end
@@ -5819,8 +6079,8 @@ local function installHub()
 	local heroInfo
 	do
 		local teamBox = section(heroTab, "Team", "users")
-		toggle(teamBox, "Auto Best Team", "autoTeam", "Puts your strongest 4 heroes in. Only swaps when it's clearly better, because a swap restarts the wave")
-		choice(teamBox, "Team Style", "Healer + Tank (best): tank in front, 2 damage heroes, healer at the back. Max Power: just the 4 highest numbers", TEAM_STYLE_OPTIONS, function()
+		toggle(teamBox, "Auto Best Team", "autoTeam", "Picks from a priority list (Soul King, the Secrets, Sorcerer King...) and counts gear and Team-Ups. The Heroes box says why")
+		choice(teamBox, "Team Style", "Healer + Tank: 1 tank, 2 damage, 1 healer. Tank + 3 Damage: no healer, hits harder. Max Power: your strongest 4 with gear on", TEAM_STYLE_OPTIONS, function()
 			return STATE.teamStyle
 		end, function(option)
 			STATE.teamStyle = option
@@ -5832,7 +6092,7 @@ local function installHub()
 		toggle(growBox, "Auto Use XP Scrolls", "autoLevel", "Levels the lowest hero in your team, big scrolls first")
 		toggle(growBox, "Auto Grade Up", "autoGrade", "Uses duplicate heroes to grade them up (+1 to +5)")
 		toggle(growBox, "Auto Awaken", "autoAwaken", "Awakens team heroes at level 60 when you have the gems")
-		toggle(growBox, "Train Next Best Hero", "autoTrain", "Once your team is maxed, levels the benched hero that will end up strongest")
+		toggle(growBox, "Train Next Best Hero", "autoTrain", "Once your team is maxed, levels the next hero your best team needs")
 	end
 
 	local summonInfo
@@ -5914,7 +6174,7 @@ local function installHub()
 		gearInfo = info(gearTab, "Status", "Loading...")
 
 		local gearBox = section(gearTab, "Equip & Upgrade", "sword")
-		toggle(gearBox, "Auto Equip Best Gear", "autoGear", "Puts the gear that adds the most power on your team")
+		toggle(gearBox, "Auto Equip Best Gear", "autoGear", "Best gear for each role: HP and Defense on tanks, damage stats on damage heroes, Energy and Speed on healers")
 		toggle(gearBox, "Auto Upgrade Worn Gear", "autoUpgradeGear", "Upgrades worn gear, lowest first. Costs gems (keeps Keep Gems)")
 		toggle(gearBox, "Auto Limit Break Worn Gear", "autoLimitBreak", "Takes worn gear past +5 with spare copies. Free")
 		toggle(gearBox, "Auto Reforge Worn Gear", "autoReforge", "Rerolls worn gear stats with ore and only keeps better rolls")
@@ -6206,7 +6466,7 @@ local function installHub()
 			teamLines[#teamLines + 1] = string.format("%d. %s%s (%s %s) · Lv %d/%d", slot, heroName(key, d), gradeText, rarityName(rarityOf(key)), className, lv, cap)
 		end
 		teamLines[#teamLines + 1] = "Team power " .. shortNumber(power) .. " · Style: " .. tostring(STATE.teamStyle or "Healer + Tank")
-		if STATE.teamStyle ~= "Max Power" and STATE.roleState and STATE.roleState.text and STATE.roleState.text ~= "" then
+		if STATE.autoTeam == true and STATE.roleState and STATE.roleState.text and STATE.roleState.text ~= "" then
 			teamLines[#teamLines + 1] = STATE.roleState.text
 		end
 		if team.lastText ~= "" then
@@ -6216,7 +6476,7 @@ local function installHub()
 			local trainee = train.key
 			if trainee and d.owned[trainee] ~= nil then
 				local lv, cap = levelOf(d, trainee)
-				teamLines[#teamLines + 1] = string.format("Training %s · Lv %d/%d%s · team %s -> %s when maxed (replaces %s)", heroName(trainee, d), lv, cap, type(d.evo) == "table" and d.evo[trainee] == true and " awakened" or "", shortNumber(train.weakPower), shortNumber(train.potential), heroName(train.weakest or "", d))
+				teamLines[#teamLines + 1] = train.planned and string.format("Training %s · Lv %d/%d · joins your team once trained%s", heroName(trainee, d), lv, cap, train.weakest and (" (replaces " .. heroName(train.weakest, d) .. ")") or "") or string.format("Training %s · Lv %d/%d%s · team %s -> %s when maxed (replaces %s)", heroName(trainee, d), lv, cap, type(d.evo) == "table" and d.evo[trainee] == true and " awakened" or "", shortNumber(train.weakPower), shortNumber(train.potential), heroName(train.weakest or "", d))
 			elseif train.text ~= "" then
 				teamLines[#teamLines + 1] = train.text
 			end
@@ -6442,7 +6702,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.16.4"
+STATE.version = "1.17.0"
 
 if running() then
 	elevate()
