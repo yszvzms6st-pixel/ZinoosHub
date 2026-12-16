@@ -646,8 +646,14 @@ local function freeReadyIn(d)
 	return ok and tonumber(left) or math.huge
 end
 
-local function summonCost(d, count)
-	local ok, cost = pcall(Defs.SummonCost, d, count)
+-- Some banners cost more per pull (THE QUEEN'S HOUNDS is 10x), and the Gold and
+-- Diamond summon tiers have their own price, so both go into the cost.
+local function summonCost(d, count, bannerId)
+	local okTier, tier = pcall(function()
+		return BannerUI.Tier()
+	end)
+	local banner = bannerId and type(Defs.BannerById) == "table" and Defs.BannerById[bannerId] or nil
+	local ok, cost = pcall(Defs.SummonCost, d, count, nil, okTier and tier or nil, banner)
 	return ok and tonumber(cost) or math.huge
 end
 
@@ -830,6 +836,33 @@ local function mythicPlan(d)
 	return plan
 end
 
+-- How far the Mythic pity is after one more pull of this size.
+function bannerPick.pityAfter(d, count, mode)
+	local okPity, pity = pcall(Defs.PityOf, d)
+	local perPull = 1
+	if mode ~= "free" and BannerUI and type(BannerUI.TierId) == "function" then
+		local okTier, tierId = pcall(BannerUI.TierId)
+		local tier = okTier and type(Defs.TierById) == "table" and Defs.TierById[tierId]
+		perPull = tier and tonumber(tier.pity) or 1
+	end
+	return (okPity and tonumber(pity) or 0) + count * perPull
+end
+function bannerPick.pityDue(d, count)
+	return bannerPick.pityAfter(d, count) >= (tonumber(Defs.StandardPity) or 5000)
+end
+-- A banner that costs more per pull has the same odds and the same pity, so
+-- Auto builds the pity on Standard and only does the pity pull there.
+function bannerPick.costsMore(id)
+	local banner = id and type(Defs.BannerById) == "table" and Defs.BannerById[id]
+	return banner ~= nil and banner ~= false and (tonumber(banner.rollCost) or 0) > (tonumber(Defs.RollCost) or 100)
+end
+function bannerPick.now(d)
+	if bannerPick.mode == "Auto" and bannerPick.costsMore(bannerPick.id) and not bannerPick.pityDue(d, 10) then
+		return nil
+	end
+	return bannerPick.id
+end
+
 local function chooseBanner(d)
 	local mode = STATE.summonBanner or "Auto"
 	if mode == "Standard" then
@@ -838,7 +871,7 @@ local function chooseBanner(d)
 		return nil
 	end
 	if os.clock() - bannerPick.at < 120 and bannerPick.mode == mode then
-		return bannerPick.id
+		return bannerPick.now(d)
 	end
 	bannerPick.at, bannerPick.mode = os.clock(), mode
 	local live = liveBanners()
@@ -846,6 +879,9 @@ local function chooseBanner(d)
 		local banner = live[1]
 		bannerPick.id = banner and banner.id or nil
 		bannerPick.text = banner and tostring(banner.name) or "Standard (no limited banner is up)"
+		if bannerPick.costsMore(bannerPick.id) then
+			bannerPick.text ..= string.format(" · %dx the price of Standard, same odds", math.floor(banner.rollCost / (tonumber(Defs.RollCost) or 100) + 0.5))
+		end
 		return bannerPick.id
 	end
 	local plan = mythicPlan(d)
@@ -859,8 +895,11 @@ local function chooseBanner(d)
 				table.insert(names, heroName(key, d))
 			end
 			bannerPick.text = string.format("%s (featured %s) · best Mythics for your team", tostring(plan.banner.name), table.concat(names, ", "))
+			if bannerPick.costsMore(plan.bannerId) then
+				bannerPick.text = string.format("Standard while the pity builds, then %s for the pity Mythic (%s)", tostring(plan.banner.name), table.concat(names, ", "))
+			end
 		end
-		return plan.bannerId
+		return bannerPick.now(d)
 	end
 	bannerPick.target = nil
 	local featured = featuredNow()
@@ -880,13 +919,17 @@ local function chooseBanner(d)
 	end
 	bannerPick.id = bestId
 	bannerPick.text = bestName .. " · strongest Mythics right now"
-	return bestId
+	if bannerPick.costsMore(bestId) then
+		bannerPick.text = "Standard while the pity builds, then " .. bestName .. " for the pity Mythic"
+	end
+	return bannerPick.now(d)
 end
 STATE.bannerPick = bannerPick
 
 local function doSummon(count, mode)
 	local d = data()
-	local bannerId = d and chooseBanner(d) or nil
+	-- The game's own free x10 button is on Standard only.
+	local bannerId = mode ~= "free" and d and chooseBanner(d) or nil
 	local featured = bannerId == nil and featuredNow() or nil
 	local tier = nil
 	if mode ~= "free" and BannerUI and type(BannerUI.TierId) == "function" then
@@ -915,15 +958,7 @@ local function pityHold(d, count, mode)
 	if not target then
 		return nil
 	end
-	local okPity, pity = pcall(Defs.PityOf, d)
-	pity = okPity and tonumber(pity) or 0
-	local perPull = 1
-	if mode ~= "free" and BannerUI and type(BannerUI.TierId) == "function" then
-		local okTier, tierId = pcall(BannerUI.TierId)
-		local tier = okTier and type(Defs.TierById) == "table" and Defs.TierById[tierId]
-		perPull = tier and tonumber(tier.pity) or 1
-	end
-	if pity + count * perPull < (tonumber(Defs.StandardPity) or 5000) then
+	if bannerPick.pityAfter(d, count, mode) < (tonumber(Defs.StandardPity) or 5000) then
 		return nil
 	end
 	if featuredNow() == target then
@@ -953,12 +988,21 @@ local function stepSummon()
 		count, mode = 10, "free"
 	elseif STATE.autoSummon == true then
 		count = SUMMON_COUNTS[STATE.summonCount] or 10
+		local bannerId = chooseBanner(d)
+		-- Close to the pity on a dearer banner: x10 at a time, so only the last
+		-- few pulls are paid at its price.
+		if count > 10 and bannerPick.mode == "Auto" and bannerPick.costsMore(bannerPick.id) and bannerPick.pityDue(d, count) then
+			count = 10
+		end
 		local keep = (KEEP_VALUES[STATE.keepGems] or 0) + wantsGemsForAwaken(d)
 		local gems = tonumber(d.gems) or 0
-		if gems - summonCost(d, count) < keep then
+		local cost = summonCost(d, count, bannerId)
+		if gems - cost < keep then
 			summon.nextAt = os.clock() + 5
+			summon.waitText = string.format("Waiting for %s gems: x%d costs %s here and %s are kept", shortNumber(cost + keep), count, shortNumber(cost), shortNumber(keep))
 			return
 		end
+		summon.waitText = nil
 	else
 		return
 	end
@@ -1895,13 +1939,15 @@ local function raidBossWeight(key)
 	return (tonumber(boss.hpW) or 5) * (tonumber(boss.atkMul) or 1)
 end
 
--- A boss lost on a harder difficulty is skipped there (and so is every
--- tougher boss) until the team is 5% stronger than when it lost and an hour
--- has passed.
+-- A boss lost on a harder difficulty is skipped there (and so is every boss
+-- that's a lot tougher) until the team is 5% stronger than when it lost and an
+-- hour has passed. One that's about as tough still gets its own try: a team
+-- that lost to Arsenal Horror on Abyss beat Siege Golem there every time.
 local function raidLostBlocks(index, key, power)
 	local prefix = tostring(index) .. ":"
 	for lostKey, lost in pairs(modes.raidLost) do
-		if string.sub(lostKey, 1, #prefix) == prefix and raidBossWeight(string.sub(lostKey, #prefix + 1)) <= raidBossWeight(key) + 1e-9 then
+		local lostBoss = string.sub(lostKey, 1, #prefix) == prefix and string.sub(lostKey, #prefix + 1) or nil
+		if lostBoss and (lostBoss == key or raidBossWeight(key) > raidBossWeight(lostBoss) * 1.2) then
 			if os.clock() < (lost.at or 0) + 3600 or power < (lost.power or 0) * 1.05 then
 				return true
 			end
@@ -4417,9 +4463,9 @@ STATE.redeemCode = function(code)
 	return false, "The game says slow down, try again in a moment"
 end
 
--- Every code known to work (checked in the game 2026-12-14). Some need a player
+-- Every code known to work (checked in the game 2026-12-16). Some need a player
 -- level, so one that's refused for another reason is tried again later.
-STATE.knownCodes = { "310KCCU", "200KCCU", "150KCCU", "100KCCU", "50KCCU" }
+STATE.knownCodes = { "CONTRACTQUEEN", "310KCCU", "200KCCU", "150KCCU", "100KCCU", "50KCCU" }
 STATE.codeState = { nextAt = 0, done = {}, redeemed = 0, text = "" }
 STATE.stepCodes = function()
 	local codes = STATE.codeState
@@ -6181,13 +6227,11 @@ local function installHub()
 		local freeText = freeIn <= 0 and "Free x10 ready" or ("Free x10 in " .. string.format("%d:%02d:%02d", freeIn // 3600, freeIn % 3600 // 60, freeIn % 60))
 		local okPity, pity = pcall(Defs.PityOf, d)
 		local pityMax = tonumber(Defs.StandardPity) or 5000
-		if bannerPick.text == "" then
-			pcall(chooseBanner, d)
-		end
+		local okBanner, showBanner = pcall(chooseBanner, d)
 		setInfo(summonInfo, string.format(
 			"%s gems  ·  x10 costs %s  ·  keeping %s\n%s  ·  Total summons %s\nMythic pity %s/%s (a Mythic is guaranteed at %s)\nBanner: %s\n%s",
 			shortNumber(d.gems or 0),
-			shortNumber(summonCost(d, 10)),
+			shortNumber(summonCost(d, 10, okBanner and showBanner or nil)),
 			tostring(STATE.keepGems),
 			freeText,
 			tostring(d.rolls or 0),
@@ -6195,7 +6239,7 @@ local function installHub()
 			shortNumber(pityMax),
 			shortNumber(pityMax),
 			bannerPick.text ~= "" and bannerPick.text or "Standard",
-			(summon.holdText and (summon.holdText .. string.char(10)) or "") .. (summon.lastText ~= "" and ("Last: " .. summon.lastText) or "No summons this session yet")
+			(summon.holdText and (summon.holdText .. string.char(10)) or "") .. (STATE.autoSummon == true and summon.waitText and (summon.waitText .. string.char(10)) or "") .. (summon.lastText ~= "" and ("Last: " .. summon.lastText) or "No summons this session yet")
 		))
 		do
 			local function wait(untilClock)
@@ -6398,7 +6442,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.16.3"
+STATE.version = "1.16.4"
 
 if running() then
 	elevate()
