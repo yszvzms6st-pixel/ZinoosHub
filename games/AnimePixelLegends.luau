@@ -211,7 +211,7 @@ local CHOICES = {
 	KeepGems = { key = "keepGems", options = { "0", "1K", "5K", "10K", "25K", "50K", "100K" } },
 	AuctionMax = { key = "auctionMax", options = { "Auto", "50K", "100K", "250K", "500K", "1M", "2.5M", "5M" } },
 	JunkGrade = { key = "junkGrade", options = { "Off", "Below B", "Below A", "Below S" } },
-	RaidBoss = { key = "raidBoss", options = { "Gun Devil", "Siege Golem", "Twin Devils", "Rotate" } },
+	RaidBoss = { key = "raidBoss", options = { "Arsenal Horror", "Siege Golem", "Twin Devils", "Rotate" } },
 	RaidDiff = { key = "raidDiff", options = { "Auto", "Normal", "Nightmare", "Abyss" } },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	WindTheme = { key = "windTheme" },
@@ -227,6 +227,10 @@ local function loadSaved()
 	end)
 	if not ok or type(saved) ~= "table" then
 		return
+	end
+	-- The game renamed this boss.
+	if saved.RaidBoss == "Gun Devil" then
+		saved.RaidBoss = "Arsenal Horror"
 	end
 	for flag, key in pairs(FLAG_KEYS) do
 		if type(saved[flag]) == "boolean" then
@@ -1885,7 +1889,7 @@ end
 -- (storyend / raidend / rushend). Infinite waves come back by themselves
 -- about 30 seconds after a run ends.
 
-local RAID_BOSS_OPTIONS = { "Gun Devil", "Siege Golem", "Twin Devils", "Rotate" }
+local RAID_BOSS_OPTIONS = { "Arsenal Horror", "Siege Golem", "Twin Devils", "Rotate" }
 local RAID_DIFF_OPTIONS = { "Auto", "Normal", "Nightmare", "Abyss" }
 STATE.raidBossOptions = RAID_BOSS_OPTIONS
 STATE.raidDiffOptions = RAID_DIFF_OPTIONS
@@ -2919,7 +2923,7 @@ local function stepPets()
 				local ok, fodder = pcall(Pets.Fodder, d, id)
 				local food = ok and fodder and d.petBag[fodder]
 				local okSkin, fodderSkin = pcall(Pets.SkinOn, d, fodder)
-				if food and fodder ~= d.petId and not food.lk and not (okSkin and fodderSkin) then
+				if food and fodder ~= d.petId and not food.lk and not (okSkin and fodderSkin) and not STATE.sellHeld(id) and not STATE.sellHeld(fodder) then
 					local reply = invoke("Pet", "fuse", id, fodder)
 					if type(reply) == "table" and reply.ok then
 						pets.fused += 1
@@ -3529,7 +3533,9 @@ local function bestGear(d)
 	end
 	local pool = {}
 	for id in pairs(d.gear or {}) do
-		table.insert(pool, id)
+		if not (STATE.sellHeld and STATE.sellHeld(id)) then
+			table.insert(pool, id)
+		end
 	end
 	table.sort(pool, function(a, b)
 		local ga, gb = d.gear[a], d.gear[b]
@@ -3648,6 +3654,11 @@ local function stepGear()
 				if piece and need and (not pickPiece or (tonumber(piece.l) or 0) < (tonumber(pickPiece.l) or 0)) then
 					local okCost, cost = pcall(Meta.BreakCost, piece)
 					local okDupes, dupes = pcall(Meta.BreakDupes, d, id)
+					for index = okDupes and type(dupes) == "table" and #dupes or 0, 1, -1 do
+						if STATE.sellHeld(dupes[index]) then
+							table.remove(dupes, index)
+						end
+					end
 					if okCost and (tonumber(cost) or 0) == 0 and okDupes and type(dupes) == "table" and #dupes >= need then
 						pick, pickPiece, pickCopies = id, piece, table.move(dupes, 1, need, 1, {})
 					end
@@ -4249,16 +4260,26 @@ do
 				if type(what) == "table" then
 					sell.cuts[sell.key(what)] = nil
 				end
+				if STATE.manualSell.up and STATE.manualSell.sig(what) == STATE.manualSell.up.sig then
+					STATE.manualSell.up, STATE.manualSell.lastText = nil, sell.lastText
+				end
 				noteActivity("Auction: " .. sell.lastText)
-				notify("Gear sold!", sell.lastText)
+				notify("Sold!", sell.lastText)
 			elseif thing.k == "back" then
 				-- Nobody wanted it at that price: start lower next time.
 				local what = thing.g or thing.w
-				if type(what) == "table" then
-					local key = sell.key(what)
-					sell.cuts[key] = math.max(0.35, (sell.cuts[key] or 1) * 0.75)
+				local mine = STATE.manualSell.up
+				if mine and STATE.manualSell.sig(what) == mine.sig then
+					STATE.manualSell.up = nil
+					STATE.manualSell.lastText = mine.name .. " didn't sell, it's back in your bag"
+					notify("Didn't sell", mine.name .. " is back in your bag. Put it up again for less")
+				else
+					if type(what) == "table" then
+						local key = sell.key(what)
+						sell.cuts[key] = math.max(0.35, (sell.cuts[key] or 1) * 0.75)
+					end
+					sell.lastText = "one piece didn't sell, trying again cheaper"
 				end
-				sell.lastText = "one piece didn't sell, trying again cheaper"
 				sell.spareAt = nil
 			end
 		end
@@ -4587,8 +4608,330 @@ do
 		return list[math.ceil(#list / 2)], #list
 	end
 
+	-- Sell At Your Price: the player picks the exact item and the price, the hub
+	-- puts it up. Only one auction can be up at a time (with a wait in between) and
+	-- the whole Auction House is often full, so picks wait in a queue. It always
+	-- goes before Auto Sell. The queue isn't saved: a fresh execute starts empty.
+	local manual = { queue = {}, held = {}, labels = {}, text = "", seq = 0 }
+	STATE.manualSell = manual
+	manual.MAX = 10
+	manual.HOURS = { ["15 min"] = 0.25, ["30 min"] = 0.5, ["1 hour"] = 1, ["2 hours"] = 2 }
+
+	-- The same item gets a new id when it comes back to the bag, so it's
+	-- recognised by what it is: kind, level, stars and stats.
+	manual.sig = function(g)
+		if type(g) ~= "table" then
+			return ""
+		end
+		if g.k == "stack" then
+			return "stack|" .. tostring(g.t)
+		end
+		local stats = {}
+		for stat, amount in pairs(type(g.s) == "table" and g.s or {}) do
+			table.insert(stats, string.format("%s=%.4f", tostring(stat), tonumber(amount) or 0))
+		end
+		table.sort(stats)
+		return table.concat({ tostring(g.k or "gear"), tostring(g.t), tostring(g.r or ""), tostring(g.l or g.st or 0), tostring(g.sh or ""), table.concat(stats, ",") }, "|")
+	end
+	local function titled(text)
+		return (string.gsub(string.lower(tostring(text)), "(%a)([%w']*)", function(first, rest)
+			return string.upper(first) .. rest
+		end))
+	end
+	manual.name = function(g)
+		local Auction = gameModule(Shared, "Auction")
+		local ok, name = pcall(Auction.Name, g)
+		return ok and (string.gsub(titled(name), " X(%d)", " x%1")) or "Item"
+	end
+
+	-- Everything the game lets this player put up right now.
+	manual.items = function(d, Auction)
+		local list = {}
+		local Equip = gameModule(Shared, "Equip")
+		for id, piece in pairs(type(d.gear) == "table" and d.gear or {}) do
+			local ok, g = pcall(Auction.Pick, d, { k = "gear", id = id })
+			if ok and g then
+				local okGrade, grade = pcall(Equip.Grade, piece)
+				local level = tonumber(g.l) or 0
+				table.insert(list, { kind = "gear", id = id, g = g, order = 100 + (tonumber(g.r) or 0) * 10 + level / 10, label = manual.name(g) .. (level > 0 and " +" .. level or "") .. (okGrade and type(grade) == "table" and " (" .. tostring(grade.id) .. ")" or "") })
+			end
+		end
+		for id, pet in pairs(type(d.petBag) == "table" and d.petBag or {}) do
+			local ok, g = pcall(Auction.Pick, d, { k = "pet", id = id })
+			if ok and g then
+				local okGrade, grade = pcall(Pets.Grade, pet.k, pet.s)
+				local okDef, def = pcall(Pets.Def, pet.k)
+				local stars = tonumber(g.st) or 0
+				table.insert(list, { kind = "pet", id = id, g = g, order = 10 + (okDef and def and tonumber(def.rarity) or 1) * 10 + stars / 10, label = "Pet: " .. manual.name(g) .. (stars > 0 and " " .. stars .. " star" or "") .. (okGrade and type(grade) == "table" and " (" .. tostring(grade.id) .. ")" or "") })
+			end
+		end
+		for _, stack in ipairs(type(Pets.Stacks) == "table" and Pets.Stacks or {}) do
+			local okHave, have = pcall(Pets.Eggs, d, stack.key)
+			have = okHave and tonumber(have) or 0
+			if have >= 1 then
+				local ok, g = pcall(Auction.Pick, d, { k = "stack", id = stack.key, n = 1 })
+				if ok and g then
+					table.insert(list, { kind = "stack", id = stack.key, g = g, have = have, order = 5, label = manual.name(g) .. " (have " .. have .. ")" })
+				end
+			end
+		end
+		table.sort(list, function(a, b)
+			if a.order ~= b.order then
+				return a.order > b.order
+			end
+			if a.label ~= b.label then
+				return a.label < b.label
+			end
+			return tostring(a.id) < tostring(b.id)
+		end)
+		local seen = {}
+		for _, item in ipairs(list) do
+			seen[item.label] = (seen[item.label] or 0) + 1
+			if seen[item.label] > 1 then
+				item.label ..= " #" .. seen[item.label]
+			end
+		end
+		return list
+	end
+	-- Names for the menu. Queued items are left out (the queue shows those).
+	manual.options = function()
+		local d, Auction = data(), gameModule(Shared, "Auction")
+		local names, labels = {}, {}
+		if d and Auction then
+			for _, item in ipairs(manual.items(d, Auction)) do
+				if not manual.held[item.id] then
+					table.insert(names, item.label)
+					labels[item.label] = item
+				end
+			end
+		end
+		manual.labels = labels
+		return names
+	end
+
+	-- "250000", "250,000", "250K" and "2.5M" all work.
+	manual.number = function(text)
+		text = string.lower((string.gsub(tostring(text or ""), "[%s,]", "")))
+		if text == "" then
+			return nil
+		end
+		local number, unit = string.match(text, "^(%d*%.?%d+)([kmbt]?)$")
+		number = tonumber(number)
+		return number and math.floor(number * (({ k = 1e3, m = 1e6, b = 1e9, t = 1e12 })[unit] or 1) + 0.5) or false
+	end
+
+	manual.add = function(picked, priceText, buyText, countText, hoursText)
+		local d, Auction = data(), gameModule(Shared, "Auction")
+		if not d or not Auction then
+			return false, "the game is still loading"
+		end
+		if Auction.Enabled == false or not Auction.LevelOk(d, false) then
+			return false, Auction.Enabled == false and "the Auction House is closed" or ("the Auction House opens at level " .. tostring(Auction.MinLevel))
+		end
+		if #manual.queue >= manual.MAX then
+			return false, "your queue is full (" .. manual.MAX .. ")"
+		end
+		local item = type(picked) == "table" and picked or nil
+		if not item then
+			return false, "pick an item first"
+		end
+		local count = 1
+		if item.kind == "stack" then
+			count = manual.number(countText)
+			if count == nil then
+				count = 1
+			end
+			if not count or count < 1 or count > (tonumber(Auction.MaxQty) or 100) then
+				return false, "How Many must be 1 to " .. tostring(Auction.MaxQty or 100)
+			end
+		end
+		local want = { kind = item.kind, id = item.id, count = count, sig = manual.sig(item.g) }
+		if manual.held[want.id] then
+			return false, "that one is already in your queue"
+		end
+		local g, why = manual.locate(d, Auction, want)
+		if not g then
+			return false, tostring(why or "that item isn't in your bag anymore")
+		end
+		local price = manual.number(priceText)
+		if not price then
+			return false, price == nil and "type a starting price" or "that price isn't a number (try 250000 or 250K)"
+		end
+		local start, startWhy = Auction.Start(g, price)
+		if not start then
+			return false, tostring(startWhy)
+		end
+		local buy = manual.number(buyText)
+		if buy == false then
+			return false, "the Buy Now price isn't a number"
+		end
+		local buyNow, buyWhy = Auction.BuyNow(start, buy)
+		if buyNow == nil then
+			return false, tostring(buyWhy)
+		end
+		manual.seq += 1
+		table.insert(manual.queue, { n = manual.seq, kind = item.kind, id = want.id, sig = want.sig, name = manual.name(g), count = count, price = start, buy = buyNow or nil, hours = manual.HOURS[hoursText] or 0.25 })
+		if item.kind ~= "stack" then
+			manual.held[want.id] = true
+		end
+		return true, string.format("%s from %s gems%s. Listing fee %s", manual.name(g), shortNumber(start), buyNow and ", Buy Now " .. shortNumber(buyNow) or "", shortNumber(Auction.ListFee(g)))
+	end
+	manual.clear = function()
+		-- One that was just sent can't be taken back.
+		local left = {}
+		for _, item in ipairs(manual.queue) do
+			if item.sentAt then
+				table.insert(left, item)
+			end
+		end
+		local gone = #manual.queue - #left
+		manual.queue, manual.held = left, {}
+		for _, item in ipairs(left) do
+			manual.held[item.id] = item.kind ~= "stack" or nil
+		end
+		manual.text = ""
+		return gone
+	end
+	-- Queued gear and pets stay out of Auto Equip, Limit Break and pet fusing.
+	STATE.sellHeld = function(id)
+		return manual.held[id] == true
+	end
+
+	local function drop(item, why)
+		local at = table.find(manual.queue, item)
+		if at then
+			table.remove(manual.queue, at)
+		end
+		manual.held[item.id] = nil
+		if why then
+			manual.lastText = item.name .. ": " .. why
+			noteActivity("Auction: couldn't put up " .. manual.lastText)
+			notify("Not put up", manual.lastText)
+		end
+	end
+	local function listed(item, now)
+		drop(item)
+		manual.up, manual.text = item, ""
+		sell.upName, sell.upUntil = item.name, now + item.hours * 3600
+		sell.spareAt = nil
+		manual.lastText = string.format("%s is up from %s gems", item.name, shortNumber(item.price))
+		noteActivity("Auction: " .. manual.lastText)
+		notify("It's up for sale!", manual.lastText)
+	end
+	-- Finds a queued item in the bag again (its id changes when the game hands it back).
+	manual.locate = function(d, Auction, item)
+		local g, why = Auction.Pick(d, { k = item.kind, id = item.id, n = item.count })
+		if item.kind == "stack" then
+			return g, why
+		end
+		if g and manual.sig(g) == item.sig then
+			return g
+		end
+		for id in pairs(item.kind == "pet" and (d.petBag or {}) or d.gear or {}) do
+			if not manual.held[id] then
+				local other = Auction.Pick(d, { k = item.kind, id = id })
+				if other and manual.sig(other) == item.sig then
+					manual.held[item.id] = nil
+					item.id = id
+					manual.held[id] = true
+					return other
+				end
+			end
+		end
+		return nil, why
+	end
+
+	manual.step = function(d, Auction, now)
+		local item = manual.queue[1]
+		if os.clock() < sell.nextAt or (auction.fighting and os.clock() - (sell.triedAt or 0) < 12) then
+			return
+		end
+		sell.full = nil
+		local g, why = manual.locate(d, Auction, item)
+		if item.sentAt then
+			-- The game said yes but it isn't up. Back in the bag = it didn't fit, go again.
+			local back = g ~= nil
+			if item.kind == "stack" then
+				local okHave, have = pcall(Pets.Eggs, d, item.id)
+				back = (okHave and tonumber(have) or 0) >= (item.before or 0)
+			end
+			if os.clock() - item.sentAt < 12 and not (back and item.seen) then
+				return
+			end
+			if not back then
+				-- Gone from both places: it was bought straight away.
+				listed(item, now)
+				return
+			end
+			item.sentAt, item.seen = nil, nil
+		end
+		if not g then
+			item.lostAt = item.lostAt or os.clock()
+			manual.text = "looking for " .. item.name .. " in your bag"
+			if os.clock() - item.lostAt > 60 then
+				drop(item, tostring(why or "it isn't in your bag anymore"))
+			end
+			return
+		end
+		item.lostAt = nil
+		local rest = tonumber(Auction.CooldownLeft(d, now)) or 0
+		if rest > 0 then
+			manual.text = string.format("%s goes up in %d min", item.name, math.ceil(rest / 60))
+			return
+		end
+		local fee = tonumber(Auction.ListFee(g)) or 0
+		if (tonumber(d.gems) or 0) < fee then
+			manual.text = string.format("%s needs %s gems for the listing fee", item.name, shortNumber(fee))
+			return
+		end
+		sell.nextAt, sell.triedAt = os.clock() + 2, os.clock()
+		if item.kind == "stack" then
+			item.before = tonumber(Pets.Eggs(d, item.id)) or 0
+		end
+		local reply = ask("list", { k = item.kind, id = item.id, n = item.count }, { p = item.price, h = item.hours, b = item.buy })
+		if reply.ok then
+			item.sentAt = os.clock()
+			manual.text = "putting up " .. item.name
+			return
+		end
+		local reason = replyText(reply)
+		local lower = string.lower(reason)
+		if string.find(lower, "full", 1, true) then
+			sell.nextAt = os.clock() + 1
+			sell.full = true
+			manual.text = "the Auction House is full, waiting for a space for " .. item.name
+		elseif string.find(lower, "one thing at a time", 1, true) or string.find(lower, "wait a moment", 1, true) then
+			sell.nextAt = os.clock() + 1
+		else
+			item.fails = (item.fails or 0) + 1
+			sell.nextAt = os.clock() + 8
+			manual.text = "couldn't put up " .. item.name .. " yet: " .. reason
+			if item.fails >= 5 then
+				drop(item, reason)
+			end
+		end
+	end
+
+	STATE.manualSellText = function()
+		local lines = {}
+		if manual.text ~= "" and #manual.queue > 0 then
+			table.insert(lines, (string.gsub(manual.text, "^%l", string.upper)))
+		end
+		for index, item in ipairs(manual.queue) do
+			table.insert(lines, string.format("%d. %s from %s%s", index, item.name, shortNumber(item.price), item.buy and " · Buy Now " .. shortNumber(item.buy) or ""))
+		end
+		if #lines == 0 then
+			table.insert(lines, "Nothing in your queue")
+		end
+		if manual.lastText then
+			table.insert(lines, "Last: " .. manual.lastText)
+		end
+		return table.concat(lines, "\n")
+	end
+
 	STATE.stepSell = function()
-		if STATE.autoSell ~= true then
+		-- Your own picks keep it going with Auto Sell off, until they're paid out.
+		if STATE.autoSell ~= true and #manual.queue == 0 and not manual.up then
 			return
 		end
 		local d = data()
@@ -4605,21 +4948,56 @@ do
 			auction.mailAt = os.clock() + 5
 			claimMail(Mail)
 		end
-		local spares = sell.spares(d, Auction)
-		sell.learn(spares, Auction)
-		local now, up = serverNow(), 0
+		local spares = {}
+		if STATE.autoSell == true then
+			spares = sell.spares(d, Auction)
+			if #manual.queue == 0 then
+				sell.learn(spares, Auction)
+			end
+		end
+		-- The game can still hand it back (fee too) until it's in the public list,
+		-- even when it already says "open". ix = 1 means it's in the list.
+		local now, up, open = serverNow(), 0, false
 		for _, entry in pairs(type(d.ah) == "table" and type(d.ah.out) == "table" and d.ah.out or {}) do
 			up += 1
 			if type(entry) == "table" then
 				local okName, name = pcall(Auction.Name, entry.g)
 				sell.upName = okName and tostring(name) or sell.upName
 				sell.upUntil = tonumber(entry.exp) or sell.upUntil
+				open = open or (entry.st == "open" and (entry.ix == 1 or now - (tonumber(entry.at) or now) > 600))
 			end
 		end
 		if up >= (tonumber(Auction.Slots(d)) or 1) then
-			sell.text = string.format("%s is up for sale, %d more to sell", sell.upName or "a piece", #spares)
+			sell.text = string.format(open and "%s is up for sale, %d more to sell" or "putting up %s, %d to sell", sell.upName or "a piece", #spares)
+			local first = manual.queue[1]
+			if first and first.sentAt then
+				if open then
+					listed(first, now)
+				else
+					first.sentAt, first.seen = os.clock(), true
+					manual.text = "putting up " .. first.name
+				end
+			elseif first then
+				manual.text = string.format("%s is up right now, %s goes next", sell.upName or "a piece", first.name)
+			end
 			-- Asking for your own auctions is what makes a finished one pay out.
 			if now > (sell.upUntil or 0) and os.clock() >= sell.mineAt then
+				sell.mineAt = os.clock() + 15
+				ask("mine")
+			end
+			return
+		end
+		if #manual.queue > 0 then
+			sell.text = "your own picks go first"
+			manual.step(d, Auction, now)
+			return
+		end
+		-- Your last pick is sold or back: nothing left to wait for.
+		if manual.up and now > (sell.upUntil or 0) + 120 then
+			manual.up = nil
+		end
+		if STATE.autoSell ~= true then
+			if manual.up and os.clock() >= sell.mineAt then
 				sell.mineAt = os.clock() + 15
 				ask("mine")
 			end
@@ -4661,7 +5039,7 @@ do
 		if reply.ok then
 			sell.upName, sell.upUntil = name, now + 900
 			sell.spareAt = nil
-			sell.text = string.format("%s is up for sale", name)
+			sell.text = string.format("putting up %s", name)
 			noteActivity(string.format("Auction: put up %s from %s gems (they go for about %s)", name, shortNumber(price), shortNumber(pickValue)))
 		else
 			-- A refused piece comes back to the bag under a new id.
@@ -6201,6 +6579,79 @@ local function installHub()
 		end)
 		STATE.sellInfo = info(auctionBox, "Selling", "Off")
 		toggle(auctionBox, "Auto Sell Spare Gear", "autoSell", "Sells Mythic+ gear your team can't use. Sold gear is gone for good. Needs level 50")
+
+		local priceBox = section(gearTab, "Sell At Your Price", "tag")
+		STATE.manualInfo = info(priceBox, "Your Queue", "Nothing in your queue")
+		local form = { hours = "15 min" }
+		if type(priceBox) == "table" and type(priceBox.Dropdown) == "function" then
+			elevate()
+			local shown = {}
+			local ok, picker = pcall(function()
+				return priceBox:Dropdown({
+					Title = "Item",
+					Desc = "Mythic+ gear, pets, eggs, keys, tokens and vouchers. Take gear off and unlock it first",
+					Values = shown,
+					SearchBarEnabled = true,
+					MenuWidth = 260,
+					Callback = function(value)
+						-- Remembers the exact item: names can move to another copy.
+						if value ~= form.item then
+							form.item = type(value) == "string" and value or nil
+							form.pick = form.item and STATE.manualSell.labels[form.item] or nil
+						end
+					end,
+				})
+			end)
+			if ok and type(picker) == "table" then
+				STATE.refreshSellItems = function()
+					local names = STATE.manualSell.options()
+					if table.concat(names, "\n") == table.concat(shown, "\n") then
+						return
+					end
+					shown = names
+					elevate()
+					if form.item and not table.find(names, form.item) then
+						picker.Value, form.item, form.pick = nil, nil, nil
+					end
+					pcall(picker.Refresh, picker, names)
+					pcall(picker.Display, picker)
+				end
+			else
+				warn("[Zinoos hub] Item list failed: " .. tostring(picker))
+			end
+			for _, field in ipairs({
+				{ "price", "Starting Price", "Bids start here. 250000 and 250K both work", "Gems" },
+				{ "buy", "Buy Now Price", "Optional. Someone can pay this to get it straight away", "Leave empty for none" },
+				{ "count", "How Many", "Only for eggs, keys, tokens and other things you have more of", "1" },
+			}) do
+				pcall(function()
+					priceBox:Input({
+						Title = field[2],
+						Desc = field[3],
+						Placeholder = field[4],
+						Callback = function(text)
+							form[field[1]] = tostring(text or "")
+						end,
+					})
+				end)
+			end
+		end
+		choice(priceBox, "Auction Length", "How long people can bid", { "15 min", "30 min", "1 hour", "2 hours" }, function()
+			return form.hours
+		end, function(option)
+			form.hours = option
+		end)
+		button(priceBox, "Put It Up", "The game takes a listing fee you don't get back, and 10% when it sells. 1 auction at a time, the rest wait in your queue", "gavel", function()
+			local ok, why = STATE.manualSell.add(form.pick, form.price, form.buy, form.count, form.hours)
+			notify(ok and "Added to your queue" or "Can't put that up", tostring(why))
+			if STATE.refreshSellItems then
+				STATE.refreshSellItems()
+			end
+		end)
+		button(priceBox, "Clear Queue", "Takes everything out that isn't up yet", "trash-2", function()
+			local gone = STATE.manualSell.clear()
+			notify("Queue cleared", gone .. (gone == 1 and " item" or " items") .. " taken out")
+		end)
 	end
 
 	local extrasInfo
@@ -6569,6 +7020,11 @@ local function installHub()
 			local okCap, petCap = pcall(Pets.Cap, d)
 			setInfo(STATE.auctionInfo, STATE.auctionText())
 			setInfo(STATE.sellInfo, STATE.sellText())
+			setInfo(STATE.manualInfo, STATE.manualSellText())
+			if STATE.refreshSellItems and os.clock() >= (STATE.sellItemsAt or 0) then
+				STATE.sellItemsAt = os.clock() + 5
+				pcall(STATE.refreshSellItems)
+			end
 			setInfo(gearInfo, (function()
 				local parts = {}
 				for _, part in ipairs({ { gear.equipped, "put on" }, { gear.crafted or 0, "crafted" }, { gear.salvaged, "salvaged" }, { gear.upgrades, "upgraded" }, { gear.breaks or 0, "limit broken" }, { gear.reforgeKept or 0, "reforged better" } }) do
@@ -6702,7 +7158,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.17.0"
+STATE.version = "1.18.0"
 
 if running() then
 	elevate()
