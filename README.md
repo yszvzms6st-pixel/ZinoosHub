@@ -15,6 +15,7 @@ Client automation for Roblox. One loadstring works in every supported game:
 | **Fake a Player** (Game ID `10772423220`) | `games/FakeAPlayer.luau` |
 | **Anime Pixel Legends** (Game ID `10774764208`) | `games/AnimePixelLegends.luau` |
 | **Build an AI** (Game ID `10776505075`) | `games/BuildAnAI.luau` |
+| **Chop a Tree and Grow an Egg** (Game ID `10774649708`) | `games/ChopATree.luau` |
 
 ## Load it
 
