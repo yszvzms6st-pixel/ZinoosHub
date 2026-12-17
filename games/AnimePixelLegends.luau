@@ -90,6 +90,11 @@ local STATE = {
 	autoReforge = true,
 	autoLimitBreak = true,
 	autoUpgradeGear = false,
+	autoBond = true,
+	autoSkillTree = true,
+	autoRevive = true,
+	targetMode = "Off",
+	skillPath = "Auto",
 	autoAuction = false,
 	auctionMax = "Auto",
 	junkGrade = "Off",
@@ -191,6 +196,9 @@ local FLAG_KEYS = {
 	AutoReforge = "autoReforge",
 	AutoLimitBreak = "autoLimitBreak",
 	AutoUpgradeGear = "autoUpgradeGear",
+	AutoBond = "autoBond",
+	AutoSkillTree = "autoSkillTree",
+	AutoRevive = "autoRevive",
 	AutoAuction = "autoAuction",
 	AutoSell = "autoSell",
 	AntiAfk = "antiAfk",
@@ -214,6 +222,8 @@ local CHOICES = {
 	RaidBoss = { key = "raidBoss", options = { "Arsenal Horror", "Siege Golem", "Twin Devils", "Rotate" } },
 	RaidDiff = { key = "raidDiff", options = { "Auto", "Normal", "Nightmare", "Abyss" } },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
+	TargetMode = { key = "targetMode", options = { "Off", "Lowest HP", "Boss First" } },
+	SkillPath = { key = "skillPath", options = { "Auto", "Path 1", "Path 2", "Path 3" } },
 	WindTheme = { key = "windTheme" },
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
 }
@@ -6471,6 +6481,17 @@ local function installHub()
 		toggle(growBox, "Auto Grade Up", "autoGrade", "Uses duplicate heroes to grade them up (+1 to +5)")
 		toggle(growBox, "Auto Awaken", "autoAwaken", "Awakens team heroes at level 60 when you have the gems")
 		toggle(growBox, "Train Next Best Hero", "autoTrain", "Once your team is maxed, levels the next hero your best team needs")
+
+		local powerBox = section(heroTab, "Bond & Skill Tree", "heart")
+		toggle(powerBox, "Auto Bond Focus", "autoBond", "Bond XP goes to the team hero closest to its next bond level: gems, eggs and +HP/ATK come faster")
+		toggle(powerBox, "Auto Skill Tree", "autoSkillTree", "Spends free skill points on your heroes (team first)")
+		choice(powerBox, "Skill Tree Path", "Auto: path 1 (the main stat path) first, then path 2", { "Auto", "Path 1", "Path 2", "Path 3" }, function()
+			return STATE.skillPath
+		end, function(option)
+			STATE.skillPath = option
+			STATE.power.nextAt = 0
+		end)
+		STATE.powerInfo = info(powerBox, "Bond & Skill Tree", "Loading...")
 	end
 
 	local summonInfo
@@ -6515,6 +6536,12 @@ local function installHub()
 		local battleBox = section(battleTab, "Waves", "zap")
 		toggle(battleBox, "Keep Game AUTO On", "autoBattle", "Your heroes use their specials by themselves")
 		toggle(battleBox, "Max Battle Speed", "maxSpeed", "Fastest speed you have unlocked")
+		toggle(battleBox, "Auto Revive Tokens", "autoRevive", "If your team falls in a raid, boss or story fight, uses a saved revive token. Never on plain waves, never Robux")
+		choice(battleBox, "Focus Fire", "Every hero hits the same enemy. Lowest HP finishes enemies off fast", { "Off", "Lowest HP", "Boss First" }, function()
+			return STATE.targetMode
+		end, function(option)
+			STATE.targetMode = option
+		end)
 		battleInfo = info(battleBox, "Waves", "Loading...")
 
 		local storyBox = section(battleTab, "Story", "book-open")
@@ -6983,6 +7010,7 @@ local function installHub()
 			end
 		end
 		setInfo(heroInfo, table.concat(teamLines, "\n"))
+		setInfo(STATE.powerInfo, STATE.power.text())
 
 		local freeIn = freeReadyIn(d)
 		local freeText = freeIn <= 0 and "Free x10 ready" or ("Free x10 in " .. string.format("%d:%02d:%02d", freeIn // 3600, freeIn % 3600 // 60, freeIn % 60))
@@ -7208,7 +7236,242 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.18.1"
+-- Team power: Bond focus, Skill Tree points, revive tokens and focus fire.
+-- Kept on STATE so it adds no top-level locals.
+do
+	local power = { nextAt = 0, bondText = "", skillText = "", reviveText = "", targetText = "", lastTarget = nil, targetAt = 0 }
+	STATE.power = power
+	local function mod(parent, name)
+		local ok, m = pcall(function()
+			return require(parent:FindFirstChild(name))
+		end)
+		elevate()
+		return ok and type(m) == "table" and m or nil
+	end
+
+	-- Bond XP goes to one hero in your team. Point it at the one closest to
+	-- its next bond level, so the rewards (gems, eggs, scrolls) and the
+	-- +5%/+10% HP and ATK bonuses come as fast as possible.
+	function power.stepBond(d)
+		local Bond = mod(Shared, "Bond")
+		if not Bond or type(d.team) ~= "table" then
+			power.bondText = "Bond: not found"
+			return
+		end
+		local top = Bond.Need[Bond.Max]
+		local best, bestLeft, maxed = nil, math.huge, 0
+		for _, key in ipairs(d.team) do
+			if d.owned[key] ~= nil then
+				local xp = Bond.Xp(d, key)
+				if xp >= top then
+					maxed += 1
+				else
+					local lv = Bond.Level(xp)
+					local left = (Bond.Need[lv + 1] or top) - xp
+					if left < bestLeft then
+						best, bestLeft = key, left
+					end
+				end
+			end
+		end
+		if not best then
+			power.bondText = string.format("Bond: your whole team is max bond (%d/%d)", maxed, #d.team)
+			return
+		end
+		local now = Bond.Focus(d, d.team)
+		if now ~= best and d.bondOn ~= best then
+			local reply = invoke("Bond", "focus", best)
+			if type(reply) == "table" and reply.ok then
+				d.bondOn = best
+				noteActivity("Bond focus set to " .. heroName(best, d))
+			end
+		end
+		local lv = Bond.Level(Bond.Xp(d, best))
+		power.bondText = string.format("Bond: %s Lv %d/%d, %d XP to the next level", heroName(best, d), lv, Bond.Max, bestLeft)
+	end
+
+	-- Skill Tree: spends free points. Path 1 of every class is the main stat
+	-- path (Sniper, Fortress, Berserker...). Auto fills it to the top, then path 2.
+	function power.stepSkill(d)
+		local ST = mod(Shared, "SkillTree")
+		if not ST then
+			power.skillText = "Skill Tree: not found"
+			return
+		end
+		if ST.Enabled ~= true then
+			power.skillText = "Skill Tree: not open in the game yet (turns on by itself when it is)"
+			return
+		end
+		local order
+		if STATE.skillPath == "Path 2" then
+			order = { 2, 1, 3 }
+		elseif STATE.skillPath == "Path 3" then
+			order = { 3, 1, 2 }
+		else
+			order = { 1, 2, 3 }
+		end
+		local keys, seen = {}, {}
+		for _, key in ipairs(d.team or {}) do
+			if not seen[key] then
+				seen[key] = true
+				keys[#keys + 1] = key
+			end
+		end
+		for key in pairs(d.owned) do
+			if not seen[key] then
+				seen[key] = true
+				keys[#keys + 1] = key
+			end
+		end
+		local spent, waiting = 0, 0
+		for _, key in ipairs(keys) do
+			local okU, unlocked = pcall(ST.Unlocked, d, key)
+			if okU and unlocked then
+				local free = ST.Free(d, key)
+				local guard = 0
+				while free > 0 and guard < 12 and running() do
+					guard += 1
+					local counts = ST.Counts(d, key)
+					local branch
+					for _, b in ipairs(order) do
+						if (counts[b] or 0) < ST.PerBranch then
+							branch = b
+							break
+						end
+					end
+					if not branch then
+						break
+					end
+					local reply = invoke("Skill", "spend", key, branch)
+					if type(reply) ~= "table" or not reply.ok then
+						break
+					end
+					spent += 1
+					task.wait(0.4)
+					free = ST.Free(d, key)
+				end
+				if free > 0 then
+					waiting += free
+				end
+			end
+		end
+		if spent > 0 then
+			noteActivity("Spent " .. spent .. " Skill Tree point" .. (spent == 1 and "" or "s"))
+		end
+		power.skillText = waiting > 0 and ("Skill Tree: " .. waiting .. " points left to spend") or "Skill Tree: all points spent"
+	end
+
+	function power.step()
+		if os.clock() < power.nextAt then
+			return
+		end
+		power.nextAt = os.clock() + 20
+		local d = data()
+		if not d then
+			return
+		end
+		if STATE.autoBond == true then
+			power.stepBond(d)
+		end
+		if STATE.autoSkillTree == true then
+			power.stepSkill(d)
+		end
+	end
+
+	-- When your team falls in a raid, boss or story fight, use a saved revive
+	-- token (full HP and energy for the whole team). Never on plain waves,
+	-- never Robux.
+	function power.stepRevive()
+		if STATE.autoRevive ~= true then
+			return
+		end
+		local ReviveUI = mod(ClientFolder, "ReviveUI")
+		if not ReviveUI or type(ReviveUI.IsOpen) ~= "function" or not ReviveUI.IsOpen() then
+			return
+		end
+		local d = data()
+		local tokens = d and tonumber(d.reviveTokens) or 0
+		if tokens <= 0 then
+			power.reviveText = "Team fell, no revive tokens"
+			return
+		end
+		if not modes.busy then
+			power.reviveText = "Team fell on waves, saving tokens for bosses"
+			return
+		end
+		if os.clock() - (power.revivedAt or 0) < 3 then
+			return
+		end
+		power.revivedAt = os.clock()
+		local reply = invoke("Revive", "token")
+		if type(reply) == "table" and reply.ok then
+			power.reviveText = "Used a revive token in " .. tostring(modes.busy)
+			notify("Revived", "Used a revive token (" .. (tokens - 1) .. " left)")
+		end
+	end
+
+	-- Focus fire: every hero hits the same enemy.
+	function power.stepTarget()
+		local mode = STATE.targetMode
+		if mode ~= "Lowest HP" and mode ~= "Boss First" then
+			return
+		end
+		local Field = mod(ClientFolder, "Field")
+		if not Field or type(Field.views) ~= "table" then
+			return
+		end
+		local pick, pickHp, pickBoss = nil, math.huge, false
+		for id, view in pairs(Field.views) do
+			if type(view) == "table" and view.side == "foe" and view.alive and (tonumber(view.hp) or 0) > 0 then
+				local hp = tonumber(view.hp)
+				local boss = view.boss == true or view.elite == true
+				local better
+				if mode == "Boss First" and boss ~= pickBoss then
+					better = boss
+				else
+					better = hp < pickHp
+				end
+				if better then
+					pick, pickHp, pickBoss = view.id or id, hp, boss
+				end
+			end
+		end
+		if pick and Field.focus ~= pick and (power.lastTarget ~= pick or os.clock() - power.targetAt > 2) then
+			power.lastTarget, power.targetAt = pick, os.clock()
+			fire("Target", pick)
+		end
+	end
+
+	function power.text()
+		local lines = {}
+		if STATE.autoBond == true and power.bondText ~= "" then
+			lines[#lines + 1] = power.bondText
+		end
+		if STATE.autoSkillTree == true and power.skillText ~= "" then
+			lines[#lines + 1] = power.skillText
+		end
+		if STATE.autoRevive == true then
+			local d = data()
+			lines[#lines + 1] = "Revive tokens: " .. tostring(d and d.reviveTokens or 0) .. (power.reviveText ~= "" and ("  ·  " .. power.reviveText) or "")
+		end
+		if STATE.targetMode ~= "Off" then
+			lines[#lines + 1] = "Focus fire: " .. tostring(STATE.targetMode)
+		end
+		return #lines > 0 and table.concat(lines, "\n") or "Turn something on above"
+	end
+
+	task.spawn(function()
+		elevate()
+		task.wait(3)
+		while running() do
+			pcall(power.stepRevive)
+			pcall(power.stepTarget)
+			elevate()
+			task.wait(0.5)
+		end
+	end)
+end
+STATE.version = "1.19.0"
 
 if running() then
 	elevate()
@@ -7252,7 +7515,7 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
-		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes }) do
+		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes, STATE.power.step }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
