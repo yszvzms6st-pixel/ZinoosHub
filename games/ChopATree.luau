@@ -7,6 +7,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local CollectionService = game:GetService("CollectionService")
+local TeleportService = game:GetService("TeleportService")
 local Workspace = game:GetService("Workspace")
 
 if game.GameId ~= 10774649708 then
@@ -42,10 +43,18 @@ local STATE = {
 	autoEquip = true,
 	autoDaily = true,
 	autoQuests = true,
-	status = "Starting",
+	antiAfk = true,
+	notifications = true,
+	hideOnStart = false,
+	streamerMode = false,
+	hubSize = "Normal",
+	toggleKey = "RightControl",
+	windTheme = "Zinoos",
+	activity = {},
+	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.1.0",
+	version = "1.2.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -57,6 +66,15 @@ local FLAG_KEYS = {
 	AutoEquip = "autoEquip",
 	AutoDaily = "autoDaily",
 	AutoQuests = "autoQuests",
+	AntiAfk = "antiAfk",
+	Notifications = "notifications",
+	HideOnStart = "hideOnStart",
+	StreamerMode = "streamerMode",
+}
+local TEXT_KEYS = {
+	HubSize = "hubSize",
+	ToggleKey = "toggleKey",
+	WindTheme = "windTheme",
 }
 
 local function readConfig()
@@ -72,6 +90,11 @@ local function readConfig()
 				STATE[field] = saved[key]
 			end
 		end
+		for key, field in pairs(TEXT_KEYS) do
+			if type(saved[key]) == "string" and saved[key] ~= "" then
+				STATE[field] = saved[key]
+			end
+		end
 	end
 end
 
@@ -82,6 +105,9 @@ local function saveConfig()
 	local payload = {}
 	for key, field in pairs(FLAG_KEYS) do
 		payload[key] = STATE[field] == true
+	end
+	for key, field in pairs(TEXT_KEYS) do
+		payload[key] = tostring(STATE[field] or "")
 	end
 	pcall(function()
 		if typeof(isfolder) == "function" and typeof(makefolder) == "function" and not isfolder("ZinoosHub") then
@@ -473,6 +499,142 @@ local function shutdown()
 end
 genv.ZinoosEggStop = shutdown
 
+local function noteActivity(text)
+	text = tostring(text or "")
+	if text == "" then
+		return
+	end
+	local list = STATE.activity
+	if list[#list] == text then
+		return
+	end
+	table.insert(list, text)
+	while #list > 8 do
+		table.remove(list, 1)
+	end
+end
+
+local function notify(title, message)
+	noteActivity(tostring(title) .. (message and message ~= "" and (" · " .. tostring(message)) or ""))
+	if STATE.notifications == false then
+		return
+	end
+	if typeof(STATE.toast) == "function" then
+		pcall(STATE.toast, { title = tostring(title), message = tostring(message or "") })
+	end
+end
+
+local function jsonList(name)
+	local raw = LocalPlayer:GetAttribute(name)
+	if type(raw) ~= "string" or raw == "" then
+		return {}
+	end
+	local ok, list = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	return ok and type(list) == "table" and list or {}
+end
+
+local indexAt = {}
+local lastGift = 0
+local lastOffline = 0
+local function stepRewards()
+	if LocalPlayer:GetAttribute("FreeGiftClaimed") ~= true and os.clock() - lastGift > 15 then
+		lastGift = os.clock()
+		fire("FreeGift", "claim")
+		noteActivity("Claiming the free gift")
+	end
+	local claimed = {}
+	for _, id in ipairs(jsonList("IndexClaimed")) do
+		claimed[tostring(id)] = true
+	end
+	for _, id in ipairs(jsonList("IndexFound")) do
+		local key = tostring(id)
+		if key ~= "" and not claimed[key] and os.clock() - (indexAt[key] or 0) > 25 then
+			indexAt[key] = os.clock()
+			fire("ClaimIndex", key)
+			STATE.detail = "Claiming " .. key .. " from the index"
+			return
+		end
+	end
+	if os.clock() - lastOffline > 90 then
+		lastOffline = os.clock()
+		fire("OfflineEarnings", "claim")
+	end
+end
+
+function STATE.redeemCode(text)
+	text = type(text) == "string" and (string.gsub(string.gsub(text, "^%s+", ""), "%s+$", "")) or ""
+	if text == "" then
+		return "Type a code first"
+	end
+	local result, extra = invoke("Code", text)
+	if result == true or result == "ok" or extra == true then
+		return "Redeemed"
+	end
+	return tostring(extra or result or "That code was not accepted")
+end
+
+local function pulseAntiAfk()
+	if not running() or STATE.antiAfk ~= true then
+		return
+	end
+	pcall(function()
+		local virtual = game:GetService("VirtualUser")
+		virtual:CaptureController()
+		virtual:ClickButton2(Vector2.new())
+	end)
+end
+
+table.insert(runtime.connections, LocalPlayer.Idled:Connect(function()
+	pulseAntiAfk()
+end))
+
+task.spawn(function()
+	while running() do
+		task.wait(120)
+		pulseAntiAfk()
+	end
+end)
+
+local function publicServers()
+	local ok, body = pcall(function()
+		return game:HttpGet("https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100")
+	end)
+	local decoded = ok and select(2, pcall(HttpService.JSONDecode, HttpService, body))
+	local list = {}
+	for _, server in ipairs(type(decoded) == "table" and decoded.data or {}) do
+		if server.id ~= game.JobId and (tonumber(server.playing) or 0) < (tonumber(server.maxPlayers) or 0) then
+			table.insert(list, server)
+		end
+	end
+	return list
+end
+
+function STATE.rejoin()
+	pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+	end)
+end
+
+function STATE.hop(lowest)
+	local list = publicServers()
+	if #list == 0 then
+		return false
+	end
+	local pick = list[math.random(1, #list)]
+	if lowest then
+		table.sort(list, function(a, b)
+			return (tonumber(a.playing) or 0) < (tonumber(b.playing) or 0)
+		end)
+		pick = list[1]
+	end
+	pcall(function()
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.id, LocalPlayer)
+	end)
+	return true
+end
+
 task.spawn(function()
 	while running() do
 		if STATE.autoChop == true then
@@ -502,7 +664,12 @@ task.spawn(function()
 		if STATE.autoQuests == true then
 			pcall(stepQuests)
 		end
+		pcall(stepRewards)
 		pcall(refreshBoard)
+		if STATE._noted ~= STATE.detail then
+			STATE._noted = STATE.detail
+			noteActivity(STATE.detail)
+		end
 		STATE.status = "Running"
 		task.wait(2)
 	end
@@ -536,6 +703,12 @@ local function loadWindUI()
 	end
 	return library
 end
+
+local KEY_OPTIONS = { "RightControl", "RightShift", "LeftControl", "LeftAlt", "Home", "Insert", "F8" }
+local HIDE_KEYS = { "End", "Home", "Insert", "Delete", "PageDown", "F8", "F9" }
+local SIZE_OPTIONS = { "Compact", "Normal", "Large" }
+local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
+local RECOMMENDED = { autoChop = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoQuests = true, antiAfk = true, notifications = true }
 
 local function installHub()
 	local WindUI = loadWindUI()
@@ -581,11 +754,11 @@ local function installHub()
 		Theme = "Zinoos",
 		Resizable = true,
 		SideBarWidth = small and 150 or 190,
-		HideSearchBar = small,
-		ScrollBarEnabled = true,
+		HideSearchBar = false,
+		ScrollBarEnabled = not small,
 		AutoScale = true,
-		ToggleKey = Enum.KeyCode.RightControl,
-		User = { Enabled = true, Anonymous = false },
+		ToggleKey = Enum.KeyCode[STATE.toggleKey] or Enum.KeyCode.RightControl,
+		User = { Enabled = true, Anonymous = STATE.streamerMode == true },
 		OpenButton = {
 			Title = "Zinoos Hub",
 			Icon = "sparkles",
@@ -601,119 +774,575 @@ local function installHub()
 	if not Window then
 		return
 	end
-	hubCleanup(function()
+	pcall(function()
+		local hui = gethui()
+		local mine = {}
+		for _, child in ipairs(hui:GetChildren()) do
+			if child:IsA("ScreenGui") and string.sub(child.Name, 1, 6) == "WindUI" then
+				table.insert(mine, child)
+			end
+		end
+		local keep = {}
+		for index = #mine, 1, -1 do
+			local name = mine[index].Name
+			if not keep[name] then
+				keep[name] = true
+			else
+				mine[index]:Destroy()
+			end
+		end
+	end)
+	if STATE.windTheme and STATE.windTheme ~= "Zinoos" then
+		pcall(WindUI.SetTheme, WindUI, STATE.windTheme)
+	end
+	elevate()
+
+	local windowGone = false
+	local function rebuildMenu()
+		if windowGone or not running() then
+			return
+		end
+		windowGone = true
 		pcall(Window.Destroy, Window)
+		task.defer(function()
+			if running() then
+				installHub()
+			end
+		end)
+	end
+	hubCleanup(function()
+		if not windowGone then
+			windowGone = true
+			pcall(Window.Destroy, Window)
+		end
+		STATE.toast = nil
 	end)
 	pcall(Window.Tag, Window, { Title = "v" .. STATE.version, Color = Color3.fromHex("#8268FF") })
 
-	local hidden = false
-	local function applyHide()
+	local okFit, fitScale = pcall(Window.GetUIScale, Window)
+	fitScale = okFit and tonumber(fitScale) or 1
+	local scale = fitScale * (SIZE_FACTORS[STATE.hubSize] or 1)
+	if small then
+		scale = math.min(scale, fitScale)
+	end
+	if math.abs(scale - fitScale) > 0.001 then
+		pcall(Window.SetUIScale, Window, scale)
+	end
+
+	STATE.toast = function(entry)
+		task.spawn(function()
+			elevate()
+			pcall(WindUI.Notify, WindUI, {
+				Title = tostring(entry.title),
+				Content = tostring(entry.message),
+				Icon = "bell",
+				Duration = 4.5,
+			})
+		end)
+	end
+
+	local recording = STATE.recording
+	if type(recording) ~= "table" then
+		recording = { hidden = false, taps = {}, file = "ZinoosHub/recording.json", key = "End", startHidden = false, bound = false }
+		STATE.recording = recording
+		local okRead, raw = pcall(function()
+			return isfile(recording.file) and readfile(recording.file) or nil
+		end)
+		local okJson, saved = pcall(function()
+			return raw and HttpService:JSONDecode(raw) or nil
+		end)
+		if okRead and okJson and type(saved) == "table" then
+			if type(saved.key) == "string" and pcall(function()
+				return Enum.KeyCode[saved.key]
+			end) then
+				recording.key = saved.key
+			end
+			recording.startHidden = saved.startHidden == true
+		end
+		function recording.save()
+			pcall(function()
+				if not isfolder("ZinoosHub") then
+					makefolder("ZinoosHub")
+				end
+				writefile(recording.file, HttpService:JSONEncode({ key = recording.key, startHidden = recording.startHidden }))
+			end)
+		end
+	end
+	function recording.apply()
 		for _, name in ipairs({ "ScreenGui", "NotificationGui", "DropdownGui", "TooltipGui" }) do
 			local layer = WindUI[name]
 			if typeof(layer) == "Instance" and layer:IsA("ScreenGui") then
 				pcall(function()
-					layer.Enabled = not hidden
+					layer.Enabled = not recording.hidden
 				end)
 			end
 		end
 	end
-	table.insert(runtime.connections, UserInputService.InputBegan:Connect(function(input, processed)
-		if processed or not running() then
-			return
+	function recording.set(hidden)
+		recording.hidden = hidden == true
+		recording.apply()
+	end
+	if not recording.bound then
+		recording.bound = true
+		table.insert(runtime.connections, UserInputService.InputBegan:Connect(function(input, processed)
+			if processed or not running() then
+				return
+			end
+			local okKey, keyCode = pcall(function()
+				return Enum.KeyCode[recording.key]
+			end)
+			if okKey and input.KeyCode == keyCode then
+				recording.set(not recording.hidden)
+			end
+		end))
+		if UserInputService.TouchEnabled then
+			local okTap, tapGui = pcall(function()
+				local gui = Instance.new("ScreenGui")
+				gui.Name = "ZinoosHideTap"
+				gui.ResetOnSpawn = false
+				gui.DisplayOrder = 2147483000
+				local zone = Instance.new("TextButton")
+				zone.Name = "Zone"
+				zone.BackgroundTransparency = 1
+				zone.Text = ""
+				zone.AutoButtonColor = false
+				zone.AnchorPoint = Vector2.new(1, 0)
+				zone.Position = UDim2.new(1, 0, 0, 0)
+				zone.Size = UDim2.fromOffset(56, 56)
+				zone.Parent = gui
+				zone.Activated:Connect(function()
+					local now = os.clock()
+					table.insert(recording.taps, now)
+					while #recording.taps > 0 and now - recording.taps[1] > 1.2 do
+						table.remove(recording.taps, 1)
+					end
+					if #recording.taps >= 3 then
+						table.clear(recording.taps)
+						recording.set(not recording.hidden)
+					end
+				end)
+				gui.Parent = typeof(WindUI.ScreenGui) == "Instance" and WindUI.ScreenGui.Parent or game:GetService("CoreGui")
+				return gui
+			end)
+			if okTap and tapGui then
+				hubCleanup(function()
+					pcall(tapGui.Destroy, tapGui)
+				end)
+			end
 		end
-		if input.KeyCode == Enum.KeyCode.End then
-			hidden = not hidden
-			applyHide()
+		task.spawn(function()
+			while running() do
+				task.wait(0.5)
+				if recording.hidden then
+					pcall(recording.apply)
+				end
+			end
+		end)
+		if recording.startHidden then
+			recording.set(true)
 		end
-	end))
+	else
+		pcall(recording.apply)
+	end
 
-	local function section(tab, title, icon)
-		local ok, box = pcall(function()
-			return tab:Section({ Title = title, Icon = icon, Box = true, Opened = true })
-		end)
-		return ok and type(box) == "table" and box or nil
-	end
-	local function toggle(box, title, field, desc)
-		if type(box) ~= "table" then
+	local sections = {}
+	local paragraphSection = {}
+	local pendingReflow = {}
+	local function reflow(box)
+		if not box or windowGone or box.Opened ~= true then
 			return
 		end
-		pcall(function()
-			box:Toggle({
-				Title = title,
-				Desc = desc,
-				Value = STATE[field] == true,
-				Callback = function(value)
-					STATE[field] = value == true
-					saveConfig()
-				end,
-			})
+		pcall(box.Open, box, true)
+	end
+	local function queueReflow(box)
+		if not box or pendingReflow[box] then
+			return
+		end
+		pendingReflow[box] = true
+		task.delay(0.1, function()
+			pendingReflow[box] = nil
+			reflow(box)
 		end)
 	end
-	local function card(parent, title, text, color)
-		if type(parent) ~= "table" then
+
+	local liveText = {}
+	local function info(parent, title, text)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
 			return nil
+		end
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({ Title = title, Desc = text })
+		end)
+		if not ok or type(paragraph) ~= "table" then
+			return nil
+		end
+		liveText[paragraph] = text
+		if parent.__type == "Section" then
+			paragraphSection[paragraph] = parent
+		end
+		return paragraph
+	end
+	local function setInfo(paragraph, text)
+		if paragraph and liveText[paragraph] ~= text then
+			liveText[paragraph] = text
+			pcall(paragraph.SetDesc, paragraph, text)
+			queueReflow(paragraphSection[paragraph])
+		end
+	end
+	local function setTitle(paragraph, title)
+		if paragraph and paragraph.__zTitle ~= title then
+			paragraph.__zTitle = title
+			pcall(paragraph.SetTitle, paragraph, title)
+		end
+	end
+	local function card(parent, title, text, icon, color, buttons)
+		if type(parent) ~= "table" or type(parent.Paragraph) ~= "function" then
+			return info(parent, title, text)
 		end
 		local ok, paragraph = pcall(function()
 			return parent:Paragraph({
 				Title = title,
 				Desc = text,
-				Color = color,
-				Image = "activity",
+				Image = icon,
 				ImageSize = 22,
+				Color = color,
+				Buttons = buttons,
 			})
 		end)
-		return ok and type(paragraph) == "table" and paragraph or nil
+		if not ok or type(paragraph) ~= "table" then
+			return info(parent, title, text)
+		end
+		liveText[paragraph] = text
+		return paragraph
+	end
+	local function section(tab, title, icon)
+		if type(tab) ~= "table" or type(tab.Section) ~= "function" then
+			return nil
+		end
+		local ok, box = pcall(function()
+			return tab:Section({ Title = title, Icon = icon, Box = true, Opened = true })
+		end)
+		if not ok or type(box) ~= "table" then
+			return nil
+		end
+		table.insert(sections, box)
+		return box
+	end
+	local function toggle(parent, title, key, desc)
+		if type(parent) ~= "table" or type(parent.Toggle) ~= "function" then
+			return nil
+		end
+		local ok, element = pcall(function()
+			return parent:Toggle({
+				Title = title,
+				Desc = desc,
+				Value = STATE[key] == true,
+				Callback = function(value)
+					value = value == true
+					if (STATE[key] == true) == value then
+						return
+					end
+					STATE[key] = value
+					saveConfig()
+				end,
+			})
+		end)
+		return ok and type(element) == "table" and element or nil
+	end
+	local function button(parent, title, desc, icon, callback)
+		if type(parent) ~= "table" or type(parent.Button) ~= "function" then
+			return nil
+		end
+		local ok, element = pcall(function()
+			return parent:Button({
+				Title = title,
+				Desc = desc,
+				Icon = icon,
+				Callback = function()
+					local ran, err = pcall(callback)
+					if not ran then
+						notify(title .. " failed", tostring(err))
+					end
+				end,
+			})
+		end)
+		return ok and type(element) == "table" and element or nil
+	end
+	local function choice(parent, title, desc, options, getValue, setValue)
+		if type(parent) ~= "table" or type(parent.Dropdown) ~= "function" then
+			return nil
+		end
+		pcall(function()
+			parent:Dropdown({
+				Title = title,
+				Desc = desc,
+				Values = options,
+				Value = getValue(),
+				Callback = function(value)
+					if type(value) == "table" then
+						value = value.Title or value.Name
+					end
+					if type(value) ~= "string" or value == getValue() then
+						return
+					end
+					setValue(value)
+					saveConfig()
+				end,
+			})
+		end)
+	end
+	local function confirm(title, content, onYes)
+		local ok = pcall(Window.Dialog, Window, {
+			Title = title,
+			Content = content,
+			Buttons = {
+				{ Title = "Cancel", Variant = "Secondary", Callback = function() end },
+				{ Title = "Confirm", Variant = "Primary", Callback = function()
+					onYes()
+				end },
+			},
+		})
+		if not ok then
+			onYes()
+		end
 	end
 
 	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
 	local chopTab = Window:Tab({ Title = "Chop", Icon = "axe" })
 	local eggTab = Window:Tab({ Title = "Eggs", Icon = "egg" })
 	local upTab = Window:Tab({ Title = "Upgrades", Icon = "trending-up" })
+	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
+	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
 	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
 
-	local nowCard = card(homeTab, "Chop a Tree", "Loading your plot...", Color3.fromHex("#8268FF"))
-	local statsCard = card(homeTab, "Your plot", "Cash, strength and the zone you can fell.", Color3.fromHex("#5b4bb5"))
+	local overview = card(homeTab, "Starting", "Loading your plot...", "activity", Color3.fromHex("#8268FF"), {
+		{
+			Title = "Recommended Settings",
+			Icon = "sparkles",
+			Callback = function()
+				confirm("Use the recommended settings?", "Turns on chopping, cash upgrades, hatching, pets, the daily, quests and Anti AFK. Your look settings stay as they are.", function()
+					for key, value in pairs(RECOMMENDED) do
+						STATE[key] = value
+					end
+					saveConfig()
+					notify("Recommended settings on", "")
+					rebuildMenu()
+				end)
+			end,
+		},
+	})
+	button(homeTab, "Start / Stop Chopping", "Turns Auto Chop on or off", "power", function()
+		STATE.autoChop = STATE.autoChop ~= true
+		saveConfig()
+		notify(STATE.autoChop and "Auto Chop on" or "Auto Chop off", "")
+		rebuildMenu()
+	end)
+	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list", Color3.fromHex("#5b4bb5"))
 
-	local chopBox = section(chopTab, "Trees", "tree-deciduous")
-	toggle(chopBox, "Auto Chop", "autoChop", "Goes to the highest zone your strength can finish and chops every standing tree there. Drops back a zone when those trees are down.")
-	local chopCard = card(chopBox, "This swing", "Waiting for a tree.", Color3.fromHex("#8268FF"))
+	local chopInfo
+	do
+		local chopBox = section(chopTab, "Trees", "axe")
+		toggle(chopBox, "Auto Chop", "autoChop", "Walks to the highest zone your strength can fell and chops every standing tree there. Drops back a zone when those trees are down.")
+		chopInfo = info(chopBox, "This swing", "Waiting for a tree.")
+	end
 
-	local eggBox = section(eggTab, "Pen", "egg")
-	toggle(eggBox, "Auto Hatch", "autoHatch", "Hatches an egg in your pen the moment it is ready.")
-	toggle(eggBox, "Equip Best Pets", "autoEquip", "Puts your highest earning pets out.")
-	toggle(eggBox, "Auto Daily", "autoDaily", "Claims the daily gift when the game will give it.")
-	toggle(eggBox, "Auto Quests", "autoQuests", "Claims a quest as soon as the bar is full.")
+	do
+		local eggBox = section(eggTab, "Pen", "egg")
+		toggle(eggBox, "Auto Hatch", "autoHatch", "Hatches an egg in your pen the moment it is ready.")
+		toggle(eggBox, "Equip Best Pets", "autoEquip", "Puts your highest earning pets out.")
+		info(eggBox, "Hands off the eggs", "Ready eggs hatch on their own. The hub never steals an egg and never buys a Robux axe.")
+	end
 
-	local upBox = section(upTab, "Cash and points", "dumbbell")
-	toggle(upBox, "Auto Upgrades", "autoUpgrade", "Buys training, the next incubator and the pen with cash. Garden speed is bought with time points, and only when you have enough. Robux buttons are never pressed.")
-	local upCard = card(upBox, "Next buy", "Checking the signs on your plot.", Color3.fromHex("#8268FF"))
+	local upInfo
+	do
+		local upBox = section(upTab, "Cash and points", "dumbbell")
+		toggle(upBox, "Auto Upgrades", "autoUpgrade", "Buys training, the next incubator and the pen with cash. Garden speed is bought with time points, and only when you have enough.")
+		upInfo = info(upBox, "Next buy", "Checking the signs on your plot.")
+	end
 
-	local setBox = section(settingsTab, "Menu", "settings")
-	card(setBox, "Keys", "Right Control opens this menu. End hides the whole hub and brings it back. Your toggles save on this account.", Color3.fromHex("#5b4bb5"))
+	do
+		local rewardBox = section(rewardTab, "Free stuff", "gift")
+		toggle(rewardBox, "Auto Daily", "autoDaily", "Claims the daily gift when the game will give it.")
+		toggle(rewardBox, "Auto Quests", "autoQuests", "Claims a quest as soon as the bar is full.")
+		info(rewardBox, "Also claimed for you", "The free chest, any index reward you have unlocked, and offline cash. Robux buttons are never pressed.")
+		pcall(function()
+			rewardBox:Input({
+				Title = "Redeem A Code",
+				Desc = "Sends it from here. You do not have to open the shop.",
+				Placeholder = "Type a code, then press Enter",
+				Callback = function(value)
+					if type(value) ~= "string" or value == "" then
+						return
+					end
+					task.spawn(function()
+						notify("Code " .. value, STATE.redeemCode(value))
+					end)
+				end,
+			})
+		end)
+	end
 
+	do
+		local clientBox = section(playerTab, "Performance & AFK", "cpu")
+		toggle(clientBox, "Anti AFK", "antiAfk", "Stops Roblox's 20 minute kick while you leave this running.")
+		local serverBox = section(playerTab, "Server", "server")
+		info(serverBox, "This Server", "Job " .. string.sub(game.JobId, 1, 8) .. "...  ·  Place " .. tostring(game.PlaceId))
+		button(serverBox, "Rejoin", nil, "rotate-ccw", function()
+			STATE.rejoin()
+		end)
+		button(serverBox, "Server Hop", nil, "shuffle", function()
+			if not STATE.hop(false) then
+				notify("No other server found", "Try again in a moment")
+			end
+		end)
+		button(serverBox, "Lowest Player Server", nil, "users", function()
+			if not STATE.hop(true) then
+				notify("No other server found", "Try again in a moment")
+			end
+		end)
+		button(serverBox, "Copy Job ID", nil, "copy", function()
+			if typeof(setclipboard) == "function" and pcall(setclipboard, game.JobId) then
+				notify("Job ID copied", game.JobId)
+			else
+				notify("Copy is not available", game.JobId)
+			end
+		end)
+	end
+
+	do
+		local lookBox = section(settingsTab, "Look", "palette")
+		local themes = { "Zinoos" }
+		local okThemes, list = pcall(WindUI.GetThemes, WindUI)
+		if okThemes and type(list) == "table" then
+			for key, value in pairs(list) do
+				local name = type(key) == "string" and key or value
+				if type(name) == "string" and name ~= "Zinoos" and not table.find(themes, name) then
+					table.insert(themes, name)
+				end
+			end
+			table.sort(themes, function(a, b)
+				if a == "Zinoos" then
+					return true
+				end
+				if b == "Zinoos" then
+					return false
+				end
+				return a < b
+			end)
+		end
+		choice(lookBox, "Theme", nil, themes, function()
+			return STATE.windTheme or "Zinoos"
+		end, function(option)
+			STATE.windTheme = option
+			pcall(WindUI.SetTheme, WindUI, option)
+		end)
+		choice(lookBox, "Menu Size", nil, SIZE_OPTIONS, function()
+			return STATE.hubSize or "Normal"
+		end, function(option)
+			STATE.hubSize = option
+			saveConfig()
+			rebuildMenu()
+		end)
+		choice(lookBox, "Open / Close Key (PC)", nil, KEY_OPTIONS, function()
+			return STATE.toggleKey
+		end, function(option)
+			STATE.toggleKey = option
+			pcall(Window.SetToggleKey, Window, Enum.KeyCode[option])
+		end)
+		toggle(lookBox, "Start Hidden", "hideOnStart", "Loads with the menu closed. The Zinoos button and the open key still bring it up.")
+		toggle(lookBox, "Streamer Mode", "streamerMode", "Hides your name on this menu. Turn it off and on again after a reload to apply.")
+		choice(lookBox, "Hide Everything Key (PC)", "For recording. Hides the whole hub, the Zinoos button and notifications. Press again to bring it back. Phone: tap the top-right corner 3 times.", HIDE_KEYS, function()
+			return recording.key
+		end, function(option)
+			recording.key = option
+			recording.save()
+		end)
+		pcall(function()
+			lookBox:Toggle({
+				Title = "Start Fully Hidden",
+				Desc = "Every Zinoos hub loads with nothing on screen until you press the Hide Everything key. Applies to all games.",
+				Value = recording.startHidden == true,
+				Callback = function(value)
+					recording.startHidden = value == true
+					recording.save()
+				end,
+			})
+		end)
+		toggle(lookBox, "Hub Notifications", "notifications")
+
+		local configBox = section(settingsTab, "Config", "save")
+		info(configBox, "Saving", "Changes save automatically for this Roblox account.")
+		button(configBox, "Save Now", nil, "save", function()
+			saveConfig()
+			notify("Saved", "Settings saved for this account")
+		end)
+
+		local communityBox = section(settingsTab, "Community", "message-circle")
+		button(communityBox, "Copy Discord Invite", "discord.gg/94pC3T6NZG", "copy", function()
+			local invite = "https://discord.gg/94pC3T6NZG"
+			if typeof(setclipboard) == "function" and pcall(setclipboard, invite) then
+				notify("Invite copied", "Paste it in your browser")
+			else
+				notify("Discord invite", invite)
+			end
+		end)
+		button(communityBox, "Unload Hub", "Stops everything and removes the menu", "log-out", function()
+			confirm("Unload Zinoos Hub?", "All automation stops until you run the loader again.", function()
+				task.defer(shutdown)
+			end)
+		end)
+	end
+
+	pcall(Window.SelectTab, Window, 1)
+	pcall(function()
+		if Window.Open then
+			Window:Open()
+		end
+		local frame = Window.UIElements and Window.UIElements.Main
+		if typeof(frame) == "Instance" and frame:IsA("GuiObject") then
+			frame.Visible = true
+		end
+	end)
+	local sessionStarted = os.time()
+	local function clockText(seconds)
+		seconds = math.max(0, math.floor(tonumber(seconds) or 0))
+		if seconds >= 3600 then
+			return string.format("%d:%02d:%02d", math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60)
+		end
+		return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
+	end
 	task.spawn(function()
-		while running() do
+		while running() and not windowGone do
 			local board = STATE.board or {}
 			pcall(function()
-				if nowCard and nowCard.SetDesc then
-					nowCard:SetDesc(board.detail or "Running")
-				end
-				if statsCard and statsCard.SetDesc then
-					statsCard:SetDesc(string.format("%s   +%s/s\nStrength %s   %s\nTraining Lv %s, next %s\nTime points %s", board.cash or "$0", board.income or "$0", board.force or "0", board.zone or "", board.training or "1", board.trainPrice or "$0", board.points or "0"))
-				end
-				if chopCard and chopCard.SetDesc then
-					chopCard:SetDesc(board.detail or "Waiting")
-				end
-				if upCard and upCard.SetDesc then
-					upCard:SetDesc(string.format("Training Lv %s is next at %s. You have %s and %s time points.", board.training or "1", board.trainPrice or "$0", board.cash or "$0", board.points or "0"))
-				end
+				setTitle(overview, tostring(STATE.status or "Running"))
+				setInfo(overview, string.format("%s\n%s   +%s/s   ·   Strength %s\n%s   ·   Training Lv %s, next %s\nTime points %s   ·   Session %s", board.detail or "Running", board.cash or "$0", board.income or "$0", board.force or "0", board.zone or "", board.training or "1", board.trainPrice or "$0", board.points or "0", clockText(os.time() - sessionStarted)))
+				setInfo(activityInfo, #STATE.activity > 0 and table.concat(STATE.activity, "\n") or "Waiting for the next thing the hub does.")
+				setInfo(chopInfo, board.detail or "Waiting")
+				setInfo(upInfo, string.format("Training Lv %s is next at %s.\nYou have %s and %s time points.", board.training or "1", board.trainPrice or "$0", board.cash or "$0", board.points or "0"))
 			end)
 			task.wait(1)
 		end
 	end)
+
+	if STATE.hideOnStart == true then
+		for _, delay in ipairs({ 0.8, 1.6, 3 }) do
+			task.delay(delay, function()
+				if windowGone or not running() then
+					return
+				end
+				local frame = Window.UIElements and Window.UIElements.Main
+				if typeof(frame) == "Instance" and frame.Parent and frame:IsA("GuiObject") and frame.Visible then
+					pcall(Window.Close, Window)
+				end
+			end)
+		end
+	end
 end
 
-
 if running() then
-	task.spawn(installHub)
+	local ok, err = xpcall(installHub, debug.traceback)
+	if not ok then
+		warn("[Zinoos hub] " .. tostring(err))
+	end
 end
