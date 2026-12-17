@@ -698,7 +698,15 @@ local function stepBattle()
 			d.opts.waveReset = want
 			noteActivity("Infinite restarts at wave 1 after wave " .. tostring(want))
 		end
-		STATE.waveResetText = want >= 1 and ("Infinite restarts after wave " .. tostring(want)) or "Type the wave to restart after"
+		if want < 1 then
+			STATE.waveResetText = "Type the wave to restart after"
+		else
+			STATE.waveResetText = "Infinite restarts after wave " .. tostring(want)
+			local wave = tonumber(d.wave) or 0
+			if wave > want then
+				STATE.waveResetText ..= string.format(". You're already past it, on wave %d, so the next clear sends Infinite back to wave 1", wave)
+			end
+		end
 	end
 end
 
@@ -3107,12 +3115,29 @@ local function stepModes()
 			end
 		end
 	end
+	-- A raid that only needs a few seconds before the next one must not hand the
+	-- turn to story, arena, or a dungeon. A long pause still falls through.
+	local function holdFor(name)
+		if name == "Raid" and STATE.autoRaid == true then
+			local left = (modes.raidPauseUntil or 0) - os.clock()
+			if left > 0 and left <= 70 then
+				return true
+			end
+		end
+		return false
+	end
 	for _, name in ipairs(order) do
+		if holdFor(name) then
+			return
+		end
 		local run = runners[name]
 		if run and run() then
 			if (name == "Raid" or name == "Story") and modes.busy == name then
 				modes.lastKind = name
 			end
+			return
+		end
+		if holdFor(name) then
 			return
 		end
 	end
@@ -8534,7 +8559,7 @@ do
 		return text
 	end
 end
-STATE.version = "1.22.0"
+STATE.version = "1.22.1"
 
 if running() then
 	elevate()
