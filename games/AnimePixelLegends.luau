@@ -93,6 +93,8 @@ local STATE = {
 	autoBond = true,
 	autoSkillTree = true,
 	autoRevive = true,
+	autoArena = false,
+	autoArenaShop = false,
 	targetMode = "Off",
 	skillPath = "Auto",
 	autoAuction = false,
@@ -199,6 +201,8 @@ local FLAG_KEYS = {
 	AutoBond = "autoBond",
 	AutoSkillTree = "autoSkillTree",
 	AutoRevive = "autoRevive",
+	AutoArena = "autoArena",
+	AutoArenaShop = "autoArenaShop",
 	AutoAuction = "autoAuction",
 	AutoSell = "autoSell",
 	AntiAfk = "antiAfk",
@@ -2187,6 +2191,15 @@ local function onBattleEvent(name, payload)
 			modes.lastText = "Lost to the Secret Boss"
 		end
 		noteActivity(modes.lastText)
+	elseif name == "arenaend" then
+		if modes.busy == "Arena" then
+			modes.busy = nil
+			modes.lastEndAt = os.clock()
+			modes.nextAt = os.clock() + 3
+		end
+		if STATE.arena and STATE.arena.onEnd then
+			STATE.arena.onEnd(payload)
+		end
 	end
 end
 
@@ -2311,6 +2324,7 @@ local RUN_CHECKS = {
 	["Boss Rush"] = { "BossRushUI", "InRush" },
 	Raid = { "RaidUI", "InRaid" },
 	["Element Rush"] = { "ElemRushUI", "InFight" },
+	Arena = { "ArenaUI", "InArena" },
 }
 
 local function handleBusyRefusal(reply)
@@ -2808,7 +2822,7 @@ local function tryGuildBoss(d)
 end
 
 local function stepModes()
-	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true and STATE.autoElemRush ~= true and STATE.autoGuildBoss ~= true then
+	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true and STATE.autoElemRush ~= true and STATE.autoGuildBoss ~= true and STATE.autoArena ~= true then
 		return
 	end
 	if modes.busy then
@@ -6194,6 +6208,8 @@ local function installHub()
 			task.spawn(STATE.claimNow)
 		elseif key == "autoTeam" and on then
 			task.spawn(STATE.setBestTeam)
+		elseif (key == "autoArena" or key == "autoArenaShop") and STATE.arena then
+			STATE.arena.nextAt = 0
 		end
 		elevate()
 		saveConfig()
@@ -6572,6 +6588,10 @@ local function installHub()
 		toggle(bossBox, "Auto World Boss", "autoWorldBoss", "Joins every World Boss (every 6 hours) and keeps hitting for bigger loot")
 		toggle(bossBox, "Auto Guild Boss", "autoGuildBoss", "Uses your 3 free guild boss fights a day. Never buys more")
 		toggle(bossBox, "Auto Secret Boss", "autoSecretBoss", "Fights the rare Secret Boss only when your team clearly wins")
+
+		local arenaBox = section(battleTab, "Arena", "trophy")
+		toggle(arenaBox, "Auto Arena", "autoArena", "Fights your daily arena matches against the weakest opponent. Uses your PvP team, or your current team if that slot is empty. Starts by itself when the Arena opens")
+		toggle(arenaBox, "Auto Arena Shop", "autoArenaShop", "Spends arena tokens on the best items, mythic token first. Never gems or Robux")
 	end
 
 	local gearInfo
@@ -7065,6 +7085,7 @@ local function installHub()
 				STATE.autoElemRush == true and (STATE.elemRushText and STATE.elemRushText() ~= "" and STATE.elemRushText() or "Element Rush: checking...") or "Element Rush: off",
 				STATE.autoGuildBoss == true and (modes.gbText ~= "" and modes.gbText or "Guild Boss: checking...") or "Guild Boss: off",
 				(STATE.autoWorldBoss ~= true and "World Boss: off" or modes.wbText or modes.wbComesAt and "World Boss in " .. countdown(modes.wbComesAt - os.clock()) or "World Boss: checking...") .. " · joined " .. tostring(modes.wbFights or 0) .. "x",
+				STATE.arena and STATE.arena.line() or "Arena: off",
 			}
 			do
 				-- Session totals: only what actually happened, so it stays short.
@@ -7471,7 +7492,258 @@ do
 		end
 	end)
 end
-STATE.version = "1.19.0"
+-- Arena: daily fights against the weakest opponent, plus the arena token shop.
+-- Ranked arena is Closed in the game right now, so fights wait until it opens.
+-- Kept on STATE so it adds no top-level locals.
+do
+	local arena = {
+		nextAt = 0,
+		shopAt = 0,
+		text = "",
+		shopText = "",
+		beat = {},
+		beatDay = nil,
+		lastId = nil,
+	}
+	STATE.arena = arena
+	local SHOP_ORDER = { "mtoken", "crest", "egg", "scroll", "gems" }
+	local function mod(parent, name)
+		local ok, m = pcall(function()
+			return require(parent:FindFirstChild(name))
+		end)
+		elevate()
+		return ok and type(m) == "table" and m or nil
+	end
+
+	-- Same idea as the guild shop: save up for the mythic token, and in the
+	-- last day before the weekly restock buy whatever is still affordable.
+	function arena.stepShop(d)
+		if STATE.autoArenaShop ~= true or os.clock() < arena.shopAt then
+			return
+		end
+		arena.shopAt = os.clock() + 30
+		local TokenShop = mod(Shared, "TokenShop")
+		local Guild = mod(Shared, "Guild")
+		if not (TokenShop and Guild and Tavern) then
+			arena.shopText = "not found"
+			return
+		end
+		local okNow, now = pcall(Tavern.Now)
+		if not okNow then
+			return
+		end
+		local okWeek, week = pcall(function()
+			return Guild.Week(Meta.Day(now))
+		end)
+		local okLeft, weekLeft = pcall(Guild.WeekLeft, now)
+		if not okWeek or not okLeft then
+			return
+		end
+		arena.shopText = "everything bought this week"
+		local tries = 0
+		for _, id in ipairs(SHOP_ORDER) do
+			while running() and tries < 20 do
+				tries += 1
+				d = data() or d
+				local item = TokenShop.Item("arena", id)
+				local okStock, stock = pcall(TokenShop.Left, d, "arena", id, week, d.day)
+				if not item or not okStock or (tonumber(stock) or 0) <= 0 then
+					break
+				end
+				local coins = tonumber(TokenShop.Coins(d, "arena")) or 0
+				if coins < item.price then
+					arena.shopText = string.format("%d/%d tokens for %s", coins, item.price, string.lower(tostring(item.name)))
+					if weekLeft > 86400 then
+						return
+					end
+					break
+				end
+				local reply = invoke("TokenShop", "buy", "arena", id)
+				if type(reply) ~= "table" or not reply.ok then
+					arena.shopText = "refused: " .. replyText(reply)
+					arena.shopAt = os.clock() + 120
+					return
+				end
+				noteActivity("Arena shop: bought " .. string.lower(tostring(item.name)))
+				task.wait(0.8)
+			end
+		end
+	end
+
+	local function weakest(list)
+		local best, bestRating
+		for _, opp in ipairs(type(list) == "table" and list or {}) do
+			if type(opp) == "table" and opp.userId ~= nil and not arena.beat[tostring(opp.userId)] then
+				local rating = tonumber(opp.rating) or math.huge
+				local easier = not best or rating < bestRating or (rating == bestRating and opp.bot == true and best.bot ~= true)
+				if easier then
+					best, bestRating = opp, rating
+				end
+			end
+		end
+		return best
+	end
+
+	function arena.stepFight(d)
+		if STATE.autoArena ~= true then
+			return
+		end
+		local Arena = mod(Shared, "Arena")
+		if not Arena then
+			arena.text = "Arena: not found"
+			return
+		end
+		if Arena.Closed == true then
+			arena.text = "Arena: not open in the game yet (turns on by itself when it is)"
+			arena.nextAt = os.clock() + 60
+			return
+		end
+		if modes.busy and modes.busy ~= "Arena" then
+			arena.text = "Arena: waiting until " .. tostring(modes.busy) .. " ends"
+			return
+		end
+		if modes.busy ~= "Arena" and os.clock() < (modes.nextAt or 0) then
+			arena.text = "Arena: waiting its turn"
+			return
+		end
+		if modes.busy == "Arena" then
+			local ArenaUI = mod(ClientFolder, "ArenaUI")
+			local inFight = false
+			if ArenaUI and type(ArenaUI.InArena) == "function" then
+				local okFight, value = pcall(ArenaUI.InArena)
+				inFight = okFight and value == true
+			end
+			if inFight or os.clock() - (modes.since or 0) < 20 then
+				arena.text = inFight and "Arena: fighting" or "Arena: waiting for the result"
+				return
+			end
+			modes.own["Arena"] = nil
+			modes.busy = nil
+		end
+		local day = d.day
+		if arena.beatDay ~= day then
+			arena.beat, arena.beatDay = {}, day
+		end
+		local Duel = mod(Shared, "Duel")
+		local okTeam, team = pcall(function()
+			return Duel and Duel.Team(d) or d.team
+		end)
+		if not okTeam or type(team) ~= "table" or #team == 0 then
+			arena.text = "Arena: pick a team first"
+			return
+		end
+		local found = invoke("Arena", "find")
+		if type(found) ~= "table" or not found.ok then
+			local msg = string.lower(replyText(found))
+			if string.find(msg, "closed", 1, true) or string.find(msg, "not open", 1, true) then
+				arena.text = "Arena: not open yet"
+				arena.nextAt = os.clock() + 120
+			else
+				arena.text = "Arena: " .. replyText(found)
+			end
+			return
+		end
+		local left = tonumber(found.left)
+		if left == nil and type(Arena.FightsLeft) == "function" then
+			local okLeft, value = pcall(Arena.FightsLeft, d, d.day)
+			left = okLeft and tonumber(value) or 0
+		end
+		if (left or 0) <= 0 then
+			arena.text = string.format("Arena: no fights left today (%s rating)", tostring(found.rating or "?"))
+			arena.nextAt = os.clock() + 300
+			return
+		end
+		local pick = weakest(found.list)
+		if not pick then
+			local refreshed = invoke("Arena", "refresh")
+			if type(refreshed) == "table" and refreshed.ok then
+				found = refreshed
+				left = tonumber(found.left) or left
+				pick = weakest(found.list)
+			end
+		end
+		if not pick then
+			arena.beat = {}
+			pick = weakest(found.list)
+		end
+		if type(pick) ~= "table" or pick.userId == nil then
+			arena.text = "Arena: no opponents"
+			return
+		end
+		arena.lastId = pick.userId
+		local reply = invoke("Arena", "fight", pick.userId)
+		if type(reply) == "table" and reply.ok then
+			modes.busy, modes.since = "Arena", os.clock()
+			modes.own["Arena"] = true
+			arena.text = string.format("Arena: fighting %s (%s rating)", tostring(pick.name or "opponent"), tostring(pick.rating or "?"))
+			noteActivity(arena.text)
+		else
+			local msg = string.lower(replyText(reply))
+			if string.find(msg, "gone", 1, true) then
+				arena.beat[tostring(pick.userId)] = true
+			end
+			arena.text = "Arena fight refused: " .. replyText(reply)
+			arena.nextAt = os.clock() + 20
+		end
+	end
+
+	function arena.onEnd(payload)
+		if arena.lastId ~= nil and (payload.why2 == "same" or payload.result == "win") then
+			arena.beat[tostring(arena.lastId)] = true
+		end
+		if payload.result == "win" then
+			modes.arenaWins = (modes.arenaWins or 0) + 1
+		else
+			modes.arenaLosses = (modes.arenaLosses or 0) + 1
+		end
+		local delta = tonumber(payload.delta) or 0
+		arena.text = string.format(
+			"Arena %s vs %s (%s%d rating, +%s tokens, %s left)",
+			payload.result == "win" and "won" or "lost",
+			tostring(payload.name or "?"),
+			delta >= 0 and "+" or "",
+			delta,
+			tostring(payload.tok or 0),
+			tostring(payload.left or "?")
+		)
+		noteActivity(arena.text)
+	end
+
+	function arena.step()
+		if STATE.autoArena ~= true and STATE.autoArenaShop ~= true then
+			return
+		end
+		if os.clock() < arena.nextAt then
+			return
+		end
+		arena.nextAt = os.clock() + 8
+		local d = data()
+		if not d then
+			return
+		end
+		arena.stepShop(d)
+		arena.stepFight(d)
+	end
+
+	function arena.line()
+		if STATE.autoArena ~= true and STATE.autoArenaShop ~= true then
+			return "Arena: off"
+		end
+		local parts = {}
+		if STATE.autoArena == true then
+			parts[#parts + 1] = arena.text ~= "" and arena.text or "Arena: checking..."
+		end
+		if STATE.autoArenaShop == true and arena.shopText ~= "" then
+			parts[#parts + 1] = "Shop: " .. arena.shopText
+		end
+		local played = (modes.arenaWins or 0) + (modes.arenaLosses or 0)
+		if played > 0 then
+			parts[#parts + 1] = string.format("%d won, %d lost", modes.arenaWins or 0, modes.arenaLosses or 0)
+		end
+		return table.concat(parts, " · ")
+	end
+end
+STATE.version = "1.20.0"
 
 if running() then
 	elevate()
@@ -7515,7 +7787,7 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
-		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes, STATE.power.step }) do
+		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes, STATE.power.step, STATE.arena.step }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
