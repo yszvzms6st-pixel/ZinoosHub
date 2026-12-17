@@ -2192,12 +2192,14 @@ local function onBattleEvent(name, payload)
 		end
 		noteActivity(modes.lastText)
 	elseif name == "arenaend" then
+		local ours = modes.busy == "Arena" or modes.own["Arena"] == true
 		if modes.busy == "Arena" then
 			modes.busy = nil
 			modes.lastEndAt = os.clock()
 			modes.nextAt = os.clock() + 3
 		end
-		if STATE.arena and STATE.arena.onEnd then
+		modes.own["Arena"] = nil
+		if ours and STATE.arena and STATE.arena.onEnd then
 			STATE.arena.onEnd(payload)
 		end
 	end
@@ -2822,7 +2824,7 @@ local function tryGuildBoss(d)
 end
 
 local function stepModes()
-	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true and STATE.autoElemRush ~= true and STATE.autoGuildBoss ~= true and STATE.autoArena ~= true then
+	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true and STATE.autoElemRush ~= true and STATE.autoGuildBoss ~= true then
 		return
 	end
 	if modes.busy then
@@ -7558,6 +7560,7 @@ do
 					end
 					break
 				end
+				local before = tonumber(stock) or 0
 				local reply = invoke("TokenShop", "buy", "arena", id)
 				if type(reply) ~= "table" or not reply.ok then
 					arena.shopText = "refused: " .. replyText(reply)
@@ -7566,6 +7569,13 @@ do
 				end
 				noteActivity("Arena shop: bought " .. string.lower(tostring(item.name)))
 				task.wait(0.8)
+				d = data() or d
+				local okAfter, after = pcall(TokenShop.Left, d, "arena", id, week, d.day)
+				if not okAfter or (tonumber(after) or before) >= before then
+					-- The save hasn't caught up yet. Buying again would look like a refusal.
+					arena.shopAt = os.clock() + 5
+					return
+				end
 			end
 		end
 	end
@@ -7602,7 +7612,9 @@ do
 			arena.text = "Arena: waiting until " .. tostring(modes.busy) .. " ends"
 			return
 		end
-		if modes.busy ~= "Arena" and os.clock() < (modes.nextAt or 0) then
+		-- modes.nextAt is the other modes' own poll timer. Waiting on it means
+		-- a fight never starts, because that timer is refreshed first.
+		if modes.busy ~= "Arena" and os.clock() - (modes.lastEndAt or -100) < 8 then
 			arena.text = "Arena: waiting its turn"
 			return
 		end
@@ -7613,12 +7625,15 @@ do
 				local okFight, value = pcall(ArenaUI.InArena)
 				inFight = okFight and value == true
 			end
-			if inFight or os.clock() - (modes.since or 0) < 20 then
+			if inFight or os.clock() - (modes.since or 0) < 120 then
 				arena.text = inFight and "Arena: fighting" or "Arena: waiting for the result"
 				return
 			end
 			modes.own["Arena"] = nil
 			modes.busy = nil
+			arena.text = "Arena: the last fight never reported back"
+			arena.nextAt = os.clock() + 8
+			return
 		end
 		local day = d.day
 		if arena.beatDay ~= day then
@@ -7663,11 +7678,8 @@ do
 			end
 		end
 		if not pick then
-			arena.beat = {}
-			pick = weakest(found.list)
-		end
-		if type(pick) ~= "table" or pick.userId == nil then
-			arena.text = "Arena: no opponents"
+			arena.text = "Arena: these opponents were already beaten today, looking again later"
+			arena.nextAt = os.clock() + 90
 			return
 		end
 		arena.lastId = pick.userId
@@ -7691,15 +7703,20 @@ do
 		if arena.lastId ~= nil and (payload.why2 == "same" or payload.result == "win") then
 			arena.beat[tostring(arena.lastId)] = true
 		end
+		local outcome = "lost"
 		if payload.result == "win" then
 			modes.arenaWins = (modes.arenaWins or 0) + 1
+			outcome = "won"
+		elseif payload.result == "draw" then
+			modes.arenaDraws = (modes.arenaDraws or 0) + 1
+			outcome = "drew"
 		else
 			modes.arenaLosses = (modes.arenaLosses or 0) + 1
 		end
 		local delta = tonumber(payload.delta) or 0
 		arena.text = string.format(
 			"Arena %s vs %s (%s%d rating, +%s tokens, %s left)",
-			payload.result == "win" and "won" or "lost",
+			outcome,
 			tostring(payload.name or "?"),
 			delta >= 0 and "+" or "",
 			delta,
@@ -7736,14 +7753,14 @@ do
 		if STATE.autoArenaShop == true and arena.shopText ~= "" then
 			parts[#parts + 1] = "Shop: " .. arena.shopText
 		end
-		local played = (modes.arenaWins or 0) + (modes.arenaLosses or 0)
+		local played = (modes.arenaWins or 0) + (modes.arenaLosses or 0) + (modes.arenaDraws or 0)
 		if played > 0 then
-			parts[#parts + 1] = string.format("%d won, %d lost", modes.arenaWins or 0, modes.arenaLosses or 0)
+			parts[#parts + 1] = string.format("%d won, %d lost, %d drew", modes.arenaWins or 0, modes.arenaLosses or 0, modes.arenaDraws or 0)
 		end
 		return table.concat(parts, " · ")
 	end
 end
-STATE.version = "1.20.0"
+STATE.version = "1.20.1"
 
 if running() then
 	elevate()
