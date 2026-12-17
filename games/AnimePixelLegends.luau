@@ -106,6 +106,8 @@ local STATE = {
 	summonWish = "",
 	summonTier = "Game",
 	modePriority = "Take turns",
+	modeSwap = true,
+	modeOrder = "World Boss,Guild Boss,Boss Rush,Element Rush,Raid,Story,Arena,Dungeon",
 	pauseKey = "RightShift",
 	webhookAlerts = false,
 	webhookUrl = "",
@@ -223,6 +225,7 @@ local FLAG_KEYS = {
 	AutoGuildDonate = "autoGuildDonate",
 	StopOnNew = "stopOnNew",
 	WebhookAlerts = "webhookAlerts",
+	ModeSwap = "modeSwap",
 	AutoAuction = "autoAuction",
 	AutoSell = "autoSell",
 	AntiAfk = "antiAfk",
@@ -249,7 +252,8 @@ local CHOICES = {
 	TargetMode = { key = "targetMode", options = { "Off", "Lowest HP", "Boss First" } },
 	SkillPath = { key = "skillPath", options = { "Auto", "Path 1", "Path 2", "Path 3" } },
 	SummonTier = { key = "summonTier", options = { "Game", "Normal", "Gold", "Diamond" } },
-	ModePriority = { key = "modePriority", options = { "Take turns", "Story first", "Raid first", "World Boss first", "Boss Rush first", "Element Rush first", "Guild Boss first" } },
+	ModePriority = { key = "modePriority", options = { "Take turns", "Custom", "Story first", "Raid first", "World Boss first", "Boss Rush first", "Element Rush first", "Guild Boss first" } },
+	ModeOrder = { key = "modeOrder" },
 	PauseKey = { key = "pauseKey", options = { "RightShift", "LeftAlt", "End", "Home", "F6", "P" } },
 	WaveResetAt = { key = "waveResetAt" },
 	PetKeep = { key = "petKeep" },
@@ -2940,6 +2944,68 @@ local function tryGuildBoss(d)
 	return false
 end
 
+STATE.modesTakeTurns = function()
+	if STATE.modePriority == "Custom" then
+		return STATE.modeSwap == true
+	end
+	return STATE.modePriority == nil or STATE.modePriority == "Take turns"
+end
+STATE.priorityOrder = function()
+	local names = { "World Boss", "Guild Boss", "Boss Rush", "Element Rush", "Raid", "Story", "Arena", "Dungeon" }
+	local presets = {
+		["Story first"] = "Story,Raid,World Boss,Guild Boss,Boss Rush,Element Rush,Arena,Dungeon",
+		["Raid first"] = "Raid,Story,World Boss,Guild Boss,Boss Rush,Element Rush,Arena,Dungeon",
+		["World Boss first"] = "World Boss,Guild Boss,Boss Rush,Element Rush,Raid,Story,Arena,Dungeon",
+		["Boss Rush first"] = "Boss Rush,Element Rush,World Boss,Guild Boss,Raid,Story,Arena,Dungeon",
+		["Element Rush first"] = "Element Rush,Boss Rush,World Boss,Guild Boss,Raid,Story,Arena,Dungeon",
+		["Guild Boss first"] = "Guild Boss,World Boss,Boss Rush,Element Rush,Raid,Story,Arena,Dungeon",
+	}
+	local raw = presets[STATE.modePriority] or STATE.modeOrder
+	local seen, list = {}, {}
+	for piece in string.gmatch(tostring(raw or ""), "[^,]+") do
+		local name = string.match(piece, "^%s*(.-)%s*$")
+		if table.find(names, name) and not seen[name] then
+			seen[name] = true
+			list[#list + 1] = name
+		end
+	end
+	for _, name in ipairs(names) do
+		if not seen[name] then
+			list[#list + 1] = name
+		end
+	end
+	return list
+end
+STATE.priorityLine = function()
+	local lines = {
+		STATE.modesTakeTurns() and "Story and raids swap each run. Everything else follows the list." or "The top mode that can start is the one that runs.",
+	}
+	for index, name in ipairs(STATE.priorityOrder()) do
+		lines[#lines + 1] = index .. ". " .. name
+	end
+	return table.concat(lines, "\n")
+end
+STATE.moveMode = function(name, dir)
+	local list = STATE.priorityOrder()
+	local index = table.find(list, name)
+	local destination = index and index + dir
+	if not index or destination < 1 or destination > #list then
+		return
+	end
+	list[index], list[destination] = list[destination], list[index]
+	STATE.modeOrder = table.concat(list, ",")
+	STATE.modePriority = "Custom"
+	STATE.modeSwap = false
+	modes.nextAt = 0
+	local element = STATE.toggleControls and STATE.toggleControls.modeSwap
+	if type(element) == "table" then
+		pcall(element.Set, element, false, false)
+	end
+	saveConfig()
+	if STATE.refreshPriority then
+		STATE.refreshPriority()
+	end
+end
 local function stepModes()
 	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true and STATE.autoElemRush ~= true and STATE.autoGuildBoss ~= true then
 		return
@@ -2988,52 +3054,66 @@ local function stepModes()
 	if not d then
 		return
 	end
-	-- World Boss while it's up, then Boss Rush (once an hour), then raids and
-	-- story take turns (raids that always win would otherwise starve story).
-	-- A named priority runs that mode first and skips the turn-taking.
-	local priority = STATE.modePriority
-	if type(priority) == "string" and priority ~= "Take turns" then
-		local jobs = {
-			["Story first"] = { tryStory, tryRaid, tryWorldBoss, tryGuildBoss, tryRush, tryElemRush },
-			["Raid first"] = { tryRaid, tryStory, tryWorldBoss, tryGuildBoss, tryRush, tryElemRush },
-			["World Boss first"] = { tryWorldBoss, tryGuildBoss, tryRush, tryElemRush, tryRaid, tryStory },
-			["Boss Rush first"] = { tryRush, tryElemRush, tryWorldBoss, tryGuildBoss, tryRaid, tryStory },
-			["Element Rush first"] = { tryElemRush, tryRush, tryWorldBoss, tryGuildBoss, tryRaid, tryStory },
-			["Guild Boss first"] = { tryGuildBoss, tryWorldBoss, tryRush, tryElemRush, tryRaid, tryStory },
-		}
-		local order = jobs[priority]
-		if order then
-			for _, fn in ipairs(order) do
-				local started
-				if fn == tryWorldBoss then
-					started = fn()
-				else
-					started = fn(d)
-				end
-				if started then
-					return
-				end
+	-- The Priority tab is the run order. Take turns still swaps raid and story
+	-- so a raid that always wins does not starve story.
+	local runners = {
+		["World Boss"] = function()
+			return tryWorldBoss()
+		end,
+		["Guild Boss"] = function()
+			return tryGuildBoss(d)
+		end,
+		["Boss Rush"] = function()
+			return tryRush(d)
+		end,
+		["Element Rush"] = function()
+			return tryElemRush(d)
+		end,
+		["Raid"] = function()
+			return tryRaid(d)
+		end,
+		["Story"] = function()
+			return tryStory(d)
+		end,
+		["Arena"] = function()
+			if STATE.arena and STATE.arena.step then
+				STATE.arena.step()
+			end
+			return modes.busy == "Arena"
+		end,
+		["Dungeon"] = function()
+			if STATE.dungeon and STATE.dungeon.step then
+				STATE.dungeon.step()
+			end
+			return modes.busy == "Dungeon"
+		end,
+	}
+	local order = STATE.priorityOrder()
+	if STATE.modesTakeTurns() then
+		local raidAt, storyAt
+		for index, name in ipairs(order) do
+			if name == "Raid" then
+				raidAt = index
+			elseif name == "Story" then
+				storyAt = index
+			end
+		end
+		if raidAt and storyAt then
+			local firstPos, secondPos = math.min(raidAt, storyAt), math.max(raidAt, storyAt)
+			if modes.lastKind == "Raid" then
+				order[firstPos], order[secondPos] = "Story", "Raid"
+			else
+				order[firstPos], order[secondPos] = "Raid", "Story"
+			end
+		end
+	end
+	for _, name in ipairs(order) do
+		local run = runners[name]
+		if run and run() then
+			if (name == "Raid" or name == "Story") and modes.busy == name then
+				modes.lastKind = name
 			end
 			return
-		end
-	end
-	if tryWorldBoss() or tryGuildBoss(d) or tryRush(d) or tryElemRush(d) then
-		return
-	end
-	-- A turn only counts once a run really started: a start refused while the
-	-- last results screen closes is retried a few seconds later instead.
-	local first, second = tryRaid, tryStory
-	local firstKind, secondKind = "Raid", "Story"
-	if modes.lastKind == "Raid" then
-		first, second, firstKind, secondKind = tryStory, tryRaid, "Story", "Raid"
-	end
-	if first(d) then
-		if modes.busy == firstKind then
-			modes.lastKind = firstKind
-		end
-	elseif second(d) then
-		if modes.busy == secondKind then
-			modes.lastKind = secondKind
 		end
 	end
 end
@@ -6480,6 +6560,12 @@ local function installHub()
 			pets.nextAt = 0
 		elseif key == "autoGuildDonate" then
 			guild.nextAt = 0
+		elseif key == "modeSwap" then
+			STATE.modePriority = on and "Take turns" or "Custom"
+			modes.nextAt = 0
+			if STATE.refreshPriority then
+				STATE.refreshPriority()
+			end
 		elseif key == "webhookAlerts" and on then
 			local env = typeof(getgenv) == "function" and getgenv() or {}
 			if type(env.request) ~= "function" and type(env.http_request) ~= "function" then
@@ -6690,6 +6776,7 @@ local function installHub()
 	local heroTab = Window:Tab({ Title = "Heroes", Icon = "users" })
 	local summonTab = Window:Tab({ Title = "Summon", Icon = "sparkles" })
 	local battleTab = Window:Tab({ Title = "Battle", Icon = "swords" })
+	local priorityTab = Window:Tab({ Title = "Priority", Icon = "list" })
 	local gearTab = Window:Tab({ Title = "Gear", Icon = "shield" })
 	local extrasTab = Window:Tab({ Title = "More", Icon = "package" })
 	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
@@ -6858,12 +6945,6 @@ local function installHub()
 			STATE.targetMode = option
 		end)
 		toggle(battleBox, "Infinite Wave Reset", "autoWaveReset", "After you clear the wave you type, Infinite starts again at wave 1")
-		choice(battleBox, "What Runs First", "Take turns keeps raids and story swapping. Any other choice tries that mode first", CHOICES.ModePriority.options, function()
-			return STATE.modePriority
-		end, function(option)
-			STATE.modePriority = option
-			modes.nextAt = 0
-		end)
 		if type(battleBox) == "table" and type(battleBox.Input) == "function" then
 			elevate()
 			pcall(function()
@@ -6920,6 +7001,37 @@ local function installHub()
 
 		local dungeonBox = section(battleTab, "Dungeon", "castle")
 		toggle(dungeonBox, "Auto Dungeon", "autoDungeon", "Plays a solo dungeon. Picks the strongest fighter and weapon, lands every timing hit, and takes the chest after each floor. Chests pay more on later floors. The game is not paying dungeon loot out yet")
+	end
+
+	do
+		STATE.modeSwap = STATE.modesTakeTurns() == true
+		local priorityBox = section(priorityTab, "Run order", "list")
+		local priorityInfo = info(priorityBox, "What runs first", "Loading...")
+		STATE.refreshPriority = function()
+			setInfo(priorityInfo, STATE.priorityLine())
+		end
+		toggle(priorityBox, "Story and raids take turns", "modeSwap", "On: a raid, then story, then a raid. Off: the numbered list is the order. Moving a mode turns this off")
+		for _, name in ipairs({ "World Boss", "Guild Boss", "Boss Rush", "Element Rush", "Raid", "Story", "Arena", "Dungeon" }) do
+			button(priorityBox, name .. " up", "Move it ahead of the one above it", "arrow-up", function()
+				STATE.moveMode(name, -1)
+			end)
+			button(priorityBox, name .. " down", "Move it behind the one below it", "arrow-down", function()
+				STATE.moveMode(name, 1)
+			end)
+		end
+		button(priorityBox, "Reset order", "Bosses, then Raid, then Story. Story and raids take turns again", "rotate-ccw", function()
+			STATE.modeOrder = "World Boss,Guild Boss,Boss Rush,Element Rush,Raid,Story,Arena,Dungeon"
+			STATE.modePriority = "Take turns"
+			STATE.modeSwap = true
+			modes.nextAt = 0
+			local element = STATE.toggleControls and STATE.toggleControls.modeSwap
+			if type(element) == "table" then
+				pcall(element.Set, element, true, false)
+			end
+			saveConfig()
+			STATE.refreshPriority()
+		end)
+		STATE.refreshPriority()
 	end
 
 	local gearInfo
@@ -7496,6 +7608,9 @@ local function installHub()
 				rows[#rows + 1] = "Last: " .. modes.lastText
 			end
 			setInfo(modesInfo, table.concat(rows, "\n"))
+			if STATE.refreshPriority then
+				STATE.refreshPriority()
+			end
 
 			local mealId, mealLeftSec = STATE.mealLeft()
 			local crestsDone = 0
@@ -8419,7 +8534,7 @@ do
 		return text
 	end
 end
-STATE.version = "1.21.0"
+STATE.version = "1.22.0"
 
 if running() then
 	elevate()
