@@ -696,19 +696,30 @@ local function stepBattle()
 	if STATE.autoWaveReset == true and Defs and type(Defs.WaveReset) == "function" then
 		local want = Defs.WaveReset(STATE.waveResetAt)
 		local have = type(d.opts) == "table" and tonumber(d.opts.waveReset) or 0
-		if want >= 1 and have ~= want and fire("Setting", "opt", { "waveReset", want }) then
-			d.opts = type(d.opts) == "table" and d.opts or {}
-			d.opts.waveReset = want
-			noteActivity("Infinite restarts at wave 1 after wave " .. tostring(want))
-		end
-		if want < 1 then
-			STATE.waveResetText = "Type the wave to restart after"
-		else
-			STATE.waveResetText = "Infinite restarts after wave " .. tostring(want)
-			local wave = tonumber(d.wave) or 0
-			if wave > want then
-				STATE.waveResetText ..= string.format(". You're already past it, on wave %d, so the next clear sends Infinite back to wave 1", wave)
+		local best = tonumber(d.best) or 0
+		local wave = tonumber(d.wave) or 0
+		-- Restarting at or below the best wave can never raise it. Idle gems are
+		-- paid from that best, so the run was looping on 80 while the record sat
+		-- at 140. Leave the game's option off until the typed wave is higher.
+		if want >= 1 and best >= want then
+			if have ~= 0 and fire("Setting", "opt", { "waveReset", 0 }) then
+				d.opts = type(d.opts) == "table" and d.opts or {}
+				d.opts.waveReset = 0
+				noteActivity("Infinite keeps climbing. Restarting at wave " .. tostring(want) .. " can't beat the best of " .. tostring(best))
 			end
+			STATE.waveResetText = string.format("Left off so Infinite can climb. Best is wave %d, and restarting at %d only loops. Type a wave above %d.", best, want, best)
+		elseif want >= 1 then
+			if have ~= want and fire("Setting", "opt", { "waveReset", want }) then
+				d.opts = type(d.opts) == "table" and d.opts or {}
+				d.opts.waveReset = want
+				noteActivity("Infinite restarts at wave 1 after wave " .. tostring(want))
+			end
+			STATE.waveResetText = "Infinite restarts after wave " .. tostring(want)
+			if wave > want then
+				STATE.waveResetText ..= string.format(". You're on wave %d, so the next clear starts again at wave 1", wave)
+			end
+		else
+			STATE.waveResetText = "Type the wave to restart after"
 		end
 	end
 end
@@ -6997,13 +7008,13 @@ local function installHub()
 		end, function(option)
 			STATE.targetMode = option
 		end)
-		toggle(battleBox, "Infinite Wave Reset", "autoWaveReset", "After you clear the wave you type, Infinite starts again at wave 1")
+		toggle(battleBox, "Infinite Wave Reset", "autoWaveReset", "After a wave above your best, Infinite starts again at wave 1. A number at or below your best is left off, so the run can climb")
 		if type(battleBox) == "table" and type(battleBox.Input) == "function" then
 			elevate()
 			pcall(function()
 				battleBox:Input({
 					Title = "Reset After Wave",
-					Desc = "Infinite goes back to wave 1 after this wave is cleared",
+					Desc = "Only restarts Infinite when this is above your best wave",
 					Placeholder = "100",
 					Value = STATE.waveResetAt or "100",
 					Callback = function(text)
@@ -8587,7 +8598,7 @@ do
 		return text
 	end
 end
-STATE.version = "1.23.1"
+STATE.version = "1.23.2"
 
 if running() then
 	elevate()
