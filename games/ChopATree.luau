@@ -43,6 +43,8 @@ local STATE = {
 	autoEquip = true,
 	autoDaily = true,
 	autoQuests = true,
+	autoTrain = true,
+	autoFeed = true,
 	antiAfk = true,
 	notifications = true,
 	hideOnStart = false,
@@ -54,7 +56,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.2.0",
+	version = "1.3.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -66,6 +68,8 @@ local FLAG_KEYS = {
 	AutoEquip = "autoEquip",
 	AutoDaily = "autoDaily",
 	AutoQuests = "autoQuests",
+	AutoTrain = "autoTrain",
+	AutoFeed = "autoFeed",
 	AntiAfk = "antiAfk",
 	Notifications = "notifications",
 	HideOnStart = "hideOnStart",
@@ -290,13 +294,118 @@ local function standOn(part)
 	character:PivotTo(CFrame.new(pivot.X, pivot.Y + 4, pivot.Z + 3))
 end
 
+local function nextZoneNeed()
+	local have = force()
+	local count = type(Trees.Zones) == "table" and #Trees.Zones or 0
+	for index = 1, count do
+		local need = Trees.recommendedForce(index)
+		if type(need) == "number" and need > have then
+			local def = Trees.Zones[index]
+			return need, def and def.Name or ("Zone " .. index)
+		end
+	end
+	return nil, nil
+end
+
+local function stepTrain()
+	local plot = myPlot()
+	local base = plot and plot:FindFirstChild("Base")
+	local training = base and base:FindFirstChild("Training")
+	local log = training and training:FindFirstChild("TrainingLog")
+	local spot = training and training:FindFirstChild("TrainingSpot")
+	local character = LocalPlayer.Character
+	if not log or not spot or not character or not spot:IsA("BasePart") then
+		STATE.detail = "Waiting for a tree to grow back"
+		return
+	end
+	equipAxe()
+	local root = rootPart()
+	if not root or (root.Position - spot.Position).Magnitude > 6 then
+		character:PivotTo(CFrame.lookAt(spot.Position + Vector3.new(0, 4, 0), log:GetPivot().Position))
+	end
+	local held = character:FindFirstChildOfClass("Tool")
+	if held and CollectionService:HasTag(held, "EggGameAxe") then
+		fire("TreeChop", log)
+	end
+	local need, name = nextZoneNeed()
+	if need then
+		STATE.detail = string.format("Training for %s (%s / %s strength)", name, tostring(math.floor(force())), tostring(math.floor(need)))
+	else
+		STATE.detail = "Training, every zone is already open"
+	end
+end
+
+local function heldFruit()
+	local character = LocalPlayer.Character
+	local held = character and character:FindFirstChildOfClass("Tool")
+	if held and type(held:GetAttribute("Fruit")) == "string" then
+		return held
+	end
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	for _, tool in ipairs(backpack and backpack:GetChildren() or {}) do
+		if tool:IsA("Tool") and type(tool:GetAttribute("Fruit")) == "string" then
+			if humanoid then
+				humanoid:EquipTool(tool)
+			end
+			return tool
+		end
+	end
+	return nil
+end
+
+local function ownFruit()
+	local folder = Workspace:FindFirstChild("GroundFruits")
+	local root = rootPart()
+	local best, gap
+	for _, fruit in ipairs(folder and folder:GetChildren() or {}) do
+		if fruit:IsA("Model") and fruit:GetAttribute("OnlyFor") == LocalPlayer.UserId then
+			local distance = root and (fruit:GetPivot().Position - root.Position).Magnitude or 0
+			if not gap or distance < gap then
+				best, gap = fruit, distance
+			end
+		end
+	end
+	return best
+end
+
+local function stepFruit()
+	if os.clock() < pauseChopUntil then
+		return
+	end
+	local tool = heldFruit()
+	if tool then
+		local plot = myPlot()
+		local prompt = plot and plot:FindFirstChild("EggPrompt", true)
+		if prompt and prompt:IsA("ProximityPrompt") and typeof(fireproximityprompt) == "function" then
+			pauseChopUntil = os.clock() + 2
+			standOn(prompt)
+			fireproximityprompt(prompt)
+			STATE.detail = "Feeding " .. tostring(tool:GetAttribute("Fruit")) .. " to the egg"
+		end
+		return
+	end
+	local fruit = ownFruit()
+	local prompt = fruit and fruit:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if fruit and prompt and typeof(fireproximityprompt) == "function" then
+		pauseChopUntil = os.clock() + 1.6
+		standOn(fruit)
+		fireproximityprompt(prompt)
+		STATE.detail = "Picking up " .. tostring(fruit:GetAttribute("Fruit") or fruit.Name)
+	end
+end
+
 local function stepChop()
 	if os.clock() < pauseChopUntil then
 		return
 	end
 	local tree = pickTree()
 	if not tree then
-		STATE.detail = "Waiting for a tree to grow back"
+		if STATE.autoTrain == true then
+			stepTrain()
+		else
+			STATE.detail = "Waiting for a tree to grow back"
+		end
 		return
 	end
 	local zone = tonumber(tree:GetAttribute("Zone")) or bestZoneIndex()
@@ -664,6 +773,9 @@ task.spawn(function()
 		if STATE.autoQuests == true then
 			pcall(stepQuests)
 		end
+		if STATE.autoFeed == true then
+			pcall(stepFruit)
+		end
 		pcall(stepRewards)
 		pcall(refreshBoard)
 		if STATE._noted ~= STATE.detail then
@@ -708,7 +820,7 @@ local KEY_OPTIONS = { "RightControl", "RightShift", "LeftControl", "LeftAlt", "H
 local HIDE_KEYS = { "End", "Home", "Insert", "Delete", "PageDown", "F8", "F9" }
 local SIZE_OPTIONS = { "Compact", "Normal", "Large" }
 local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
-local RECOMMENDED = { autoChop = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoQuests = true, antiAfk = true, notifications = true }
+local RECOMMENDED = { autoChop = true, autoTrain = true, autoFeed = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoQuests = true, antiAfk = true, notifications = true }
 
 local function installHub()
 	local WindUI = loadWindUI()
@@ -1143,6 +1255,7 @@ local function installHub()
 	do
 		local chopBox = section(chopTab, "Trees", "axe")
 		toggle(chopBox, "Auto Chop", "autoChop", "Walks to the highest zone your strength can fell and chops every standing tree there. Drops back a zone when those trees are down.")
+		toggle(chopBox, "Auto Train", "autoTrain", "When those trees are down, hits your training log. That is what raises strength. The next zone opens when you reach its number.")
 		chopInfo = info(chopBox, "This swing", "Waiting for a tree.")
 	end
 
@@ -1150,6 +1263,7 @@ local function installHub()
 		local eggBox = section(eggTab, "Pen", "egg")
 		toggle(eggBox, "Auto Hatch", "autoHatch", "Hatches an egg in your pen the moment it is ready.")
 		toggle(eggBox, "Equip Best Pets", "autoEquip", "Puts your highest earning pets out.")
+		toggle(eggBox, "Auto Feed", "autoFeed", "Picks up your fruit and feeds it to the egg. That is the zone quest on the screen.")
 		info(eggBox, "Hands off the eggs", "Ready eggs hatch on their own. The hub never steals an egg and never buys a Robux axe.")
 	end
 
