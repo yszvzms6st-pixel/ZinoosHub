@@ -557,9 +557,12 @@ local function pickTrainee(d)
 	-- backup for when it can't tell.
 	if STATE.wantedTrainee then
 		local ok, key, replaces = pcall(STATE.wantedTrainee, d)
-		if ok then
+		-- A nil here means the four already in are the strongest even fully
+		-- trained. Keep looking: a benched hero, or a team-up partner, can
+		-- still beat the weakest once they're leveled.
+		if ok and key then
 			train.key, train.weakest, train.planned = key, replaces, true
-			train.text = key and "" or "Everyone in your best team is trained"
+			train.text = ""
 			return key
 		end
 	end
@@ -1347,15 +1350,10 @@ end
 -- Auto Best Team only changes the team when it has to, because a team change
 -- restarts the wave.
 local team = { nextAt = 0, lastText = "" }
--- Team picker. Both styles work from the same three things:
---   1. The priority list below: these heroes are picked first when owned.
---   2. Power WITH gear: every hero is rated wearing the gear it would really
---      get. With Auto Equip on that's the best matching pieces in the bag
---      (gear moves to whoever joins), with it off it's what the hero wears now.
---   3. Gear that fits the role: tanks want HP and Defense, damage heroes ATK,
---      Special and Crit, healers and supports Energy, Attack Speed and Special.
--- A hero that isn't trained yet is trained on the bench first (see
--- STATE.wantedTrainee), so a level 1 favourite never loses you a raid.
+-- Team picker. The score is the game's own team power (stats, stars, gear,
+-- passives and team-ups). Favourites only break a tie. A hero that isn't
+-- trained yet stays on the bench until leveling them would actually raise
+-- that number.
 local TEAM_STYLE_OPTIONS = { "Healer + Tank", "Tank + 3 Damage", "Max Power" }
 local ROLE_READY_LEVEL = 60
 local function roleReady(d, key)
@@ -1366,8 +1364,6 @@ STATE.roleState = roleCache
 do
 	local Equip = gameModule(Shared, "Equip")
 	local PRIORITY = { "soulking", "herox", "lioness", "moonfang", "sorcerer", "overseer", "scientist", "golden", "goddess" }
-	-- How much a favourite counts for in Max Power, on top of its real power.
-	local BONUS = { soulking = 0.5, herox = 0.3, lioness = 0.28, moonfang = 0.26, sorcerer = 0.15, overseer = 0.15, scientist = 0.08, golden = 0.05, goddess = 0.05 }
 	local RANK = {}
 	for index, key in ipairs(PRIORITY) do
 		RANK[key] = index
@@ -1460,25 +1456,16 @@ do
 		end
 		return pick
 	end
-	-- Team power with gear on, times how well that gear fits. An empty slot
-	-- counts as no fit, so a fully geared hero beats one that's missing gear.
+	-- Team power with the gear each hero would actually wear. The number is
+	-- the game's own, so a favourite can't outrank a stronger hero.
 	local function gearedPower(d, keys)
-		local slots = tonumber(Meta.GearSlots) or 2
-		local equip, used, fit = {}, {}, 0
+		local equip, used = {}, {}
 		for _, key in ipairs(keys) do
-			local pieces = gearFor(d, key, used)
-			equip[key] = pieces
-			for slot = 1, slots do
-				local id = pieces[slot]
-				if id and id ~= "" and type(d.gear) == "table" and d.gear[id] then
-					local _, share = roleCache.gearScore(d, key, id)
-					fit += share
-				end
-			end
+			equip[key] = gearFor(d, key, used)
 		end
 		local proxy = setmetatable({ team = keys, equip = equip }, { __index = d })
 		local ok, power = pcall(Meta.TeamPower, proxy)
-		return (ok and tonumber(power) or 0) * (1 + 0.3 * fit / math.max(1, #keys * slots))
+		return ok and tonumber(power) or 0
 	end
 	roleCache.gearedPower = gearedPower
 
@@ -1504,10 +1491,10 @@ do
 	local function value(ctx, key)
 		if not ctx.values[key] then
 			local power = gearedPower(ctx.d, { key })
-			-- The hero that's already in (or already being trained) keeps its
-			-- spot in a close call, so the team doesn't flip back and forth.
+			-- The hero that's already in keeps a close call, so the team
+			-- doesn't flip back and forth. A clearly stronger hero still takes the spot.
 			if ctx.inTeam[key] or (ctx.trained and train.key == key) then
-				power *= 1.05
+				power *= 1.02
 			end
 			ctx.values[key] = power
 		end
@@ -1518,38 +1505,26 @@ do
 	local function usable(ctx, key)
 		return ctx.trained or roleReady(ctx.d, key) or soloPower(ctx.d, key) >= ctx.best * 0.5
 	end
-	-- Priority heroes first, in order. Two that are next to each other swap when
-	-- the lower one is clearly stronger with its gear. Everyone else follows by
-	-- power with gear.
+	-- Strongest first. A favourite only wins when the power is the same.
 	local function ordered(ctx, accept)
-		local first, rest = {}, {}
-		for _, key in ipairs(PRIORITY) do
-			if ctx.d.owned[key] ~= nil and accept(key) and usable(ctx, key) then
-				table.insert(first, key)
-			end
-		end
-		local index = 1
-		while index < #first do
-			local a, b = first[index], first[index + 1]
-			if a ~= "soulking" and value(ctx, b) > value(ctx, a) * 1.15 then
-				first[index], first[index + 1] = b, a
-				index += 1
-			end
-			index += 1
-		end
+		local list = {}
 		for key in pairs(ctx.d.owned) do
-			if not RANK[key] and accept(key) and usable(ctx, key) then
-				table.insert(rest, key)
+			if accept(key) and usable(ctx, key) then
+				table.insert(list, key)
 			end
 		end
-		table.sort(rest, function(a, b)
+		table.sort(list, function(a, b)
 			local va, vb = value(ctx, a), value(ctx, b)
 			if va ~= vb then
 				return va > vb
 			end
+			local ra, rb = RANK[a] or 99, RANK[b] or 99
+			if ra ~= rb then
+				return ra < rb
+			end
 			return a < b
 		end)
-		return table.move(rest, 1, #rest, #first + 1, first)
+		return list
 	end
 	local function ofClass(class)
 		return function(key)
@@ -1627,15 +1602,7 @@ do
 	end
 
 	local function teamScore(ctx, keys)
-		local bonus = 0
-		for _, key in ipairs(keys) do
-			bonus += BONUS[key] or 0
-		end
-		local score = gearedPower(ctx.d, keys) * (1 + bonus / math.max(1, #keys))
-		if table.find(keys, "sorcerer") and table.find(keys, "overseer") then
-			score *= 1.15
-		end
-		return score
+		return gearedPower(ctx.d, keys)
 	end
 	roleCache.score = function(d, keys)
 		return teamScore({ d = d }, keys)
@@ -1648,10 +1615,13 @@ do
 			end
 		end
 		table.sort(all, function(a, b)
-			local va = value(ctx, a) * (1 + (BONUS[a] or 0))
-			local vb = value(ctx, b) * (1 + (BONUS[b] or 0))
+			local va, vb = value(ctx, a), value(ctx, b)
 			if va ~= vb then
 				return va > vb
+			end
+			local ra, rb = RANK[a] or 99, RANK[b] or 99
+			if ra ~= rb then
+				return ra < rb
 			end
 			return a < b
 		end)
@@ -1679,19 +1649,38 @@ do
 			return keys, best
 		end
 		local keys, best = climb(table.move(all, 1, size, 1, {}))
-		if size >= 2 and table.find(all, "sorcerer") and table.find(all, "overseer") then
-			local pair = { "sorcerer", "overseer" }
-			for _, key in ipairs(all) do
-				if #pair < size and not table.find(pair, key) then
+		local info = {}
+		-- A full team-up is tried only for heroes who can play today. The
+		-- trained look (who to level next) stays on the strongest four, so a
+		-- level 1 partner never gets simulated into the team.
+		local Passives = not ctx.trained and gameModule(Shared, "Passives") or nil
+		if Passives and type(Passives.TeamUps) == "table" then
+			for _, up in ipairs(Passives.TeamUps) do
+				local pair, ready = {}, true
+				for _, key in ipairs(up.keys or {}) do
+					if ctx.d.owned[key] == nil or not usable(ctx, key) then
+						ready = false
+						break
+					end
 					table.insert(pair, key)
 				end
-			end
-			local other, score = climb(pair)
-			if score > best then
-				keys = other
+				if ready and #pair > 0 and #pair <= size then
+					for _, key in ipairs(all) do
+						if #pair >= size then
+							break
+						end
+						if not table.find(pair, key) then
+							table.insert(pair, key)
+						end
+					end
+					local other, score = climb(pair)
+					if score > best then
+						keys, best, info.teamUp = other, score, up.name
+					end
+				end
 			end
 		end
-		return place(keys), {}
+		return place(keys), info
 	end
 
 	-- Why these heroes, and why a favourite you own is on the bench.
@@ -1707,12 +1696,17 @@ do
 			end
 		end
 		if style == "Max Power" then
-			table.insert(lines, "Strongest 4 with gear on, favourites first: " .. table.concat(damage, ", "))
+			table.insert(lines, "Strongest four by the game's own power: " .. table.concat(damage, ", "))
+			if info.teamUp then
+				table.insert(lines, "Team-up on: " .. info.teamUp)
+			else
+				table.insert(lines, "No team-up beat these four")
+			end
 		else
 			if info.tank then
 				table.insert(lines, name(info.tank) .. (info.trainee == info.tank and " is learning to tank (at the back for now)" or " tanks up front (best tank you have ready)"))
 			end
-			table.insert(lines, table.concat(damage, ", ") .. " do the damage (highest on the priority list)")
+			table.insert(lines, table.concat(damage, ", ") .. " do the damage (strongest you have ready)")
 			if info.healer then
 				table.insert(lines, name(info.healer) .. (info.trainee == info.healer and " is training as your healer" or " heals from the back"))
 			end
@@ -1728,7 +1722,7 @@ do
 				if not roleReady(d, key) then
 					why = "Lv " .. tostring((levelOf(d, key))) .. (role == "healer" and info.healer and ", your healer is already trained" or ", needs training")
 				elseif style == "Max Power" then
-					why = "weaker than the 4 picked"
+					why = "lower power than the four in"
 				elseif role == "support" then
 					why = "supports only play in Max Power"
 				elseif role == "healer" then
@@ -1772,7 +1766,7 @@ do
 			keys = composeRoles(ctx, true)
 		end
 		table.sort(keys, function(a, b)
-			return (RANK[a] or 99) < (RANK[b] or 99)
+			return value(ctx, a) > value(ctx, b)
 		end)
 		-- A second healer isn't worth the scrolls and gems: in Abyss raids Golden
 		-- Gangstar won exactly as often as an already trained healer.
@@ -6872,7 +6866,7 @@ local function installHub()
 	local heroInfo
 	do
 		local teamBox = section(heroTab, "Team", "users")
-		toggle(teamBox, "Auto Best Team", "autoTeam", "Picks from a priority list (Soul King, the Secrets, Sorcerer King...) and counts gear and Team-Ups. The Heroes box says why")
+		toggle(teamBox, "Auto Best Team", "autoTeam", "Picks the four with the highest real power. Gear, passives and team-ups count. A favourite only wins a tie. The Heroes box says why")
 		choice(teamBox, "Team Style", "Healer + Tank: 1 tank, 2 damage, 1 healer. Tank + 3 Damage: no healer, hits harder. Max Power: your strongest 4 with gear on", TEAM_STYLE_OPTIONS, function()
 			return STATE.teamStyle
 		end, function(option)
@@ -8559,7 +8553,7 @@ do
 		return text
 	end
 end
-STATE.version = "1.22.1"
+STATE.version = "1.23.0"
 
 if running() then
 	elevate()
