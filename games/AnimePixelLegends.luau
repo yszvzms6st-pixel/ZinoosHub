@@ -6582,43 +6582,91 @@ local function installHub()
 
 		local priceBox = section(gearTab, "Sell At Your Price", "tag")
 		STATE.manualInfo = info(priceBox, "Your Queue", "Nothing in your queue")
-		local form = { hours = "15 min" }
-		if type(priceBox) == "table" and type(priceBox.Dropdown) == "function" then
+		local form = { hours = "15 min", find = "" }
+		-- A search box, not a dropdown: the menu library lays out the whole window
+		-- for every dropdown entry (about 0.1 s each), which froze big bags.
+		local itemsInfo = info(priceBox, "Your Items", "Loading...")
+		local function lower(text)
+			return string.lower(tostring(text or ""))
+		end
+		-- Picks from what was typed: a number from the list, or part of a name.
+		local function pickFrom(text, names)
+			text = string.gsub(tostring(text or ""), "^%s*(.-)%s*$", "%1")
+			if text == "" then
+				return nil, names
+			end
+			local number = tonumber(text)
+			if number and names[number] then
+				return names[number], { names[number] }
+			end
+			-- Words that start with what was typed win: "key" is the key, not Monkey King.
+			local starts, inside, exact = {}, {}, nil
+			local want = lower(text)
+			for _, name in ipairs(names) do
+				local low = lower(name)
+				if low == want then
+					exact = name
+				end
+				if string.sub(low, 1, #want) == want or string.find(low, "[^%w]" .. string.gsub(want, "%W", "%%%0")) then
+					table.insert(starts, name)
+				elseif string.find(low, want, 1, true) then
+					table.insert(inside, name)
+				end
+			end
+			local matches = #starts > 0 and starts or inside
+			return exact or (#matches == 1 and matches[1] or nil), matches
+		end
+		local function listText(names, matches)
+			local lines = {}
+			local picked = form.pick and form.pick.label
+			table.insert(lines, picked and ("Picked: " .. picked) or (#names == 0 and "Nothing you can sell right now" or "Type a name or a number in Item to pick one"))
+			local shown = 0
+			for _, name in ipairs(matches) do
+				if shown >= 12 then
+					table.insert(lines, string.format("...and %d more, type more of the name", #matches - shown))
+					break
+				end
+				table.insert(lines, string.format("%d. %s", table.find(names, name) or 0, name))
+				shown += 1
+			end
+			if #matches == 0 and #names > 0 then
+				table.insert(lines, "Nothing matches \"" .. form.find .. "\"")
+			end
+			return table.concat(lines, "\n")
+		end
+		-- Cheap: only the text changes. The picked item stays the same copy even
+		-- when the list moves around.
+		STATE.refreshSellItems = function(repick)
+			local names = STATE.manualSell.options()
+			local labels = STATE.manualSell.labels
+			local wanted, matches = pickFrom(form.find, names)
+			if repick then
+				form.pick = wanted and labels[wanted] or nil
+			elseif form.pick then
+				local still
+				for _, item in pairs(labels) do
+					if item.id == form.pick.id and item.kind == form.pick.kind then
+						still = item
+						break
+					end
+				end
+				form.pick = still
+			end
+			setInfo(itemsInfo, listText(names, matches))
+		end
+		if type(priceBox) == "table" and type(priceBox.Input) == "function" then
 			elevate()
-			local shown = {}
-			local ok, picker = pcall(function()
-				return priceBox:Dropdown({
+			pcall(function()
+				priceBox:Input({
 					Title = "Item",
-					Desc = "Mythic+ gear, pets, eggs, keys, tokens and vouchers. Take gear off and unlock it first",
-					Values = shown,
-					SearchBarEnabled = true,
-					MenuWidth = 260,
-					Callback = function(value)
-						-- Remembers the exact item: names can move to another copy.
-						if value ~= form.item then
-							form.item = type(value) == "string" and value or nil
-							form.pick = form.item and STATE.manualSell.labels[form.item] or nil
-						end
+					Desc = "Type part of the name (katana, monkey, key) or its number from the list. Take gear off and unlock it first",
+					Placeholder = "Name or number",
+					Callback = function(text)
+						form.find = tostring(text or "")
+						STATE.refreshSellItems(true)
 					end,
 				})
 			end)
-			if ok and type(picker) == "table" then
-				STATE.refreshSellItems = function()
-					local names = STATE.manualSell.options()
-					if table.concat(names, "\n") == table.concat(shown, "\n") then
-						return
-					end
-					shown = names
-					elevate()
-					if form.item and not table.find(names, form.item) then
-						picker.Value, form.item, form.pick = nil, nil, nil
-					end
-					pcall(picker.Refresh, picker, names)
-					pcall(picker.Display, picker)
-				end
-			else
-				warn("[Zinoos hub] Item list failed: " .. tostring(picker))
-			end
 			for _, field in ipairs({
 				{ "price", "Starting Price", "Bids start here. 250000 and 250K both work", "Gems" },
 				{ "buy", "Buy Now Price", "Optional. Someone can pay this to get it straight away", "Leave empty for none" },
@@ -6644,13 +6692,15 @@ local function installHub()
 		button(priceBox, "Put It Up", "The game takes a listing fee you don't get back, and 10% when it sells. 1 auction at a time, the rest wait in your queue", "gavel", function()
 			local ok, why = STATE.manualSell.add(form.pick, form.price, form.buy, form.count, form.hours)
 			notify(ok and "Added to your queue" or "Can't put that up", tostring(why))
-			if STATE.refreshSellItems then
-				STATE.refreshSellItems()
+			if ok then
+				form.pick = nil
 			end
+			STATE.refreshSellItems()
 		end)
 		button(priceBox, "Clear Queue", "Takes everything out that isn't up yet", "trash-2", function()
 			local gone = STATE.manualSell.clear()
 			notify("Queue cleared", gone .. (gone == 1 and " item" or " items") .. " taken out")
+			STATE.refreshSellItems()
 		end)
 	end
 
@@ -7158,7 +7208,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.18.0"
+STATE.version = "1.18.1"
 
 if running() then
 	elevate()
