@@ -41,9 +41,11 @@ local STATE = {
 	autoHatch = true,
 	autoEquip = true,
 	autoDaily = true,
+	autoQuests = true,
 	status = "Starting",
-	detail = "",
-	version = "1.0.3",
+	detail = "Starting",
+	board = {},
+	version = "1.1.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -54,6 +56,7 @@ local FLAG_KEYS = {
 	AutoHatch = "autoHatch",
 	AutoEquip = "autoEquip",
 	AutoDaily = "autoDaily",
+	AutoQuests = "autoQuests",
 }
 
 local function readConfig()
@@ -394,7 +397,64 @@ local function stepDaily()
 	invoke("Daily", "claim")
 end
 
-local runtime = { connections = {} }
+local function money(amount)
+	local value = tonumber(amount) or 0
+	local suffixes = { "", "K", "M", "B", "T", "Qd", "Qn" }
+	local index = 1
+	local sign = value < 0 and "-" or ""
+	value = math.abs(value)
+	while value >= 1000 and index < #suffixes do
+		value /= 1000
+		index += 1
+	end
+	if index == 1 then
+		return sign .. "$" .. tostring(math.floor(value))
+	end
+	return string.format("%s$%.1f%s", sign, value, suffixes[index])
+end
+
+local function refreshBoard()
+	local plot = myPlot()
+	local training = plot and plot:FindFirstChild("TrainingSign", true)
+	local zone = bestZoneIndex()
+	local def = type(Trees.Zones) == "table" and Trees.Zones[zone]
+	STATE.board = {
+		cash = money(cash()),
+		income = money(LocalPlayer:GetAttribute("IncomePerSecond")),
+		force = tostring(math.floor(force())),
+		zone = def and def.Name or ("Zone " .. tostring(zone)),
+		fruit = def and def.Fruit or "",
+		training = tostring(training and training:GetAttribute("Level") or 1),
+		trainPrice = money(training and training:GetAttribute("Price")),
+		points = tostring(math.floor(tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0)),
+		detail = STATE.detail ~= "" and STATE.detail or "Running",
+	}
+end
+
+local function stepQuests()
+	local raw = LocalPlayer:GetAttribute("Quests")
+	if type(raw) ~= "string" or raw == "" then
+		return
+	end
+	local ok, list = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not ok or type(list) ~= "table" then
+		return
+	end
+	for _, quest in ipairs(list) do
+		if type(quest) == "table" and quest.done ~= true and (tonumber(quest.p) or 0) >= (tonumber(quest.g) or 1) then
+			fire("ClaimQuest", quest.id)
+			STATE.detail = "Claimed quest " .. tostring(quest.id)
+			return
+		end
+	end
+end
+
+local runtime = { connections = {}, cleanups = {} }
+local function hubCleanup(fn)
+	table.insert(runtime.cleanups, fn)
+end
 local function shutdown()
 	if genv.ZinoosEggGen == token then
 		genv.ZinoosEggGen = token + 1
@@ -406,6 +466,10 @@ local function shutdown()
 		end)
 	end
 	table.clear(runtime.connections)
+	for index = #runtime.cleanups, 1, -1 do
+		pcall(runtime.cleanups[index])
+		runtime.cleanups[index] = nil
+	end
 end
 genv.ZinoosEggStop = shutdown
 
@@ -435,6 +499,10 @@ task.spawn(function()
 		if STATE.autoDaily == true then
 			pcall(stepDaily)
 		end
+		if STATE.autoQuests == true then
+			pcall(stepQuests)
+		end
+		pcall(refreshBoard)
 		STATE.status = "Running"
 		task.wait(2)
 	end
@@ -504,14 +572,15 @@ local function installHub()
 	local small = touch or view.X < 900 or view.Y < 560
 	local Window = WindUI:CreateWindow({
 		Title = "Zinoos Hub",
-		Icon = "axe",
+		Icon = "sparkles",
 		Author = "Chop a Tree and Grow an Egg",
 		Folder = "ZinoosHub",
-		Size = small and UDim2.fromOffset(520, 330) or UDim2.fromOffset(640, 420),
-		MinSize = small and Vector2.new(420, 260) or Vector2.new(520, 320),
+		Size = small and UDim2.fromOffset(520, 330) or UDim2.fromOffset(720, 520),
+		MinSize = small and Vector2.new(420, 260) or Vector2.new(560, 360),
+		MaxSize = Vector2.new(900, 620),
 		Theme = "Zinoos",
 		Resizable = true,
-		SideBarWidth = small and 150 or 180,
+		SideBarWidth = small and 150 or 190,
 		HideSearchBar = small,
 		ScrollBarEnabled = true,
 		AutoScale = true,
@@ -519,7 +588,7 @@ local function installHub()
 		User = { Enabled = true, Anonymous = false },
 		OpenButton = {
 			Title = "Zinoos Hub",
-			Icon = "axe",
+			Icon = "sparkles",
 			CornerRadius = UDim.new(1, 0),
 			StrokeThickness = 2,
 			Color = ColorSequence.new(Color3.fromHex("8268FF"), Color3.fromHex("C084FC")),
@@ -532,37 +601,118 @@ local function installHub()
 	if not Window then
 		return
 	end
-	local tab = Window:Tab({ Title = "Play", Icon = "axe" })
-	local box = tab:Section({ Title = "Chop a Tree", Icon = "tree-deciduous" })
-	local function toggle(title, field, desc)
-		box:Toggle({
-			Title = title,
-			Desc = desc,
-			Value = STATE[field] == true,
-			Callback = function(value)
-				STATE[field] = value == true
-				saveConfig()
-			end,
-		})
+	hubCleanup(function()
+		pcall(Window.Destroy, Window)
+	end)
+	pcall(Window.Tag, Window, { Title = "v" .. STATE.version, Color = Color3.fromHex("#8268FF") })
+
+	local hidden = false
+	local function applyHide()
+		for _, name in ipairs({ "ScreenGui", "NotificationGui", "DropdownGui", "TooltipGui" }) do
+			local layer = WindUI[name]
+			if typeof(layer) == "Instance" and layer:IsA("ScreenGui") then
+				pcall(function()
+					layer.Enabled = not hidden
+				end)
+			end
+		end
 	end
-	toggle("Auto Chop", "autoChop", "Walks to the best tree your strength can fell and chops it. Strength from training decides the zone.")
-	toggle("Auto Upgrades", "autoUpgrade", "Buys cash training, incubators and the pen. Garden speed is bought with time points once you have enough. Anything that costs Robux is skipped.")
-	toggle("Auto Hatch", "autoHatch", "Hatches an egg in your pen once it is ready.")
-	toggle("Equip Best Pets", "autoEquip", "Puts your best pets on.")
-	toggle("Auto Daily", "autoDaily", "Claims the daily gift when it is ready.")
-	local paragraph = box:Paragraph({ Title = "Now", Desc = "Starting", Locked = true })
+	table.insert(runtime.connections, UserInputService.InputBegan:Connect(function(input, processed)
+		if processed or not running() then
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.End then
+			hidden = not hidden
+			applyHide()
+		end
+	end))
+
+	local function section(tab, title, icon)
+		local ok, box = pcall(function()
+			return tab:Section({ Title = title, Icon = icon, Box = true, Opened = true })
+		end)
+		return ok and type(box) == "table" and box or nil
+	end
+	local function toggle(box, title, field, desc)
+		if type(box) ~= "table" then
+			return
+		end
+		pcall(function()
+			box:Toggle({
+				Title = title,
+				Desc = desc,
+				Value = STATE[field] == true,
+				Callback = function(value)
+					STATE[field] = value == true
+					saveConfig()
+				end,
+			})
+		end)
+	end
+	local function card(parent, title, text, color)
+		if type(parent) ~= "table" then
+			return nil
+		end
+		local ok, paragraph = pcall(function()
+			return parent:Paragraph({
+				Title = title,
+				Desc = text,
+				Color = color,
+				Image = "activity",
+				ImageSize = 22,
+			})
+		end)
+		return ok and type(paragraph) == "table" and paragraph or nil
+	end
+
+	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
+	local chopTab = Window:Tab({ Title = "Chop", Icon = "axe" })
+	local eggTab = Window:Tab({ Title = "Eggs", Icon = "egg" })
+	local upTab = Window:Tab({ Title = "Upgrades", Icon = "trending-up" })
+	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
+
+	local nowCard = card(homeTab, "Chop a Tree", "Loading your plot...", Color3.fromHex("#8268FF"))
+	local statsCard = card(homeTab, "Your plot", "Cash, strength and the zone you can fell.", Color3.fromHex("#5b4bb5"))
+
+	local chopBox = section(chopTab, "Trees", "tree-deciduous")
+	toggle(chopBox, "Auto Chop", "autoChop", "Goes to the highest zone your strength can finish and chops every standing tree there. Drops back a zone when those trees are down.")
+	local chopCard = card(chopBox, "This swing", "Waiting for a tree.", Color3.fromHex("#8268FF"))
+
+	local eggBox = section(eggTab, "Pen", "egg")
+	toggle(eggBox, "Auto Hatch", "autoHatch", "Hatches an egg in your pen the moment it is ready.")
+	toggle(eggBox, "Equip Best Pets", "autoEquip", "Puts your highest earning pets out.")
+	toggle(eggBox, "Auto Daily", "autoDaily", "Claims the daily gift when the game will give it.")
+	toggle(eggBox, "Auto Quests", "autoQuests", "Claims a quest as soon as the bar is full.")
+
+	local upBox = section(upTab, "Cash and points", "dumbbell")
+	toggle(upBox, "Auto Upgrades", "autoUpgrade", "Buys training, the next incubator and the pen with cash. Garden speed is bought with time points, and only when you have enough. Robux buttons are never pressed.")
+	local upCard = card(upBox, "Next buy", "Checking the signs on your plot.", Color3.fromHex("#8268FF"))
+
+	local setBox = section(settingsTab, "Menu", "settings")
+	card(setBox, "Keys", "Right Control opens this menu. End hides the whole hub and brings it back. Your toggles save on this account.", Color3.fromHex("#5b4bb5"))
+
 	task.spawn(function()
 		while running() do
+			local board = STATE.board or {}
 			pcall(function()
-				if paragraph and paragraph.SetDesc then
-					paragraph:SetDesc(STATE.detail ~= "" and STATE.detail or STATE.status)
+				if nowCard and nowCard.SetDesc then
+					nowCard:SetDesc(board.detail or "Running")
+				end
+				if statsCard and statsCard.SetDesc then
+					statsCard:SetDesc(string.format("%s   +%s/s\nStrength %s   %s\nTraining Lv %s, next %s\nTime points %s", board.cash or "$0", board.income or "$0", board.force or "0", board.zone or "", board.training or "1", board.trainPrice or "$0", board.points or "0"))
+				end
+				if chopCard and chopCard.SetDesc then
+					chopCard:SetDesc(board.detail or "Waiting")
+				end
+				if upCard and upCard.SetDesc then
+					upCard:SetDesc(string.format("Training Lv %s is next at %s. You have %s and %s time points.", board.training or "1", board.trainPrice or "$0", board.cash or "$0", board.points or "0"))
 				end
 			end)
 			task.wait(1)
 		end
 	end)
-	pcall(Window.Tag, Window, { Title = "v" .. STATE.version, Color = Color3.fromHex("#8268FF") })
 end
+
 
 if running() then
 	task.spawn(installHub)
