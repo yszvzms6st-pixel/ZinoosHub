@@ -95,6 +95,20 @@ local STATE = {
 	autoRevive = true,
 	autoArena = false,
 	autoArenaShop = false,
+	autoDungeon = false,
+	autoWaveReset = false,
+	waveResetAt = "100",
+	autoSellPets = false,
+	petKeep = "2",
+	autoGuildDonate = false,
+	guildReserve = "10000",
+	stopOnNew = false,
+	summonWish = "",
+	summonTier = "Game",
+	modePriority = "Take turns",
+	pauseKey = "RightShift",
+	webhookAlerts = false,
+	webhookUrl = "",
 	targetMode = "Off",
 	skillPath = "Auto",
 	autoAuction = false,
@@ -203,6 +217,12 @@ local FLAG_KEYS = {
 	AutoRevive = "autoRevive",
 	AutoArena = "autoArena",
 	AutoArenaShop = "autoArenaShop",
+	AutoDungeon = "autoDungeon",
+	AutoWaveReset = "autoWaveReset",
+	AutoSellPets = "autoSellPets",
+	AutoGuildDonate = "autoGuildDonate",
+	StopOnNew = "stopOnNew",
+	WebhookAlerts = "webhookAlerts",
 	AutoAuction = "autoAuction",
 	AutoSell = "autoSell",
 	AntiAfk = "antiAfk",
@@ -228,6 +248,14 @@ local CHOICES = {
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	TargetMode = { key = "targetMode", options = { "Off", "Lowest HP", "Boss First" } },
 	SkillPath = { key = "skillPath", options = { "Auto", "Path 1", "Path 2", "Path 3" } },
+	SummonTier = { key = "summonTier", options = { "Game", "Normal", "Gold", "Diamond" } },
+	ModePriority = { key = "modePriority", options = { "Take turns", "Story first", "Raid first", "World Boss first", "Boss Rush first", "Element Rush first", "Guild Boss first" } },
+	PauseKey = { key = "pauseKey", options = { "RightShift", "LeftAlt", "End", "Home", "F6", "P" } },
+	WaveResetAt = { key = "waveResetAt" },
+	PetKeep = { key = "petKeep" },
+	GuildReserve = { key = "guildReserve" },
+	SummonWish = { key = "summonWish" },
+	WebhookUrl = { key = "webhookUrl" },
 	WindTheme = { key = "windTheme" },
 	HubSize = { key = "hubSize", options = { "Compact", "Normal", "Large" } },
 }
@@ -658,6 +686,16 @@ local function stepBattle()
 			end
 		end
 	end
+	if STATE.autoWaveReset == true and Defs and type(Defs.WaveReset) == "function" then
+		local want = Defs.WaveReset(STATE.waveResetAt)
+		local have = type(d.opts) == "table" and tonumber(d.opts.waveReset) or 0
+		if want >= 1 and have ~= want and fire("Setting", "opt", { "waveReset", want }) then
+			d.opts = type(d.opts) == "table" and d.opts or {}
+			d.opts.waveReset = want
+			noteActivity("Infinite restarts at wave 1 after wave " .. tostring(want))
+		end
+		STATE.waveResetText = want >= 1 and ("Infinite restarts after wave " .. tostring(want)) or "Type the wave to restart after"
+	end
 end
 
 -- Summons -----------------------------------------------------------------------
@@ -677,12 +715,33 @@ end
 
 -- Some banners cost more per pull (THE QUEEN'S HOUNDS is 10x), and the Gold and
 -- Diamond summon tiers have their own price, so both go into the cost.
+STATE.chosenTier = function()
+	local picked = STATE.summonTier == "Gold" and "gold" or STATE.summonTier == "Diamond" and "diamond" or STATE.summonTier == "Normal" and "normal" or nil
+	local function tierOf(id)
+		return type(id) == "string" and type(Defs.TierById) == "table" and Defs.TierById[id] or nil
+	end
+	if picked and tierOf(picked) then
+		return tierOf(picked), picked
+	end
+	if BannerUI and type(BannerUI.TierId) == "function" then
+		local idOk, tierId = pcall(BannerUI.TierId)
+		if idOk and type(tierId) == "string" then
+			local tier = tierOf(tierId)
+			if type(BannerUI.Tier) == "function" then
+				local ok, live = pcall(BannerUI.Tier)
+				if ok and type(live) == "table" then
+					tier = live
+				end
+			end
+			return tier, tierId
+		end
+	end
+	return nil, nil
+end
 local function summonCost(d, count, bannerId)
-	local okTier, tier = pcall(function()
-		return BannerUI.Tier()
-	end)
+	local tier = STATE.chosenTier and STATE.chosenTier() or nil
 	local banner = bannerId and type(Defs.BannerById) == "table" and Defs.BannerById[bannerId] or nil
-	local ok, cost = pcall(Defs.SummonCost, d, count, nil, okTier and tier or nil, banner)
+	local ok, cost = pcall(Defs.SummonCost, d, count, nil, tier, banner)
 	return ok and tonumber(cost) or math.huge
 end
 
@@ -713,6 +772,35 @@ local function wantsGemsForAwaken(d)
 	return need
 end
 
+STATE.postWebhook = function(text)
+	if STATE.webhookAlerts ~= true or type(text) ~= "string" or text == "" then
+		return
+	end
+	local url = tostring(STATE.webhookUrl or "")
+	if string.sub(url, 1, 33) ~= "https://discord.com/api/webhooks/" and string.sub(url, 1, 36) ~= "https://discordapp.com/api/webhooks/" then
+		return
+	end
+	local env = typeof(getgenv) == "function" and getgenv() or {}
+	local req = type(env.request) == "function" and env.request or type(env.http_request) == "function" and env.http_request or nil
+	if type(req) ~= "function" then
+		return
+	end
+	local okBody, body = pcall(function()
+		return HttpService:JSONEncode({ content = string.sub(text, 1, 1800) })
+	end)
+	if not okBody then
+		return
+	end
+	task.spawn(function()
+		pcall(req, {
+			Url = url,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = body,
+		})
+	end)
+end
+
 local function noteSummons(results)
 	if type(results) ~= "table" then
 		return
@@ -733,14 +821,37 @@ local function noteSummons(results)
 			elseif rarity >= 4 then
 				notify(rarityName(rarity) .. " pulled!", heroName(key))
 			end
-			if rarity >= 4 and STATE.stopOnMythic == true and STATE.autoSummon == true then
+			if result.new == true or rarity >= 4 then
+				STATE.postWebhook(heroName(key) .. " (" .. rarityName(rarity) .. ")" .. (result.new == true and " is new" or " pulled"))
+			end
+			local wished = false
+			local raw = string.lower(tostring(STATE.summonWish or ""))
+			if raw ~= "" then
+				local name = string.lower(heroName(key))
+				local id = string.lower(tostring(key))
+				for piece in string.gmatch(raw, "[^,]+") do
+					local want = string.match(piece, "^%s*(.-)%s*$")
+					if want ~= "" and (want == id or want == name or string.find(name, want, 1, true)) then
+						wished = true
+					end
+				end
+			end
+			local stopWhy = nil
+			if wished then
+				stopWhy = "Wishlist hit: " .. heroName(key)
+			elseif result.new == true and STATE.stopOnNew == true then
+				stopWhy = "New fighter: " .. heroName(key)
+			elseif rarity >= 4 and STATE.stopOnMythic == true then
+				stopWhy = "You pulled " .. heroName(key) .. " (" .. rarityName(rarity) .. ")"
+			end
+			if stopWhy and STATE.autoSummon == true then
 				STATE.autoSummon = false
 				pcall(STATE.writeConfig)
 				local element = STATE.toggleControls and STATE.toggleControls.autoSummon
 				if type(element) == "table" then
 					pcall(element.Set, element, false, false)
 				end
-				notify("Gem summons stopped", "You pulled " .. heroName(key) .. " (" .. rarityName(rarity) .. ")")
+				notify("Gem summons stopped", stopWhy)
 			end
 		end
 	end
@@ -869,9 +980,8 @@ end
 function bannerPick.pityAfter(d, count, mode)
 	local okPity, pity = pcall(Defs.PityOf, d)
 	local perPull = 1
-	if mode ~= "free" and BannerUI and type(BannerUI.TierId) == "function" then
-		local okTier, tierId = pcall(BannerUI.TierId)
-		local tier = okTier and type(Defs.TierById) == "table" and Defs.TierById[tierId]
+	if mode ~= "free" and STATE.chosenTier then
+		local tier = STATE.chosenTier()
 		perPull = tier and tonumber(tier.pity) or 1
 	end
 	return (okPity and tonumber(pity) or 0) + count * perPull
@@ -961,9 +1071,9 @@ local function doSummon(count, mode)
 	local bannerId = mode ~= "free" and d and chooseBanner(d) or nil
 	local featured = bannerId == nil and featuredNow() or nil
 	local tier = nil
-	if mode ~= "free" and BannerUI and type(BannerUI.TierId) == "function" then
-		local ok, value = pcall(BannerUI.TierId)
-		tier = ok and value or nil
+	if mode ~= "free" and STATE.chosenTier then
+		local _, id = STATE.chosenTier()
+		tier = id
 	end
 	local reply = invoke("Roll", count, bannerId, mode, featured, tier)
 	if type(reply) ~= "table" then
@@ -2202,6 +2312,12 @@ local function onBattleEvent(name, payload)
 		if ours and STATE.arena and STATE.arena.onEnd then
 			STATE.arena.onEnd(payload)
 		end
+	elseif name == "dgturn" and STATE.dungeon then
+		STATE.dungeon.onTurn(payload)
+	elseif name == "dgchoice" and STATE.dungeon then
+		STATE.dungeon.onChoice(payload)
+	elseif name == "dgend" and STATE.dungeon then
+		STATE.dungeon.onEnd(payload)
 	end
 end
 
@@ -2327,6 +2443,7 @@ local RUN_CHECKS = {
 	Raid = { "RaidUI", "InRaid" },
 	["Element Rush"] = { "ElemRushUI", "InFight" },
 	Arena = { "ArenaUI", "InArena" },
+	Dungeon = { "DungeonUI", "InFight" },
 }
 
 local function handleBusyRefusal(reply)
@@ -2873,6 +2990,33 @@ local function stepModes()
 	end
 	-- World Boss while it's up, then Boss Rush (once an hour), then raids and
 	-- story take turns (raids that always win would otherwise starve story).
+	-- A named priority runs that mode first and skips the turn-taking.
+	local priority = STATE.modePriority
+	if type(priority) == "string" and priority ~= "Take turns" then
+		local jobs = {
+			["Story first"] = { tryStory, tryRaid, tryWorldBoss, tryGuildBoss, tryRush, tryElemRush },
+			["Raid first"] = { tryRaid, tryStory, tryWorldBoss, tryGuildBoss, tryRush, tryElemRush },
+			["World Boss first"] = { tryWorldBoss, tryGuildBoss, tryRush, tryElemRush, tryRaid, tryStory },
+			["Boss Rush first"] = { tryRush, tryElemRush, tryWorldBoss, tryGuildBoss, tryRaid, tryStory },
+			["Element Rush first"] = { tryElemRush, tryRush, tryWorldBoss, tryGuildBoss, tryRaid, tryStory },
+			["Guild Boss first"] = { tryGuildBoss, tryWorldBoss, tryRush, tryElemRush, tryRaid, tryStory },
+		}
+		local order = jobs[priority]
+		if order then
+			for _, fn in ipairs(order) do
+				local started
+				if fn == tryWorldBoss then
+					started = fn()
+				else
+					started = fn(d)
+				end
+				if started then
+					return
+				end
+			end
+			return
+		end
+	end
 	if tryWorldBoss() or tryGuildBoss(d) or tryRush(d) or tryElemRush(d) then
 		return
 	end
@@ -2900,10 +3044,57 @@ end
 -- Pets ----------------------------------------------------------------------------
 -- The server puts your best pet on by itself after a hatch.
 
-local pets = { nextAt = 0, hatched = 0, fused = 0 }
+local pets = { nextAt = 0, hatched = 0, fused = 0, sold = 0 }
 STATE.petState = pets
+STATE.previewPetSell = function(d, keep)
+	if not Pets or type(d) ~= "table" or type(d.petBag) ~= "table" then
+		return {}
+	end
+	keep = math.clamp(math.floor(tonumber(keep) or tonumber(STATE.petKeep) or 2), 0, 30)
+	local maxStars = tonumber(Pets.MaxStars) or 5
+	local groups = {}
+	for id, pet in pairs(d.petBag) do
+		if type(pet) == "table" and type(pet.k) == "string" then
+			local list = groups[pet.k]
+			if not list then
+				list = {}
+				groups[pet.k] = list
+			end
+			list[#list + 1] = id
+		end
+	end
+	local sell = {}
+	for _, list in pairs(groups) do
+		table.sort(list, function(a, b)
+			local pa, pb = d.petBag[a], d.petBag[b]
+			return (tonumber(pa and pa.st) or 0) < (tonumber(pb and pb.st) or 0)
+		end)
+		local bestStars = 0
+		local extras = {}
+		for _, id in ipairs(list) do
+			local pet = d.petBag[id]
+			bestStars = math.max(bestStars, tonumber(pet.st) or 0)
+			local skinned = false
+			if type(Pets.SkinOn) == "function" then
+				local okSkin, on = pcall(Pets.SkinOn, d, id)
+				skinned = okSkin and on and true or false
+			end
+			local held = STATE.sellHeld and STATE.sellHeld(id)
+			if not (pet.lk or pet.sh ~= nil or id == d.petId or skinned or held) then
+				extras[#extras + 1] = id
+			end
+		end
+		if not (STATE.autoFusePets == true and bestStars < maxStars and #list > 1) then
+			local spare = #extras - keep
+			for index = 1, spare do
+				sell[#sell + 1] = extras[index]
+			end
+		end
+	end
+	return sell
+end
 local function stepPets()
-	if (STATE.autoHatch ~= true and STATE.autoFusePets ~= true) or not Pets or os.clock() < pets.nextAt then
+	if (STATE.autoHatch ~= true and STATE.autoFusePets ~= true and STATE.autoSellPets ~= true) or not Pets or os.clock() < pets.nextAt then
 		return
 	end
 	pets.nextAt = os.clock() + 5
@@ -2964,6 +3155,24 @@ local function stepPets()
 					end
 					return
 				end
+			end
+		end
+	end
+	if STATE.autoSellPets == true and type(d.petBag) == "table" then
+		local id = STATE.previewPetSell(d)[1]
+		local pet = id and d.petBag[id]
+		if pet then
+			local reply = invoke("Pet", "sell", id)
+			if type(reply) == "table" and reply.ok then
+				pets.sold += 1
+				d.petBag[id] = nil
+				local okName, def = pcall(function()
+					return Pets.Defs[pet.k]
+				end)
+				noteActivity("Sold a spare " .. tostring(okName and def and def.name or pet.k))
+			else
+				noteActivity("Pet sell refused: " .. replyText(reply))
+				pets.nextAt = os.clock() + 30
 			end
 		end
 	end
@@ -3358,8 +3567,28 @@ end
 
 -- Guild ---------------------------------------------------------------------------
 
-local guild = { nextAt = 0, lastText = "", bagText = "", shopText = "", bags = 0, bought = 0 }
+local guild = { nextAt = 0, lastText = "", bagText = "", shopText = "", donateText = "", bags = 0, bought = 0, donated = 0 }
 STATE.guildState = guild
+STATE.previewDonate = function(gems, reserveText)
+	local raw = string.gsub(string.lower(tostring(reserveText or "")), ",", "")
+	local reserve = tonumber(raw)
+	if not reserve then
+		local k = string.match(raw, "^(%d+%.?%d*)%s*k$")
+		local m = string.match(raw, "^(%d+%.?%d*)%s*m$")
+		reserve = k and tonumber(k) * 1000 or m and tonumber(m) * 1000000 or 0
+	end
+	gems = tonumber(gems) or 0
+	local GuildMod = gameModule(Shared, "Guild")
+	local amounts = GuildMod and type(GuildMod.Donations) == "table" and GuildMod.Donations or { 1000, 10000, 100000 }
+	local pick = 0
+	for _, amount in ipairs(amounts) do
+		amount = tonumber(amount) or 0
+		if amount >= 1000 and gems - amount >= reserve and amount > pick then
+			pick = amount
+		end
+	end
+	return pick
+end
 
 -- Quests (weekly) and milestones pay gems only once you press their button.
 local function claimGuildGoals(info)
@@ -3474,7 +3703,7 @@ local function guildShop(d)
 end
 
 local function stepGuild()
-	if (STATE.autoGuild ~= true and STATE.autoGuildBags ~= true and STATE.autoGuildShop ~= true) or os.clock() < guild.nextAt then
+	if (STATE.autoGuild ~= true and STATE.autoGuildBags ~= true and STATE.autoGuildShop ~= true and STATE.autoGuildDonate ~= true) or os.clock() < guild.nextAt then
 		return
 	end
 	guild.nextAt = os.clock() + 600
@@ -3503,6 +3732,22 @@ local function stepGuild()
 		local view = invoke("Guild", "view")
 		if type(view) == "table" and view.ok and type(view.guild) == "table" then
 			claimGuildGoals(view.guild)
+		end
+	end
+	if STATE.autoGuildDonate == true then
+		local pick = STATE.previewDonate(d.gems, STATE.guildReserve)
+		if pick > 0 then
+			local reply = invoke("Guild", "donate", pick)
+			if type(reply) == "table" and reply.ok then
+				d.gems = (tonumber(d.gems) or 0) - pick
+				guild.donated += pick
+				guild.donateText = "Put " .. shortNumber(pick) .. " gems in the chest"
+				noteActivity(guild.donateText)
+			else
+				guild.donateText = "Donate refused: " .. replyText(reply)
+			end
+		else
+			guild.donateText = "Keeping a gem reserve"
 		end
 	end
 	guildShop(d)
@@ -5776,8 +6021,23 @@ local function installHub()
 			end)
 			if okKey and input.KeyCode == keyCode then
 				recording.set(not recording.hidden)
+				return
+			end
+			local okPause, pauseCode = pcall(function()
+				return Enum.KeyCode[STATE.pauseKey or ""]
+			end)
+			if okPause and input.KeyCode == pauseCode then
+				STATE.hubPaused = not STATE.hubPaused
+				notify(STATE.hubPaused and "Paused" or "Running again", STATE.hubPaused and "Farms are paused. A fight that's already going still finishes." or "Farms are back on")
 			end
 		end))
+		pcall(function()
+			trackConnection(game:GetService("NetworkClient").ChildRemoved:Connect(function()
+				if running() and STATE.postWebhook then
+					STATE.postWebhook("Disconnected from Anime Pixel Legends.")
+				end
+			end))
+		end)
 		if UserInputService.TouchEnabled then
 			local okTap, tapGui = pcall(function()
 				local gui = Instance.new("ScreenGui")
@@ -6212,6 +6472,21 @@ local function installHub()
 			task.spawn(STATE.setBestTeam)
 		elseif (key == "autoArena" or key == "autoArenaShop") and STATE.arena then
 			STATE.arena.nextAt = 0
+		elseif key == "autoDungeon" and STATE.dungeon then
+			STATE.dungeon.nextAt = 0
+		elseif key == "autoWaveReset" then
+			battle.nextAt = 0
+		elseif key == "autoSellPets" then
+			pets.nextAt = 0
+		elseif key == "autoGuildDonate" then
+			guild.nextAt = 0
+		elseif key == "webhookAlerts" and on then
+			local env = typeof(getgenv) == "function" and getgenv() or {}
+			if type(env.request) ~= "function" and type(env.http_request) ~= "function" then
+				notify("Webhook", "This executor can't send a Discord message")
+			elseif string.sub(tostring(STATE.webhookUrl or ""), 1, 33) ~= "https://discord.com/api/webhooks/" and string.sub(tostring(STATE.webhookUrl or ""), 1, 36) ~= "https://discordapp.com/api/webhooks/" then
+				notify("Webhook", "Paste a Discord webhook link first")
+			end
 		end
 		elevate()
 		saveConfig()
@@ -6519,6 +6794,28 @@ local function installHub()
 		toggle(summonBox, "Auto Free Summon", "autoFreeSummon", "Uses the free x10 summon every day")
 		toggle(summonBox, "Auto Summon With Gems", "autoSummon", "Keeps summoning while you have more gems than Keep Gems")
 		toggle(summonBox, "Stop On Mythic+", "stopOnMythic", "Stops gem summons when you pull a Mythic or Secret")
+		toggle(summonBox, "Stop On New Fighter", "stopOnNew", "Stops gem summons when a fighter you didn't own shows up")
+		choice(summonBox, "Summon Tier", "Game uses whatever tier the summon screen is on. Gold and Diamond cost more gems per pull", CHOICES.SummonTier.options, function()
+			return STATE.summonTier
+		end, function(option)
+			STATE.summonTier = option
+			summon.nextAt = 0
+		end)
+		if type(summonBox) == "table" and type(summonBox.Input) == "function" then
+			elevate()
+			pcall(function()
+				summonBox:Input({
+					Title = "Wishlist",
+					Desc = "Comma-separated names. Gem summons stop when one of these is pulled",
+					Placeholder = "Soul King, moonfang",
+					Value = STATE.summonWish or "",
+					Callback = function(text)
+						STATE.summonWish = tostring(text or "")
+						saveConfig()
+					end,
+				})
+			end)
+		end
 		choice(summonBox, "Summon Banner", "Auto (best): saves your Mythic pity for the hero that helps your team most", BANNER_OPTIONS, function()
 			return STATE.summonBanner
 		end, function(option)
@@ -6560,6 +6857,32 @@ local function installHub()
 		end, function(option)
 			STATE.targetMode = option
 		end)
+		toggle(battleBox, "Infinite Wave Reset", "autoWaveReset", "After you clear the wave you type, Infinite starts again at wave 1")
+		choice(battleBox, "What Runs First", "Take turns keeps raids and story swapping. Any other choice tries that mode first", CHOICES.ModePriority.options, function()
+			return STATE.modePriority
+		end, function(option)
+			STATE.modePriority = option
+			modes.nextAt = 0
+		end)
+		if type(battleBox) == "table" and type(battleBox.Input) == "function" then
+			elevate()
+			pcall(function()
+				battleBox:Input({
+					Title = "Reset After Wave",
+					Desc = "Infinite goes back to wave 1 after this wave is cleared",
+					Placeholder = "100",
+					Value = STATE.waveResetAt or "100",
+					Callback = function(text)
+						local value = tostring(text or "")
+						if value ~= "" then
+							STATE.waveResetAt = value
+							battle.nextAt = 0
+							saveConfig()
+						end
+					end,
+				})
+			end)
+		end
 		battleInfo = info(battleBox, "Waves", "Loading...")
 
 		local storyBox = section(battleTab, "Story", "book-open")
@@ -6594,6 +6917,9 @@ local function installHub()
 		local arenaBox = section(battleTab, "Arena", "trophy")
 		toggle(arenaBox, "Auto Arena", "autoArena", "Fights your daily arena matches against the weakest opponent. Uses your PvP team, or your current team if that slot is empty. Starts by itself when the Arena opens")
 		toggle(arenaBox, "Auto Arena Shop", "autoArenaShop", "Spends arena tokens on the best items, mythic token first. Never gems or Robux")
+
+		local dungeonBox = section(battleTab, "Dungeon", "castle")
+		toggle(dungeonBox, "Auto Dungeon", "autoDungeon", "Plays a solo dungeon. Picks the strongest fighter and weapon, lands every timing hit, and takes the chest after each floor. Chests pay more on later floors. The game is not paying dungeon loot out yet")
 	end
 
 	local gearInfo
@@ -6761,6 +7087,26 @@ local function installHub()
 		toggle(petBox, "Auto Hatch Eggs", "autoHatch", "Hatches pet and beast eggs, 10 at a time")
 		toggle(petBox, "Auto Fuse Pet Copies", "autoFusePets", "Fuses copies for stars. Never locked or skinned pets")
 		toggle(petBox, "Auto Pet Skins", "autoPetSkins", "Opens capsule tokens and keeps your best skin on your active pet")
+		toggle(petBox, "Sell Extra Pets", "autoSellPets", "Sells copies past the number you keep. Never sells a shiny, locked, equipped or skinned pet")
+		if type(petBox) == "table" and type(petBox.Input) == "function" then
+			elevate()
+			pcall(function()
+				petBox:Input({
+					Title = "Pets To Keep",
+					Desc = "How many of each pet to keep. The weakest extras are sold",
+					Placeholder = "2",
+					Value = STATE.petKeep or "2",
+					Callback = function(text)
+						local value = tostring(text or "")
+						if value ~= "" then
+							STATE.petKeep = value
+							pets.nextAt = 0
+							saveConfig()
+						end
+					end,
+				})
+			end)
+		end
 
 		local crestBox = section(extrasTab, "Crests & Ramen", "shield")
 		toggle(crestBox, "Auto Roll Crests", "autoCrest", "Spends crest tokens. Only keeps a crest of higher rarity")
@@ -6771,6 +7117,26 @@ local function installHub()
 		toggle(tavernBox, "Auto Tavern Quests", "autoTavern", "Sends benched heroes on tavern quests (needs a guild)")
 		toggle(tavernBox, "Auto Open Guild Bags", "autoGuildBags", "Opens guild loot bags while your gear bag has room")
 		toggle(tavernBox, "Auto Guild Shop", "autoGuildShop", "Spends guild tokens on the best items. Never gems or Robux")
+		toggle(tavernBox, "Guild Donate", "autoGuildDonate", "Puts spare gems in the guild chest. Never spends the reserve, never Robux")
+		if type(tavernBox) == "table" and type(tavernBox.Input) == "function" then
+			elevate()
+			pcall(function()
+				tavernBox:Input({
+					Title = "Gem Reserve",
+					Desc = "Gems left untouched. 10000 and 10K both work",
+					Placeholder = "10000",
+					Value = STATE.guildReserve or "10000",
+					Callback = function(text)
+						local value = tostring(text or "")
+						if value ~= "" then
+							STATE.guildReserve = value
+							guild.nextAt = 0
+							saveConfig()
+						end
+					end,
+				})
+			end)
+		end
 	end
 
 	do
@@ -6804,6 +7170,11 @@ local function installHub()
 	do
 		local clientBox = section(playerTab, "Performance & AFK", "cpu")
 		toggle(clientBox, "Anti AFK", "antiAfk", "Stops Roblox and the game kicking you for being AFK")
+		choice(clientBox, "Pause All Key", "Pauses every farm. A fight that's already going still finishes", CHOICES.PauseKey.options, function()
+			return STATE.pauseKey
+		end, function(option)
+			STATE.pauseKey = option
+		end)
 		toggle(clientBox, "Auto Reconnect on Kick", "autoReconnect")
 		toggle(clientBox, "Hide Roblox Pause Popup", "noPausePopup")
 		toggle(clientBox, "Potato Mode", "fpsBoost", "Lowest graphics for a smoother game. Turn off to get it all back")
@@ -6922,6 +7293,22 @@ local function installHub()
 		end)
 
 		local communityBox = section(settingsTab, "Community", "message-circle")
+		toggle(communityBox, "Discord Alerts", "webhookAlerts", "Posts rare pulls and disconnects to your own Discord webhook")
+		if type(communityBox) == "table" and type(communityBox.Input) == "function" then
+			elevate()
+			pcall(function()
+				communityBox:Input({
+					Title = "Webhook Link",
+					Desc = "A discord.com webhook. The link stays on this account and is not shown in the status",
+					Placeholder = "https://discord.com/api/webhooks/...",
+					Value = STATE.webhookUrl or "",
+					Callback = function(text)
+						STATE.webhookUrl = tostring(text or "")
+						saveConfig()
+					end,
+				})
+			end)
+		end
 		button(communityBox, "Copy Discord Invite", "discord.gg/94pC3T6NZG", "copy", function()
 			local invite = "https://discord.gg/94pC3T6NZG"
 			if typeof(setclipboard) == "function" and pcall(setclipboard, invite) then
@@ -7088,6 +7475,7 @@ local function installHub()
 				STATE.autoGuildBoss == true and (modes.gbText ~= "" and modes.gbText or "Guild Boss: checking...") or "Guild Boss: off",
 				(STATE.autoWorldBoss ~= true and "World Boss: off" or modes.wbText or modes.wbComesAt and "World Boss in " .. countdown(modes.wbComesAt - os.clock()) or "World Boss: checking...") .. " · joined " .. tostring(modes.wbFights or 0) .. "x",
 				STATE.arena and STATE.arena.line() or "Arena: off",
+				STATE.dungeon and STATE.dungeon.line() or "Dungeon: off",
 			}
 			do
 				-- Session totals: only what actually happened, so it stays short.
@@ -7148,17 +7536,20 @@ local function installHub()
 				"Tavern: " .. ((d.guild or "") == "" and "join a guild to use the tavern board" or (tavern.lastText ~= "" and tavern.lastText or ("sent " .. tavern.sent .. ", collected " .. tavern.collected))),
 				"Guild: " .. ((d.guild or "") == "" and "not in a guild" or (guild.lastText ~= "" and guild.lastText or "waiting"))
 					.. (STATE.autoGuildBags == true and guild.bags > 0 and string.format(" · opened %d bags", guild.bags) or "")
-					.. (STATE.autoGuildShop == true and guild.shopText ~= "" and (d.guild or "") ~= "" and (" · shop: " .. guild.shopText) or ""),
+					.. (STATE.autoGuildShop == true and guild.shopText ~= "" and (d.guild or "") ~= "" and (" · shop: " .. guild.shopText) or "")
+					.. (STATE.autoGuildDonate == true and guild.donateText ~= "" and (" · " .. guild.donateText) or ""),
 			}, "\n"))
 		end
 		local okSpeed, maxSpeed = pcall(Defs.MaxSpeed, d)
 		setInfo(battleInfo, string.format(
-			"Best wave %s  ·  Kills %s\nSpeed x%s (max x%s)  ·  Auto %s",
+			"Best wave %s  ·  Kills %s\nSpeed x%s (max x%s)  ·  Auto %s%s%s",
 			tostring(d.best or 0),
 			shortNumber(d.totalKills or 0),
 			tostring(d.speed or 1),
 			tostring(okSpeed and maxSpeed or "?"),
-			d.auto == true and "on" or "off"
+			d.auto == true and "on" or "off",
+			STATE.autoWaveReset == true and STATE.waveResetText and ("\n" .. STATE.waveResetText) or "",
+			STATE.hubPaused == true and "\nPaused" or ""
 		))
 	end
 
@@ -7760,7 +8151,275 @@ do
 		return table.concat(parts, " · ")
 	end
 end
-STATE.version = "1.20.1"
+-- Dungeon: a solo run. Draft the strongest fighter, the hardest-hitting weapon,
+-- perfect-time every attack and dodge, and take the chest after each floor.
+-- Chests are the reward, and later floors pay more. Loot is not paid out yet.
+do
+	local dg = { nextAt = 0, text = "", sent = "", runs = 0, floors = 0, chests = 0 }
+	STATE.dungeon = dg
+	local BOON_RANK = { chest = 100, revive = 80, surge = 70, atk = 60, bars = 55, hp = 40, partyheal = 35, fullheal = 30, heal = 20, pact = 5 }
+	local function mod(parent, name)
+		local ok, m = pcall(function()
+			return require(parent:FindFirstChild(name))
+		end)
+		elevate()
+		return ok and type(m) == "table" and m or nil
+	end
+	local function mine(turn)
+		if type(turn) ~= "table" or turn.wait ~= true or turn.actor == nil then
+			return false
+		end
+		if turn.owner == nil or turn.owner == LocalPlayer.UserId then
+			return true
+		end
+		return false
+	end
+	local function ultReady(turn)
+		for _, bar in ipairs(type(turn.bars) == "table" and turn.bars or {}) do
+			if type(bar) == "table" and bar[1] == turn.actor and (tonumber(bar[3]) or 3) <= (tonumber(bar[2]) or 0) then
+				return true
+			end
+		end
+		return false
+	end
+	local function skillReady(turn)
+		for _, skill in ipairs(type(turn.skills) == "table" and turn.skills or {}) do
+			if type(skill) == "table" and (skill[1] == LocalPlayer.UserId or skill[1] == 0) and (tonumber(skill[4]) or 0) <= 0 then
+				return true
+			end
+		end
+		return false
+	end
+	local function dodgeForUs(turn)
+		local def = type(turn) == "table" and turn.def
+		if type(def) ~= "table" or type(def.who) ~= "table" then
+			return false
+		end
+		return table.find(def.who, LocalPlayer.UserId) ~= nil or table.find(def.who, 0) ~= nil
+	end
+	function dg.bestFighter(options)
+		local best, bestRank = 1, -1
+		for index, key in ipairs(type(options) == "table" and options or {}) do
+			local hero = type(key) == "table" and (key.key or key.id) or key
+			local def = Defs and Defs.Chars and Defs.Chars[hero]
+			local rank = def and tonumber(def.rarity) or 0
+			if rank > bestRank then
+				best, bestRank = index, rank
+			end
+		end
+		return best
+	end
+	function dg.bestWeapon(weapons)
+		local Dungeon = mod(Shared, "Dungeon")
+		local best, bestHit = 1, -1
+		for index, id in ipairs(type(weapons) == "table" and weapons or {}) do
+			local hit = 0
+			if Dungeon and type(Dungeon.Skill) == "function" then
+				local ok, skill = pcall(Dungeon.Skill, type(id) == "table" and (id.id or id.key) or id)
+				hit = ok and type(skill) == "table" and type(skill.hit) == "table" and tonumber(skill.hit[1]) or 0
+			end
+			if hit > bestHit then
+				best, bestHit = index, hit
+			end
+		end
+		return best
+	end
+	function dg.bestBoon(options)
+		local best, bestRank = 1, -1
+		for index, opt in ipairs(type(options) == "table" and options or {}) do
+			local id = type(opt) == "table" and (opt.id or opt.key) or opt
+			local rank = BOON_RANK[id] or 10
+			if rank > bestRank then
+				best, bestRank = index, rank
+			end
+		end
+		return best
+	end
+	function dg.advance(party)
+		if type(party) ~= "table" or party.picked == true then
+			return
+		end
+		if party.stage == "lobby" then
+			local you = party.you or LocalPlayer.UserId
+			if party.leader == nil or party.leader == you then
+				dg.text = "Dungeon: starting the run"
+				return invoke("Dungeon", "begin")
+			end
+			dg.text = "Dungeon: waiting for the party leader"
+			return
+		end
+		if party.stage == "draft" then
+			local pick = dg.bestFighter(party.options)
+			dg.text = "Dungeon: picking fighter " .. tostring(pick)
+			return invoke("Dungeon", "pick", pick)
+		end
+		if party.stage == "weapon" then
+			local pick = dg.bestWeapon(party.weapons)
+			dg.text = "Dungeon: picking weapon " .. tostring(pick)
+			return invoke("Dungeon", "weapon", pick)
+		end
+	end
+	function dg.onTurn(turn)
+		if STATE.autoDungeon ~= true or type(turn) ~= "table" then
+			return
+		end
+		local action, aim
+		if dodgeForUs(turn) then
+			action = "dodge"
+			aim = tonumber(turn.def.zone) or 0.6
+		elseif mine(turn) then
+			if ultReady(turn) then
+				action = "ult"
+			elseif skillReady(turn) then
+				action = "skill"
+			else
+				action = "attack"
+			end
+			aim = tonumber(turn.zone) or 0.6
+		else
+			return
+		end
+		local key = table.concat({ tostring(turn.floor), tostring(turn.round), tostring(turn.actor), action, tostring(turn.def and turn.def.k) }, ":")
+		if key == dg.sent then
+			return
+		end
+		dg.sent = key
+		modes.busy, modes.since = "Dungeon", os.clock()
+		modes.own["Dungeon"] = true
+		if action == "dodge" then
+			invoke("Dungeon", "act", { a = "dodge", aim = aim })
+		else
+			invoke("Dungeon", "act", { a = action, aim = aim })
+		end
+		dg.text = string.format("Dungeon: floor %s, %s", tostring(turn.floor or "?"), action)
+	end
+	function dg.onChoice(choice)
+		if STATE.autoDungeon ~= true or type(choice) ~= "table" or type(choice.options) ~= "table" then
+			return
+		end
+		local key = "choice:" .. tostring(choice.floor)
+		if key == dg.sent then
+			return
+		end
+		dg.sent = key
+		modes.since = os.clock()
+		local pick = dg.bestBoon(choice.options)
+		local opt = choice.options[pick]
+		local id = type(opt) == "table" and (opt.id or opt.name) or opt
+		invoke("Dungeon", "boon", pick)
+		dg.text = string.format("Dungeon: floor %s reward, took %s", tostring(choice.floor or "?"), tostring(id))
+		if id == "chest" then
+			dg.chests += 1
+		end
+		noteActivity(dg.text)
+	end
+	function dg.onEnd(payload)
+		if type(payload) ~= "table" then
+			return
+		end
+		if modes.busy == "Dungeon" then
+			modes.busy = nil
+			modes.lastEndAt = os.clock()
+			modes.nextAt = os.clock() + 3
+		end
+		modes.own["Dungeon"] = nil
+		dg.sent = ""
+		if STATE.autoDungeon == true then
+			invoke("Dungeon", "leave")
+		end
+		local won = payload.result == "win"
+		if won then
+			dg.runs += 1
+		end
+		dg.floors = math.max(dg.floors, tonumber(payload.floor) or tonumber(payload.floors) or 0)
+		dg.text = won and ("Dungeon cleared, " .. tostring(payload.floors or "?") .. " floors") or ("Dungeon ended on floor " .. tostring(payload.floor or "?"))
+		noteActivity(dg.text)
+	end
+	function dg.step()
+		if STATE.autoDungeon ~= true or os.clock() < dg.nextAt then
+			return
+		end
+		dg.nextAt = os.clock() + 8
+		if modes.busy and modes.busy ~= "Dungeon" then
+			dg.text = "Dungeon: waiting until " .. tostring(modes.busy) .. " ends"
+			return
+		end
+		if modes.busy ~= "Dungeon" and os.clock() - (modes.lastEndAt or -100) < 8 then
+			dg.text = "Dungeon: waiting its turn"
+			return
+		end
+		local DungeonUI = mod(ClientFolder, "DungeonUI")
+		if DungeonUI and type(DungeonUI.InFight) == "function" then
+			local ok, value = pcall(DungeonUI.InFight)
+			if ok and value == true then
+				dg.text = dg.text ~= "" and dg.text or "Dungeon: fighting"
+				modes.busy = modes.busy or "Dungeon"
+				return
+			end
+		end
+		if modes.busy == "Dungeon" then
+			if os.clock() - (modes.since or os.clock()) > 180 then
+				invoke("Dungeon", "leave")
+				modes.busy = nil
+				modes.own["Dungeon"] = nil
+				dg.sent = ""
+				dg.text = "Dungeon: the last run never reported back"
+				dg.nextAt = os.clock() + 20
+				return
+			end
+			local open = invoke("Dungeon", "open")
+			if type(open) == "table" and type(open.party) == "table" then
+				dg.advance(open.party)
+			end
+			return
+		end
+		local reply = invoke("Dungeon", "solo")
+		if type(reply) ~= "table" or reply.ok == false then
+			local msg = string.lower(replyText(reply))
+			if string.find(msg, "closed", 1, true) or string.find(msg, "not open", 1, true) or string.find(msg, "soon", 1, true) then
+				dg.text = "Dungeon: not open yet"
+				dg.nextAt = os.clock() + 120
+			else
+				dg.text = "Dungeon: " .. replyText(reply)
+				dg.nextAt = os.clock() + 30
+			end
+			return
+		end
+		if type(reply.party) ~= "table" then
+			dg.text = "Dungeon: " .. replyText(reply)
+			dg.nextAt = os.clock() + 30
+			return
+		end
+		modes.busy, modes.since = "Dungeon", os.clock()
+		modes.own["Dungeon"] = true
+		local party = reply.party
+		local guard = 0
+		while type(party) == "table" and guard < 8 and running() do
+			guard += 1
+			local before, wasPicked = party.stage, party.picked
+			local nextReply = dg.advance(party)
+			if type(nextReply) ~= "table" then
+				break
+			end
+			party = nextReply.party or party
+			if nextReply.ok == false or party.stage == before and party.picked == wasPicked then
+				break
+			end
+			task.wait(0.3)
+		end
+	end
+	function dg.line()
+		if STATE.autoDungeon ~= true then
+			return "Dungeon: off"
+		end
+		local text = dg.text ~= "" and dg.text or "Dungeon: waiting for a free moment"
+		if dg.runs > 0 or dg.chests > 0 then
+			text ..= string.format(" · %d cleared, %d chests", dg.runs, dg.chests)
+		end
+		return text
+	end
+end
+STATE.version = "1.21.0"
 
 if running() then
 	elevate()
@@ -7790,13 +8449,17 @@ task.spawn(function()
 	elevate()
 	task.wait(6)
 	while running() do
-		local ok, err = pcall(STATE.stepAuction)
-		if not ok then
-			STATE.lastError = "auction: " .. tostring(err)
-			task.wait(10)
+		if STATE.hubPaused == true then
+			task.wait(0.5)
+		else
+			local ok, err = pcall(STATE.stepAuction)
+			if not ok then
+				STATE.lastError = "auction: " .. tostring(err)
+				task.wait(10)
+			end
+			elevate()
+			task.wait(1.1)
 		end
-		elevate()
-		task.wait(1.1)
 	end
 end)
 
@@ -7804,7 +8467,11 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
-		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes, STATE.power.step, STATE.arena.step }) do
+		if STATE.hubPaused == true then
+			STATE.status = modes.busy and ("Paused, still in " .. modes.busy) or "Paused"
+			task.wait(0.5)
+		else
+		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes, STATE.power.step, STATE.arena.step, STATE.dungeon.step }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
@@ -7820,6 +8487,7 @@ task.spawn(function()
 		end
 		STATE.status = anyOn and (modes.busy and ("Playing " .. modes.busy) or "Running") or "Idle (turn features on)"
 		task.wait(0.5)
+		end
 	end
 end)
 
