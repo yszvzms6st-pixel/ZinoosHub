@@ -1137,8 +1137,36 @@ local function stepSummon()
 	if not d then
 		return
 	end
+	-- An x50 that would cross 5000 was blocking every summon, including the
+	-- ones that are still short of the pity pull. Pull up to one short of it.
+	-- The pull that claims the Mythic waits until the right hero is featured.
+	local function stayShort(want, pullMode)
+		local cap = (tonumber(Defs.StandardPity) or 5000) - 1
+		if bannerPick.pityAfter(d, want, pullMode) <= cap then
+			return want
+		end
+		if bannerPick.target and featuredNow() == bannerPick.target then
+			return want
+		end
+		local per = 1
+		if pullMode ~= "free" and STATE.chosenTier then
+			local tier = STATE.chosenTier()
+			per = math.max(1, tonumber(tier and tier.pity) or 1)
+		end
+		local okPity, pity = pcall(Defs.PityOf, d)
+		local have = okPity and tonumber(pity) or 0
+		local room = math.floor((cap - have) / per)
+		if room >= 50 then
+			return 50
+		elseif room >= 10 then
+			return 10
+		elseif room >= 1 then
+			return 1
+		end
+		return 0
+	end
 	local count, mode
-	if STATE.autoFreeSummon == true and freeReadyIn(d) <= 0 then
+	if STATE.autoFreeSummon == true and freeReadyIn(d) <= 0 and stayShort(10, "free") >= 10 then
 		count, mode = 10, "free"
 	elseif STATE.autoSummon == true then
 		count = SUMMON_COUNTS[STATE.summonCount] or 10
@@ -1148,26 +1176,32 @@ local function stepSummon()
 		if count > 10 and bannerPick.mode == "Auto" and bannerPick.costsMore(bannerPick.id) and bannerPick.pityDue(d, count) then
 			count = 10
 		end
-		local keep = (KEEP_VALUES[STATE.keepGems] or 0) + wantsGemsForAwaken(d)
-		local gems = tonumber(d.gems) or 0
-		local cost = summonCost(d, count, bannerId)
-		if gems - cost < keep then
-			summon.nextAt = os.clock() + 5
-			summon.waitText = string.format("Waiting for %s gems: x%d costs %s here and %s are kept", shortNumber(cost + keep), count, shortNumber(cost), shortNumber(keep))
-			return
+		count = stayShort(count, nil)
+		if count > 0 then
+			local keep = (KEEP_VALUES[STATE.keepGems] or 0) + wantsGemsForAwaken(d)
+			local gems = tonumber(d.gems) or 0
+			local cost = summonCost(d, count, bannerId)
+			if gems - cost < keep then
+				summon.nextAt = os.clock() + 5
+				summon.waitText = string.format("Waiting for %s gems: x%d costs %s here and %s are kept", shortNumber(cost + keep), count, shortNumber(cost), shortNumber(keep))
+				return
+			end
+			summon.waitText = nil
 		end
-		summon.waitText = nil
 	else
 		return
+	end
+	if not count or count <= 0 then
+		count = SUMMON_COUNTS[STATE.summonCount] or 10
 	end
 	local hold = pityHold(d, count, mode)
 	if hold then
 		summon.nextAt = os.clock() + 15
 		if summon.holding ~= hold then
 			summon.holding = hold
-			noteActivity("Mythic pity is next: holding summons until " .. heroName(hold, d) .. " is featured on Standard")
+			noteActivity("Pity pull is waiting for " .. heroName(hold, d))
 		end
-		summon.holdText = "Holding: the next pull hits pity, waiting for " .. heroName(hold, d) .. " to be featured (now " .. heroName(featuredNow() or "", d) .. ", changes every 20 min)"
+		summon.holdText = "Pity pull is waiting for " .. heroName(hold, d) .. " to be featured (now " .. heroName(featuredNow() or "", d) .. ", changes every 20 min)"
 		return
 	end
 	if summon.holding then
@@ -1176,7 +1210,7 @@ local function stepSummon()
 	summon.holding, summon.holdText = nil, nil
 	local okWait, wait = pcall(Defs.SummonWait, count)
 	summon.nextAt = os.clock() + math.max(1.2, (okWait and tonumber(wait) or 1) + 0.4)
-	STATE.status = mode == "free" and "Free summon" or ("Summoning " .. tostring(STATE.summonCount))
+	STATE.status = mode == "free" and "Free summon" or ("Summoning x" .. tostring(count))
 	local ok, why = doSummon(count, mode)
 	if ok then
 		if mode == "free" then
@@ -8553,7 +8587,7 @@ do
 		return text
 	end
 end
-STATE.version = "1.23.0"
+STATE.version = "1.23.1"
 
 if running() then
 	elevate()
