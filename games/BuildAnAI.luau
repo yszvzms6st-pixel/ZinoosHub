@@ -49,6 +49,7 @@ local STATE = {
 	autoFixGlitches = true,
 	autoDaily = true,
 	autoCodes = true,
+	autoContracts = true,
 	autoRig = true,
 	autoBuild = true,
 	autoMove = true,
@@ -118,6 +119,7 @@ local FLAG_KEYS = {
 	AutoFixGlitches = "autoFixGlitches",
 	AutoDaily = "autoDaily",
 	AutoCodes = "autoCodes",
+	AutoContracts = "autoContracts",
 	AutoRig = "autoRig",
 	AutoBuild = "autoBuild",
 	AutoMove = "autoMove",
@@ -954,6 +956,130 @@ local function stepCodes()
 				codes.lastText = "Saving " .. code .. " (training boost) for the next run"
 			end
 		end
+	end
+end
+
+-- Contracts -------------------------------------------------------------------
+-- From Gen 2 the computer offers paid contracts. Each one takes a share of your
+-- compute and pays more than serving does on that share. Two can run at once,
+-- three with the slot pass. The hub collects a finished one, then signs the
+-- best offer the game will actually accept. The game switches contracts on per
+-- save (DealsOn). Until that switch is on, the mail app itself says there is
+-- no mail and the server refuses Sign, so the hub waits instead of retrying.
+local contracts = { nextAt = 0, signed = 0, collected = 0, lastText = "", pass = nil }
+local function thirdContractSlot()
+	if contracts.pass == true then
+		return true
+	end
+	local ok, owns = pcall(function()
+		local Passes = STATE.load(ReplicatedStorage.Shared.Passes)
+		return type(Passes) == "table" and type(Passes.Owns) == "function" and Passes.Owns(LocalPlayer, "Third Contract Slot") == true
+	end)
+	elevate()
+	contracts.pass = ok and owns == true
+	return contracts.pass == true
+end
+local function stepContracts()
+	if STATE.autoContracts ~= true or os.clock() < contracts.nextAt then
+		return
+	end
+	local d = data()
+	local training = d and d.Training
+	if type(training) ~= "table" then
+		return
+	end
+	local Deals = STATE.load(ReplicatedStorage.Shared.Core.Deals)
+	local Rates = STATE.load(ReplicatedStorage.Shared.Core.Training)
+	if type(Deals) ~= "table" or type(Deals.Read) ~= "function" or type(Rates) ~= "table" or type(Rates.Rates) ~= "function" then
+		contracts.nextAt = os.clock() + 30
+		return
+	end
+	local gen = tonumber(training.Gen) or -1
+	if Deals.Unlocked(gen) ~= true then
+		contracts.lastText = "Contracts open when Gen 2 ships"
+		contracts.nextAt = os.clock() + 60
+		return
+	end
+	local state = Deals.Read(d.Deals)
+	if type(state) ~= "table" or type(state.Active) ~= "table" or type(state.Offers) ~= "table" then
+		contracts.nextAt = os.clock() + 30
+		return
+	end
+	local compute = tonumber(LocalPlayer:GetAttribute("SiteCompute")) or 0
+	local rates = Rates.Rates(training, { Compute = compute })
+	rates = type(rates) == "table" and rates or {}
+	local now = Workspace:GetServerTimeNow()
+	local ctx = {
+		Now = now,
+		Gen = gen,
+		Grade = training.Grade,
+		Compute = compute,
+		BasePay = tonumber(rates.BasePay) or 0,
+		Cap = tonumber(rates.Cap) or tonumber(LocalPlayer:GetAttribute("DemandCap")),
+		HasPass = thirdContractSlot(),
+		Active = #state.Active,
+	}
+	for _, deal in ipairs(state.Active) do
+		if type(deal) == "table" and Deals.Done(deal) == true and deal.Id ~= nil then
+			local ok, reply, why = invoke("DealIntent", "Collect", deal.Id)
+			if ok and reply ~= false then
+				contracts.collected += 1
+				contracts.lastText = "Collected " .. tostring(deal.Client or "a contract")
+				noteActivity(contracts.lastText)
+				notify("Contract paid", tostring(deal.Client or ""))
+				contracts.nextAt = os.clock() + 2
+			else
+				contracts.lastText = reply == "BadRequest" and "Contracts aren't open on this save yet" or ("Collect: " .. tostring(why or reply))
+				contracts.nextAt = os.clock() + (reply == "BadRequest" and 60 or 20)
+			end
+			return
+		end
+	end
+	if LocalPlayer:GetAttribute("DealsOn") ~= true then
+		contracts.lastText = "Contracts aren't open on this save yet"
+		contracts.nextAt = os.clock() + 30
+		return
+	end
+	local best, blocked
+	for _, offer in pairs(state.Offers) do
+		if type(offer) == "table" and offer.N ~= nil and type(offer.Client) == "string" and Deals.Showing(offer, now) == true then
+			local okSign, code = Deals.CanSign(offer, ctx)
+			if okSign == true then
+				local quote = Deals.Quote(offer, ctx)
+				local factor = type(quote) == "table" and tonumber(quote.Factor) or 0
+				local pays = type(quote) == "table" and tonumber(quote.Pays) or 0
+				if factor > 0 and (not best or factor > best.factor or (factor == best.factor and pays > best.pays)) then
+					best = { n = offer.N, factor = factor, pays = pays, client = offer.Client, length = offer.Length }
+				end
+			else
+				blocked = tostring(code)
+			end
+		end
+	end
+	if not best then
+		if compute <= 0 then
+			contracts.lastText = "Contracts: switch a computer on first"
+		elseif #state.Active > 0 then
+			contracts.lastText = string.format("Contracts: %d working", #state.Active)
+		elseif blocked then
+			contracts.lastText = "Contracts: " .. blocked
+		end
+		contracts.nextAt = os.clock() + 20
+		return
+	end
+	local ok, reply, why = invoke("DealIntent", "Sign", best.n)
+	if ok and reply ~= false then
+		contracts.signed += 1
+		contracts.lastText = string.format("Signed %s (%s)", best.client, tostring(best.length or "contract"))
+		noteActivity(contracts.lastText)
+		notify("Contract signed", best.client .. " · " .. tostring(best.length or ""))
+		contracts.nextAt = os.clock() + 2
+	elseif reply == "BadRequest" then
+		contracts.lastText = "Contracts aren't open on this save yet"
+		contracts.nextAt = os.clock() + 60
+	else
+		contracts.lastText = "Sign: " .. tostring(why or reply)
+		contracts.nextAt = os.clock() + 20
 	end
 end
 
@@ -2642,15 +2768,8 @@ local function socketsOf(part, kind)
 	return list
 end
 
-local function designPC(d, have)
-	local gpu
-	for _, part in pairs(partById) do
-		if part.Kind == "Gpu" and part.Form == nil and canUse(part, d) and (canBuy(part, d) or (have[part.Id] or 0) > 0) then
-			if not gpu or (tonumber(part.Compute) or 0) > (tonumber(gpu.Compute) or 0) then
-				gpu = part
-			end
-		end
-	end
+local function designPC(d, have, budget)
+	local function one(gpu, cheapBoard)
 	local pool = table.clone(have)
 	local function pick(kind)
 		local part = cheapest(kind, d, pool)
@@ -2664,10 +2783,19 @@ local function designPC(d, have)
 	end)
 	local board
 	for _, part in pairs(partById) do
-		if part.Kind == "Motherboard" and part.Form == nil and canUse(part, d) and (canBuy(part, d) or (have[part.Id] or 0) > 0) and #socketsOf(part, "Gpu") > 0 then
-			local gpus, oldGpus = #socketsOf(part, "Gpu"), board and #socketsOf(board, "Gpu") or 0
-			if not board or gpus > oldGpus or (gpus == oldGpus and (tonumber(part.Price) or 0) < (tonumber(board.Price) or 0)) then
-				board = part
+		if part.Kind == "Motherboard" and part.Form == nil and canUse(part, d) and (canBuy(part, d) or (have[part.Id] or 0) > 0) and #socketsOf(part, "Gpu") > 0 and #socketsOf(part, "Ram") > 0 then
+			local owned = (have[part.Id] or 0) > 0
+			local price = owned and 0 or (tonumber(part.Price) or math.huge)
+			local oldPrice = board and ((have[board.Id] or 0) > 0 and 0 or (tonumber(board.Price) or math.huge)) or math.huge
+			if cheapBoard then
+				if not board or price < oldPrice then
+					board = part
+				end
+			else
+				local gpus, oldGpus = #socketsOf(part, "Gpu"), board and #socketsOf(board, "Gpu") or 0
+				if not board or gpus > oldGpus or (gpus == oldGpus and price < oldPrice) then
+					board = part
+				end
 			end
 		end
 	end
@@ -2765,6 +2893,36 @@ local function designPC(d, have)
 		cost += tonumber(case.Price) or 0
 	end
 	return { case = case, gpu = gpu, steps = steps, watts = watts, cost = cost, tf = tonumber(gpu.Compute) or 0 }
+	end
+	local cards = {}
+	for _, part in pairs(partById) do
+		if part.Kind == "Gpu" and part.Form == nil and (tonumber(part.Compute) or 0) > 1 and canUse(part, d) and (canBuy(part, d) or (have[part.Id] or 0) > 0) then
+			table.insert(cards, part)
+		end
+	end
+	table.sort(cards, function(a, b)
+		return (tonumber(a.Compute) or 0) > (tonumber(b.Compute) or 0)
+	end)
+	if budget == nil then
+		return cards[1] and one(cards[1], false) or nil
+	end
+	local dream = cards[1] and one(cards[1], false) or nil
+	if dream and dream.cost <= budget then
+		return dream
+	end
+	local fit, cheap
+	for _, card in ipairs(cards) do
+		local spec = one(card, true)
+		if spec then
+			if not cheap or spec.cost < cheap.cost then
+				cheap = spec
+			end
+			if spec.cost <= budget and (not fit or spec.tf > fit.tf or (spec.tf == fit.tf and spec.cost < fit.cost)) then
+				fit = spec
+			end
+		end
+	end
+	return fit or cheap
 end
 
 local function describePC(spec)
@@ -8779,7 +8937,7 @@ local function stepRig()
 		-- 3. Another PC. Not once you run server racks: a node is cheaper per TF,
 		-- and floor PCs on rack drops are what the rack swap clears away.
 		local racksIn = #boltedRacks(lot) > 0
-		local spec = not racksIn and designPC(d, have) or nil
+		local spec = not racksIn and designPC(d, have, cash) or nil
 		-- A half-built PC of the hub's already counts in the room's watts.
 		local resume = unfinishedCase(lot)
 		local resumeTree = resume and caseTree(resume)
@@ -10738,7 +10896,7 @@ local function installHub()
 			Icon = "sparkles",
 			Callback = function()
 				elevate()
-				confirm("Use the recommended settings?", "Turns on auto training, glitch fixing, PC upgrades, building PCs, moving up to bigger places, teleporting and no clip while it works, the free daily crate and codes. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on auto training, glitch fixing, contracts, PC upgrades, building PCs, moving up to bigger places, teleporting and no clip while it works, the free daily crate and codes. Your look settings stay as they are.", function()
 					for key, value in pairs(STATE.recommended or {}) do
 						STATE[key] = value
 					end
@@ -10756,6 +10914,7 @@ local function installHub()
 		local trainBox = section(aiTab, "Training", "brain")
 		toggle(trainBox, "Auto Train Next Gen", "autoTrain", "Starts the next generation's training run as soon as the last one ships (each new gen pays more per TF and raises demand), and resumes a paused run")
 		toggle(trainBox, "Auto Fix Glitches", "autoFixGlitches", "Near the end of a run a cord pops out or a breaker flips off and training stops. Plugs the cord back in and flips the breaker on within a second, so the run keeps its grade (A and S pay more). An overloaded breaker is left off")
+		toggle(trainBox, "Auto Contracts", "autoContracts", "From Gen 2, signs the best contract your computers can take and collects the pay when it finishes. A contract pays more than serving on its share of your compute. Two at a time, or three with the slot pass")
 		button(trainBox, "Fix Glitches Now", "Replugs loose cords and flips tripped breakers on", "wrench", function()
 			task.spawn(function()
 				local fixed = STATE.fixNow()
@@ -11093,6 +11252,9 @@ local function installHub()
 		if codes.lastText ~= "" then
 			rows[#rows + 1] = codes.lastText
 		end
+		if contracts.lastText ~= "" then
+			rows[#rows + 1] = contracts.lastText
+		end
 		setInfo(trainInfo, table.concat(rows, "\n"))
 
 		local pcRows = {}
@@ -11240,7 +11402,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.49"
+STATE.version = "1.3.51"
 
 if running() then
 	elevate()
@@ -11257,14 +11419,14 @@ task.spawn(function()
 	elevate()
 	task.wait(2)
 	while running() do
-		for _, step in ipairs({ stepGlitches, STATE.watchRun, STATE.stepPrize, stepTrain, stepDaily, stepCodes }) do
+		for _, step in ipairs({ stepGlitches, STATE.watchRun, STATE.stepPrize, stepTrain, stepDaily, stepCodes, stepContracts }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
 			end
 			elevate()
 		end
-		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true or STATE.autoDecor == true
+		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoContracts == true or STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true or STATE.autoDecor == true
 		STATE.status = anyOn and "Running" or "Idle (turn features on)"
 		-- Never say "Running" while nothing can work.
 		if data() == nil then
