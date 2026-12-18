@@ -2498,12 +2498,10 @@ local function freeRouterPort(lot, d)
 	return nil
 end
 
--- Opens the garage (or balcony) door when the PCs make more heat than the
--- room sheds with it shut.
+-- The garage door (balcony door, dock door) is how the room sheds the extra
+-- heat, and it's how you see out of the place. Open it whenever it's shut,
+-- not only after the room is already overheating.
 local function coolRoom(lot, room)
-	if room.watts <= room.shed + room.open then
-		return
-	end
 	local remote = Net and Net:FindFirstChild("RE/DoorIntent")
 	for _, door in ipairs(room.doors) do
 		if door:GetAttribute("Open") ~= true and remote then
@@ -2511,7 +2509,7 @@ local function coolRoom(lot, room)
 			pcall(remote.FireServer, remote, door)
 			task.wait(2)
 			if door:GetAttribute("Open") == true then
-				noteActivity("Opened the " .. tostring(door:GetAttribute("Title") or door.Name) .. " to cool the PCs")
+				noteActivity("Opened the " .. tostring(door:GetAttribute("Title") or door.Name))
 			end
 		end
 	end
@@ -10928,7 +10926,7 @@ local function installHub()
 	do
 		local rigBox = section(aiTab, "PC Upgrades", "cpu")
 		toggle(rigBox, "Auto Upgrade Rig", "autoRig", "Buys the biggest compute jump your cash allows: a better graphics card plus the RAM and power supply it needs. Walks over, opens the boxes, swaps the parts in, sells the old ones back for half, switches your PC on and recycles the boxes. Parts you already own are used first. Only if the room can stay cool and the breaker can take it. Never during the last 10% of a run")
-		toggle(rigBox, "Auto Build PCs", "autoBuild", "Builds another PC with the best card you can use (each one adds its compute to your pay): buys the parts, sets the case down by a free wall socket, fits everything, plugs it into the wall and the router and switches it on. Only when the room can stay cool, a breaker has the watts to spare and the router has a port. Opens the garage door for cooling when it's needed")
+		toggle(rigBox, "Auto Build PCs", "autoBuild", "Builds another PC with the best card you can use (each one adds its compute to your pay): buys the parts, sets the case down by a free wall socket, fits everything, plugs it into the wall and the router and switches it on. Only when the room can stay cool, a breaker has the watts to spare and the router has a port. Opens the garage door and leaves it open")
 		toggle(rigBox, "Auto Move to a Bigger Place", "autoMove", "Once your place can't fit another PC or part, saves up and moves to the next one: garage, apartment ($25K, unlocks the 110 TF Workstation card), small warehouse ($750K, 9 breakers and more cooling), big warehouse. Every PC moves in still built, and the hub plugs them all back in. Never during the last 10% of a run")
 		toggle(rigBox, "No Clip While Working", "noclipWork", "While the hub builds, upgrades or plugs in your PCs you pass through desks, PCs, boxes and walls instead of getting stuck on them. You still stand on the floor, and if you ever drop below it you're put straight back")
 		toggle(rigBox, "Teleport Instead of Walking", "fastMoves", "Jumps you straight to each box, part, socket and the recycle bin instead of walking there, so builds and upgrades take seconds. Only to a clear spot on the same side of the wall. Turn it off to walk (it walks round through the doorway)")
@@ -11402,7 +11400,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.51"
+STATE.version = "1.3.52"
 
 if running() then
 	elevate()
