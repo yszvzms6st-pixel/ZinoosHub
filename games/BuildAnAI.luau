@@ -2515,13 +2515,72 @@ local function coolRoom(lot, room)
 	end
 end
 
+-- The building's own PC spots (Apartment RigShelves.Spots, and the same
+-- idea anywhere else). Lower shelf first, then along the row.
+function STATE.shelfSpots(lot)
+	local list = {}
+	local building = lot and lot:FindFirstChild("Building")
+	if not building then
+		return list
+	end
+	for _, item in ipairs(building:GetDescendants()) do
+		if item:IsA("Attachment") and string.match(item.Name, "^Spot%d+$") then
+			table.insert(list, item)
+		end
+	end
+	table.sort(list, function(a, b)
+		local ap, bp = a.WorldPosition, b.WorldPosition
+		if math.abs(ap.Y - bp.Y) > 0.5 then
+			return ap.Y < bp.Y
+		end
+		if math.abs(ap.Z - bp.Z) > 0.2 then
+			return ap.Z < bp.Z
+		end
+		return ap.X < bp.X
+	end)
+	return list
+end
+function STATE.spotFree(lot, spot, ignore)
+	local at = spot.WorldPosition
+	for _, item in ipairs(lot.Objects:GetChildren()) do
+		if item ~= ignore and item:GetAttribute("HostKind") == "Machine" and item:GetAttribute("State") == "Loose" then
+			local p = item:GetPivot().Position
+			if flat(p, at) < 1.8 and math.abs(p.Y - at.Y) < 4 then
+				return false
+			end
+		end
+	end
+	return true
+end
+function STATE.onShelf(lot, case)
+	local p = case:GetPivot().Position
+	for _, spot in ipairs(STATE.shelfSpots(lot)) do
+		local at = spot.WorldPosition
+		if flat(p, at) < 1.8 and math.abs(p.Y - at.Y) < 4 then
+			return true
+		end
+	end
+	return false
+end
+
 -- Placing a PC --------------------------------------------------------------
--- Carries a case to a free spot by `outlet` (and in reach of the router).
+-- On the shelves when the building has marked spots, in reach of the socket
+-- and the router. Otherwise a clear bit of floor by the socket.
 local function carryCase(lot, case, outlet, router)
 	local uid = case:GetAttribute("Uid")
 	walkNear(outlet, 3)
-	local spots = floorSpots(lot, outlet:GetPivot().Position, case:GetExtentsSize(), { outlet:GetPivot().Position, router and router:GetPivot().Position or outlet:GetPivot().Position }, 18, case, 3, 16, true)
-	if #spots == 0 then
+	local size = case:GetExtentsSize()
+	local shelf = {}
+	for _, spot in ipairs(STATE.shelfSpots(lot)) do
+		local at = spot.WorldPosition
+		local nearOutlet = flat(at, outlet:GetPivot().Position) <= 18
+		local nearRouter = not router or flat(at, router:GetPivot().Position) <= 20
+		if nearOutlet and nearRouter and STATE.spotFree(lot, spot, case) then
+			table.insert(shelf, spot.WorldCFrame + Vector3.new(0, size.Y / 2, 0))
+		end
+	end
+	local spots = floorSpots(lot, outlet:GetPivot().Position, size, { outlet:GetPivot().Position, router and router:GetPivot().Position or outlet:GetPivot().Position }, 18, case, 3, 16, true)
+	if #shelf == 0 and #spots == 0 then
 		return false, "No room on the floor by the socket"
 	end
 	STATE.clearTop(lot, case)
@@ -2531,12 +2590,19 @@ local function carryCase(lot, case, outlet, router)
 	if case:GetAttribute("State") ~= "Held" then
 		return false, "Couldn't pick the case up"
 	end
-	for index = 1, math.min(#spots, 10) do
-		local spot = spots[index]
-		walkNear(spot.cf.Position, 2.5)
-		invoke("PartIntent", "PutDown", uid, spot.cf)
+	local function setDown(cf)
+		walkNear(cf.Position, 2.5)
+		invoke("PartIntent", "PutDown", uid, cf)
 		task.wait(0.6)
-		if case:GetAttribute("State") ~= "Held" then
+		return case:GetAttribute("State") ~= "Held"
+	end
+	for _, cf in ipairs(shelf) do
+		if setDown(cf) then
+			return true
+		end
+	end
+	for index = 1, math.min(#spots, 10) do
+		if setDown(spots[index].cf) then
 			return true
 		end
 	end
@@ -8661,6 +8727,89 @@ function build.morePower(lot, d, cash)
 	return false
 end
 
+-- Floor PCs that can still reach their socket go up on the marked shelf
+-- spots, facing the way the spot faces, so they aren't stood in the walkway.
+function STATE.parkOnShelves(lot, d)
+	local spots = STATE.shelfSpots(lot)
+	if #spots == 0 then
+		return false
+	end
+	local cases = {}
+	for _, case in ipairs(lot.Objects:GetChildren()) do
+		if case:GetAttribute("HostKind") == "Machine" and case:GetAttribute("State") == "Loose" and not build.isServer(case) and not STATE.onShelf(lot, case) then
+			table.insert(cases, case)
+		end
+	end
+	local moved = false
+	for _, case in ipairs(cases) do
+		local leads = {}
+		local powerReach, netReach, outletAt, routerAt
+		local uid = case:GetAttribute("Uid")
+		for _, cable in ipairs(lot.Cables:GetChildren()) do
+			local a = cable:FindFirstChild("EndA", true)
+			local b = cable:FindFirstChild("EndB", true)
+			for _, plug in ipairs({ a, b }) do
+				local port = plug and tostring(plug:GetAttribute("Port") or "")
+				if plug and uid and string.find(port, uid, 1, true) then
+					local casePort = string.match(port, "/([^/]+)$")
+					local intent = plug:GetAttribute("Intent")
+					table.insert(leads, { plug = plug, casePort = casePort, intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent" })
+					local other = plug == a and b or a
+					local hostName = other and string.match(tostring(other:GetAttribute("Port") or ""), "^([^/]+)")
+					local host = hostName and lot.Building:FindFirstChild(hostName, true)
+					local length = (tonumber(cable:GetAttribute("Length")) or 12) - 0.25
+					if casePort == "Power" and host then
+						powerReach, outletAt = length, host:GetPivot().Position
+					elseif casePort == "Net" and host then
+						netReach, routerAt = length, host:GetPivot().Position
+					end
+				end
+			end
+		end
+		local chosen
+		if outletAt then
+			for _, spot in ipairs(spots) do
+				local at = spot.WorldPosition
+				local powerOk = flat(at, outletAt) <= powerReach
+				local netOk = not routerAt or flat(at, routerAt) <= (netReach or 20)
+				if powerOk and netOk and STATE.spotFree(lot, spot, case) then
+					chosen = spot
+					break
+				end
+			end
+		end
+		if chosen then
+			local cf = chosen.WorldCFrame + Vector3.new(0, case:GetExtentsSize().Y / 2, 0)
+			walkNear(case, 3)
+			invoke("PartIntent", "Take", uid)
+			task.wait(0.4)
+			if case:GetAttribute("State") == "Held" then
+				walkNear(cf.Position, 2.5)
+				invoke("PartIntent", "PutDown", uid, cf)
+				task.wait(0.5)
+				if case:GetAttribute("State") ~= "Held" then
+					for _, lead in ipairs(leads) do
+						if lead.plug.Parent and lead.plug:GetAttribute("State") ~= "Plugged" and lead.casePort then
+							walkNear(lead.plug, 3)
+							invoke(lead.intent, "Take", lead.plug:GetAttribute("Uid"))
+							task.wait(0.3)
+							walkNear(case, 3)
+							invoke(lead.intent, "Plug", lead.plug:GetAttribute("Uid"), case, lead.casePort)
+							task.wait(0.35)
+						end
+					end
+					powerOn({ model = case })
+					moved = true
+					noteActivity("Put a PC on the shelf")
+				else
+					emptyHands(lot)
+				end
+			end
+		end
+	end
+	return moved
+end
+
 -- The brain -----------------------------------------------------------------------
 -- One thing at a time, every 20 s:
 -- 1. finish a PC that's missing parts or cables,
@@ -8716,6 +8865,10 @@ local function stepRig()
 		end
 		if STATE.autoRig == true or STATE.autoBuild == true then
 			coolRoom(lot, room)
+			if STATE.parkOnShelves(lot, d) then
+				rig.nextAt = os.clock() + 1
+				return
+			end
 			local woke = 0
 			for _, machine in ipairs(machines(lot)) do
 				local model = machine.model
@@ -10926,7 +11079,7 @@ local function installHub()
 	do
 		local rigBox = section(aiTab, "PC Upgrades", "cpu")
 		toggle(rigBox, "Auto Upgrade Rig", "autoRig", "Buys the biggest compute jump your cash allows: a better graphics card plus the RAM and power supply it needs. Walks over, opens the boxes, swaps the parts in, sells the old ones back for half, switches your PC on and recycles the boxes. Parts you already own are used first. Only if the room can stay cool and the breaker can take it. Never during the last 10% of a run")
-		toggle(rigBox, "Auto Build PCs", "autoBuild", "Builds another PC with the best card you can use (each one adds its compute to your pay): buys the parts, sets the case down by a free wall socket, fits everything, plugs it into the wall and the router and switches it on. Only when the room can stay cool, a breaker has the watts to spare and the router has a port. Opens the garage door and leaves it open")
+		toggle(rigBox, "Auto Build PCs", "autoBuild", "Builds another PC with the best card you can use (each one adds its compute to your pay): buys the parts, sets the case down on the shelf spots when the room has them (otherwise by a free wall socket), fits everything, plugs it into the wall and the router and switches it on. Only when the room can stay cool, a breaker has the watts to spare and the router has a port. Opens the garage door and leaves it open")
 		toggle(rigBox, "Auto Move to a Bigger Place", "autoMove", "Once your place can't fit another PC or part, saves up and moves to the next one: garage, apartment ($25K, unlocks the 110 TF Workstation card), small warehouse ($750K, 9 breakers and more cooling), big warehouse. Every PC moves in still built, and the hub plugs them all back in. Never during the last 10% of a run")
 		toggle(rigBox, "No Clip While Working", "noclipWork", "While the hub builds, upgrades or plugs in your PCs you pass through desks, PCs, boxes and walls instead of getting stuck on them. You still stand on the floor, and if you ever drop below it you're put straight back")
 		toggle(rigBox, "Teleport Instead of Walking", "fastMoves", "Jumps you straight to each box, part, socket and the recycle bin instead of walking there, so builds and upgrades take seconds. Only to a clear spot on the same side of the wall. Turn it off to walk (it walks round through the doorway)")
@@ -11400,7 +11553,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.52"
+STATE.version = "1.3.53"
 
 if running() then
 	elevate()
