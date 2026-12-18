@@ -5662,24 +5662,88 @@ local function clearBay(lot, mark)
 			noteActivity("Moved a PC out of rack bay " .. string.sub(mark.Name, 5))
 		end
 	end
-	-- A spare splitter or lead lying in the bay makes the rack "not steady".
-	for _, cable in ipairs(lot.Cables:GetChildren()) do
-		if cable:GetAttribute("Fixed") ~= true and flat(cable:GetPivot().Position, center) < clear then
-			local plugged = false
-			for _, plug in ipairs(cable:GetDescendants()) do
-				if plug:GetAttribute("Kind") == "Plug" and plug:GetAttribute("State") == "Plugged" then
-					plugged = true
+	-- A spare splitter, or a lead with one end loose, lying in the bay makes the
+	-- rack "not steady". A lead that still feeds a running PC stays put.
+	-- Plugs into a splitter can sit on a lead whose own body is outside the bay,
+	-- and Take then answers "Unplug what is in it first".
+	local function feedsRunning(cable)
+		for _, plug in ipairs(cable:GetDescendants()) do
+			if plug:GetAttribute("Kind") == "Plug" and plug:GetAttribute("State") == "Plugged" then
+				local hostUid = string.match(tostring(plug:GetAttribute("Port") or ""), "^([^/]+)")
+				for _, machine in ipairs(machines(lot)) do
+					if machine.model:GetAttribute("Uid") == hostUid and machine.model:GetAttribute("Running") == true then
+						return true
+					end
 				end
 			end
-			if not plugged then
-				local uid = cable:GetAttribute("Uid")
+		end
+		return false
+	end
+	local function inBay(cable)
+		return cable:GetAttribute("Fixed") ~= true and flat(cable:GetPivot().Position, center) < clear
+	end
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		local uid = cable:GetAttribute("Uid")
+		if inBay(cable) and not feedsRunning(cable) and type(uid) == "string" then
+			for _, other in ipairs(lot.Cables:GetChildren()) do
+				if other ~= cable and not feedsRunning(other) then
+					for _, plug in ipairs(other:GetDescendants()) do
+						local port = plug:GetAttribute("Port")
+						if plug:GetAttribute("Kind") == "Plug" and plug:GetAttribute("State") == "Plugged" and type(port) == "string" and string.sub(port, 1, #uid + 1) == uid .. "/" then
+							local intent = plug:GetAttribute("Intent")
+							intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent"
+							emptyHands(lot)
+							walkNear(plug, 3)
+							invoke(intent, "Unplug", plug:GetAttribute("Uid"))
+							task.wait(0.4)
+							emptyHands(lot)
+						end
+					end
+				end
+			end
+		end
+	end
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		if inBay(cable) and not feedsRunning(cable) then
+			local pluggedEnd, looseEnd
+			for _, plug in ipairs(cable:GetDescendants()) do
+				if plug:GetAttribute("Kind") == "Plug" then
+					if plug:GetAttribute("State") == "Plugged" then
+						pluggedEnd = plug
+					else
+						looseEnd = plug
+					end
+				end
+			end
+			if pluggedEnd and looseEnd then
+				local intent = pluggedEnd:GetAttribute("Intent")
+				intent = type(intent) == "string" and intent ~= "" and intent or "PowerIntent"
+				emptyHands(lot)
+				walkNear(pluggedEnd, 3)
+				invoke(intent, "Unplug", pluggedEnd:GetAttribute("Uid"))
+				task.wait(0.4)
+				emptyHands(lot)
+			end
+			local uid = cable:GetAttribute("Uid")
+			local stillUsed = false
+			for _, other in ipairs(lot.Cables:GetChildren()) do
+				if other ~= cable then
+					for _, plug in ipairs(other:GetDescendants()) do
+						local port = plug:GetAttribute("Port")
+						if plug:GetAttribute("State") == "Plugged" and type(port) == "string" and string.sub(port, 1, #uid + 1) == uid .. "/" then
+							stillUsed = true
+						end
+					end
+				end
+			end
+			if not stillUsed then
 				local base = cable:GetPivot()
 				emptyHands(lot)
 				walkNear(cable, 4)
 				invoke("PowerIntent", "Take", uid)
 				task.wait(0.4)
 				if cable:GetAttribute("State") == "Held" then
-					local at = center + Vector3.new(0, 0, -9)
+					local at = center + Vector3.new(0, 0, -12)
 					walkNear(at, 2)
 					invoke("PowerIntent", "PutDown", uid, CFrame.new(at.X, base.Position.Y, at.Z) * base.Rotation)
 					task.wait(0.4)
@@ -5821,8 +5885,19 @@ local function setUpRack(lot, d, counter, kind)
 			return false, "No free rack bay"
 		end
 		counter.lastText = "Clearing rack bay " .. string.sub(mark.Name, 5)
+		-- A rack in your hands blocks picking up whatever is sitting in the bay.
+		-- Set it down off the marks first. Putting it on a mark is what bolts it,
+		-- and that is what fails while the bay is occupied.
 		if rack:GetAttribute("State") == "Held" then
-			emptyHands(lot)
+			local aside = mark:GetPivot().Position + Vector3.new(0, 0, -14)
+			local cf = CFrame.new(aside + Vector3.new(0, rack:GetExtentsSize().Y / 2, 0))
+			walkNear(aside, 3)
+			invoke("PartIntent", "PutDown", rack:GetAttribute("Uid"), cf)
+			task.wait(0.5)
+			if rack:GetAttribute("State") == "Held" then
+				invoke("PartIntent", "Drop", rack:GetAttribute("Uid"))
+				task.wait(0.4)
+			end
 		end
 		local cleared, clearWhy = clearBay(lot, mark)
 		if not cleared then
@@ -11747,7 +11822,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.56"
+STATE.version = "1.3.57"
 
 if running() then
 	elevate()
