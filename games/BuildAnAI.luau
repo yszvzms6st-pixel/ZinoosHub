@@ -740,11 +740,13 @@ local function fixBreakers()
 	if not panel then
 		return false
 	end
-	local circuits = tonumber(panel:GetAttribute("Circuits")) or 0
 	local fixedAny = false
-	for i = 1, math.max(circuits, 8) do
+	-- The panel's Circuits count stops at 9, but the bench and dock
+	-- breakers are 10 and up. Scan every numbered breaker.
+	for i = 1, 40 do
+		local kind = panel:GetAttribute("Breaker" .. i .. "Type")
 		local on = panel:GetAttribute("Breaker" .. i .. "On")
-		if on == false and os.clock() >= (glitch.flipAt[i] or 0) then
+		if kind and on == false and os.clock() >= (glitch.flipAt[i] or 0) then
 			local watts = tonumber(panel:GetAttribute("Breaker" .. i .. "Watts")) or 0
 			local capacity = tonumber(panel:GetAttribute("Breaker" .. i .. "Capacity")) or math.huge
 			-- 25 s is all you get for the better grade: retry sooner while it counts.
@@ -4627,9 +4629,25 @@ local function slideIn(lot, machine)
 		invoke("PartIntent", "Take", case:GetAttribute("Uid"))
 		task.wait(0.4)
 	end
-	walkNear(rack, 4)
+	local look = rack:GetPivot().LookVector
+	local flatLook = Vector3.new(look.X, 0, look.Z)
+	if flatLook.Magnitude < 0.1 then
+		flatLook = Vector3.new(0, 0, -1)
+	end
+	flatLook = flatLook.Unit
+	local size = rack:GetExtentsSize()
+	local half = math.abs(flatLook.X) * size.X / 2 + math.abs(flatLook.Z) * size.Z / 2
+	local front = rack:GetPivot().Position + flatLook * (half + 2)
+	walkNear(front, 2)
+	task.wait(0.35)
 	invoke("PartIntent", "Rack", case:GetAttribute("Uid"), rack:GetAttribute("Uid"), freeRail(lot, rack) or 1)
 	task.wait(0.8)
+	if case:GetAttribute("Rail") == nil then
+		walkNear(front, 1)
+		task.wait(0.35)
+		invoke("PartIntent", "Rack", case:GetAttribute("Uid"), rack:GetAttribute("Uid"), freeRail(lot, rack) or 1)
+		task.wait(0.8)
+	end
 	if case:GetAttribute("Rail") == nil then
 		return false, "Couldn't slide the node back in"
 	end
@@ -5046,11 +5064,31 @@ local function buildNode(lot, plan)
 		if node:GetAttribute("State") ~= "Held" then
 			return false, "Couldn't pick the server up"
 		end
-		walkNear(plan.rack, 4)
-		local _, code, err = invoke("PartIntent", "Rack", uid, plan.rack:GetAttribute("Uid"), rail)
-		STATE.settle(function()
-			return node:GetAttribute("Rail") ~= nil and node:GetAttribute("State") ~= "Held"
-		end, 0.8)
+		-- The rack's middle is not close enough. Stand at the face it looks out of.
+		local look = plan.rack:GetPivot().LookVector
+		local flatLook = Vector3.new(look.X, 0, look.Z)
+		if flatLook.Magnitude < 0.1 then
+			flatLook = Vector3.new(0, 0, -1)
+		end
+		flatLook = flatLook.Unit
+		local size = plan.rack:GetExtentsSize()
+		local half = math.abs(flatLook.X) * size.X / 2 + math.abs(flatLook.Z) * size.Z / 2
+		local front = plan.rack:GetPivot().Position + flatLook * (half + 2)
+		local _, code, err
+		for _, gap in ipairs({ 3, 2, 1 }) do
+			walkNear(front, gap)
+			task.wait(0.35)
+			_, code, err = invoke("PartIntent", "Rack", uid, plan.rack:GetAttribute("Uid"), rail)
+			STATE.settle(function()
+				return node:GetAttribute("Rail") ~= nil and node:GetAttribute("State") ~= "Held"
+			end, 0.6)
+			if node:GetAttribute("Rail") ~= nil then
+				break
+			end
+			if not string.find(string.lower(tostring(err or code)), "far", 1, true) then
+				break
+			end
+		end
 		if node:GetAttribute("Rail") == nil then
 			emptyHands(lot)
 			return false, "Couldn't slide it into the rack: " .. tostring(err or code)
@@ -11709,7 +11747,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.55"
+STATE.version = "1.3.56"
 
 if running() then
 	elevate()
