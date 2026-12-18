@@ -2172,6 +2172,30 @@ local function roomInfo(lot, d)
 	return info
 end
 
+-- The building's main feed. Room heat is a different number: liquid servers
+-- send most of their heat down the coolant loops, so the room can sit at a
+-- few hundred kW while the feed is pulling several MW.
+local function siteFeed(lot)
+	local panel = lot.Building and lot.Building:FindFirstChild("Panel")
+	if not panel then
+		return nil
+	end
+	local best
+	for index = 1, 40 do
+		local kind = panel:GetAttribute("Breaker" .. index .. "Type")
+		local label = tostring(panel:GetAttribute("Breaker" .. index .. "Label") or "")
+		local cap = tonumber(panel:GetAttribute("Breaker" .. index .. "Capacity"))
+		local isFeed = type(kind) == "string" and string.sub(kind, 1, 8) == "SiteFeed"
+		if cap and cap > 0 and (isFeed or string.sub(label, 1, 4) == "Main") then
+			local watts = tonumber(panel:GetAttribute("Breaker" .. index .. "Watts")) or 0
+			if not best or cap > best.cap then
+				best = { watts = watts, cap = cap }
+			end
+		end
+	end
+	return best
+end
+
 -- Ports in use, as "Host/port" ("Outlet1/2", "Router/8", "p123/Power").
 local function usedPorts(lot)
 	local used = {}
@@ -11099,7 +11123,12 @@ local function installHub()
 		if lot and lot:FindFirstChild("Building") then
 			local room = roomInfo(lot, d)
 			local doorText = #room.doors > 0 and (room.open > 0 and " (door open)" or " (door shut)") or ""
-			pcRows[#pcRows + 1] = string.format("%s: PCs draw %s W · room cools %s W%s", tierName(d, lot), shortNumber(room.watts), shortNumber(room.cap), doorText)
+			local feed = siteFeed(lot)
+			if feed then
+				pcRows[#pcRows + 1] = string.format("%s: %s of %s W · room heat %s of %s W%s", tierName(d, lot), shortNumber(feed.watts), shortNumber(feed.cap), shortNumber(room.watts), shortNumber(room.cap), doorText)
+			else
+				pcRows[#pcRows + 1] = string.format("%s: PCs draw %s W · room cools %s W%s", tierName(d, lot), shortNumber(room.watts), shortNumber(room.cap), doorText)
+			end
 		end
 		for _, row in ipairs({ rig.planText, rig.lastText, build.planText, build.lastText, move.planText, move.lastText, STATE.decor.text }) do
 			if row ~= "" then
@@ -11211,7 +11240,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.48"
+STATE.version = "1.3.49"
 
 if running() then
 	elevate()
