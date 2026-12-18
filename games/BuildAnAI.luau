@@ -2458,18 +2458,30 @@ local function freeOutlet(lot, d, watts, near, avoidCircuit)
 		circuitType[circuit.Id] = circuit.Type
 	end
 	local best
-	for _, outlet in ipairs(outletsOf(lot)) do
-		local circuit = tonumber(outlet:GetAttribute("Circuit"))
+	local sockets = outletsOf(lot)
+	local circuits = outletCircuitMap(lot)
+	-- A drop splitter plugged into a rack drop is four normal sockets on that drop.
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		if cable:GetAttribute("HostKind") == "DropSplitter" then
+			local plug = cable:FindFirstChild("EndA", true)
+			if plug and plug:GetAttribute("State") == "Plugged" and circuits[cable.Name] then
+				table.insert(sockets, cable)
+			end
+		end
+	end
+	for _, outlet in ipairs(sockets) do
+		local circuit = tonumber(outlet:GetAttribute("Circuit")) or circuits[outlet.Name]
 		local title = tostring(outlet:GetAttribute("Title") or "") .. outlet.Name
+		local ports = outlet:GetAttribute("HostKind") == "DropSplitter" and 4 or tonumber(def.OutletPorts) or 2
 		if circuit and circuit ~= avoidCircuit and circuitType[circuit] ~= "Dryer" and not string.find(title, "Dryer", 1, true) and outletType(lot, outlet.Name) == "Power" and panel and panel:GetAttribute("Breaker" .. circuit .. "On") ~= false then
 			local left = breakerCapacity(lot, circuit) - (loads[circuit] or 0)
 			if left >= watts then
-				for port = 1, tonumber(def.OutletPorts) or 2 do
+				for port = 1, ports do
 					if not used[outlet.Name .. "/" .. port] then
 						local at = outlet:GetPivot().Position
-						local toRouter = routerAt and flat(at, routerAt) or 0
-						-- Out of reach of the router with two 24-stud leads: skip.
-						if toRouter > 34 then
+						local toRouter = routerAt and (at - routerAt).Magnitude or 0
+						-- Two 24-stud leads have to meet. Farther than that, the PC cannot be plugged into both.
+						if toRouter > 45 then
 							break
 						end
 						local score = near and -(flat(at, near) + toRouter) or (left - toRouter * 10)
@@ -2570,16 +2582,25 @@ local function carryCase(lot, case, outlet, router)
 	local uid = case:GetAttribute("Uid")
 	walkNear(outlet, 3)
 	local size = case:GetExtentsSize()
+	local reach = 22.5
+	local outletAt = outlet:GetPivot().Position
+	local routerAt = router and router:GetPivot().Position or outletAt
+	local function inReach(at)
+		return (at - outletAt).Magnitude <= reach and (at - routerAt).Magnitude <= reach
+	end
 	local shelf = {}
 	for _, spot in ipairs(STATE.shelfSpots(lot)) do
 		local at = spot.WorldPosition
-		local nearOutlet = flat(at, outlet:GetPivot().Position) <= 18
-		local nearRouter = not router or flat(at, router:GetPivot().Position) <= 20
-		if nearOutlet and nearRouter and STATE.spotFree(lot, spot, case) then
+		if inReach(at) and STATE.spotFree(lot, spot, case) then
 			table.insert(shelf, spot.WorldCFrame + Vector3.new(0, size.Y / 2, 0))
 		end
 	end
-	local spots = floorSpots(lot, outlet:GetPivot().Position, size, { outlet:GetPivot().Position, router and router:GetPivot().Position or outlet:GetPivot().Position }, 18, case, 3, 16, true)
+	local spots = {}
+	for _, spot in ipairs(floorSpots(lot, outletAt, size, { outletAt, routerAt }, reach, case, 3, 22, true)) do
+		if inReach(spot.cf.Position) then
+			table.insert(spots, spot)
+		end
+	end
 	if #shelf == 0 and #spots == 0 then
 		return false, "No room on the floor by the socket"
 	end
@@ -2684,6 +2705,7 @@ local function plugLead(lot, cable, host, port, case, casePort)
 	task.wait(0.5)
 	if b:GetAttribute("State") ~= "Plugged" then
 		emptyHands(lot)
+		walkNear(a, 3)
 		invoke(intent, "Unplug", a:GetAttribute("Uid"))
 		task.wait(0.4)
 		emptyHands(lot)
@@ -2720,42 +2742,64 @@ local function wirePC(lot, d, case, counter, avoidCircuit)
 	local tree = caseTree(case)
 	local watts = tree and machineWatts(tree) or 600
 	local used = usedPorts(lot)
+	local function leadLength(dist)
+		local want = dist + 4
+		if want > 24 then
+			want = 24
+		end
+		return want
+	end
 	if not used[uid .. "/Power"] then
 		local slot = freeOutlet(lot, d, watts, case:GetPivot().Position, avoidCircuit)
 		if not slot then
 			return false, "No wall socket with power to spare"
 		end
 		local router = routerOf(lot, d)
-		if flat(case:GetPivot().Position, slot.outlet:GetPivot().Position) > 18 or (router and flat(case:GetPivot().Position, router:GetPivot().Position) > 20) then
+		if (case:GetPivot().Position - slot.outlet:GetPivot().Position).Magnitude > 22.5 or (router and (case:GetPivot().Position - router:GetPivot().Position).Magnitude > 22.5) then
 			counter.lastText = "Moving the PC next to a socket"
 			local moved, why = carryCase(lot, case, slot.outlet, router)
 			if not moved then
 				return false, why
 			end
 		end
-		local lead, why = getLead(lot, "Power", flat(case:GetPivot().Position, slot.outlet:GetPivot().Position) + 4, counter)
+		local lead, why = getLead(lot, "Power", leadLength((case:GetPivot().Position - slot.outlet:GetPivot().Position).Magnitude), counter)
 		if not lead then
 			return false, why
 		end
 		counter.lastText = "Plugging the PC into the wall"
 		local ok, err = plugLead(lot, lead, slot.outlet, slot.port, case, "Power")
 		if not ok then
-			return false, "Couldn't plug it into the wall: " .. err
+			tidyLeads(lot)
+			counter.lastText = "Moving the PC to a clearer spot by the socket"
+			local moved = carryCase(lot, case, slot.outlet, router)
+			if moved then
+				local again
+				again, err = getLead(lot, "Power", leadLength((case:GetPivot().Position - slot.outlet:GetPivot().Position).Magnitude), counter)
+				if again then
+					ok, err = plugLead(lot, again, slot.outlet, slot.port, case, "Power")
+				end
+			end
+		end
+		if not ok then
+			return false, "Couldn't plug it into the wall: " .. tostring(err)
 		end
 	end
 	if not usedPorts(lot)[uid .. "/Net"] then
-		local router, port = freeRouterPort(lot, d)
-		if not router then
+		local host, port = freeRouterPort(lot, d)
+		if not host and STATE.rackNet then
+			host, port = STATE.rackNet(lot)
+		end
+		if not host then
 			return false, "The router is full"
 		end
-		local lead, why = getLead(lot, "Net", flat(case:GetPivot().Position, router:GetPivot().Position) + 4, counter)
+		local lead, why = getLead(lot, "Net", leadLength((case:GetPivot().Position - host:GetPivot().Position).Magnitude), counter)
 		if not lead then
 			return false, why
 		end
-		counter.lastText = "Plugging the PC into the router"
-		local ok, err = plugLead(lot, lead, router, port, case, "Net")
+		counter.lastText = "Plugging the PC into " .. host.Name
+		local ok, err = plugLead(lot, lead, host, port, case, "Net")
 		if not ok then
-			return false, "Couldn't plug it into the router: " .. err
+			return false, "Couldn't plug it into the network: " .. err
 		end
 	end
 	return true
@@ -3194,8 +3238,95 @@ local function freeRackNet(lot)
 	end
 	return nil
 end
+STATE.rackNet = freeRackNet
+
+-- The small warehouse leaves a drop splitter. Plugged into a rack drop by the
+-- router, its four sockets feed floor PCs the wall sockets cannot reach.
+function STATE.readySplitter(lot)
+	local splitter
+	for _, cable in ipairs(lot.Cables:GetChildren()) do
+		if cable:GetAttribute("HostKind") == "DropSplitter" then
+			splitter = cable
+			break
+		end
+	end
+	if not splitter then
+		return false
+	end
+	local plug = splitter:FindFirstChild("EndA", true)
+	if not plug then
+		return false
+	end
+	if plug:GetAttribute("State") == "Plugged" then
+		return true
+	end
+	if os.clock() - (move.splitterAt or -99) < 45 then
+		return false
+	end
+	local routerAt
+	for _, item in ipairs(lot.Building:GetDescendants()) do
+		if item:GetAttribute("HostKind") == "Router" then
+			routerAt = item:GetPivot().Position
+			break
+		end
+	end
+	local used = usedPorts(lot)
+	local best, bestDist
+	for _, outlet in ipairs(outletsOf(lot)) do
+		local title = tostring(outlet:GetAttribute("Title") or "")
+		if (string.find(title, "Rack drop", 1, true) or string.sub(outlet.Name, 1, 4) == "Drop") and not used[outlet.Name .. "/1"] then
+			local dist = routerAt and (outlet:GetPivot().Position - routerAt).Magnitude or 0
+			if dist <= 14 and (not best or dist < bestDist) then
+				best, bestDist = outlet, dist
+			end
+		end
+	end
+	if not best then
+		move.splitterAt = os.clock()
+		return false
+	end
+	local spots = floorSpots(lot, best:GetPivot().Position, splitter:GetExtentsSize(), { best:GetPivot().Position }, 8, splitter, 2, 8, true)
+	local spot = spots[1]
+	if not spot then
+		move.splitterAt = os.clock()
+		return false
+	end
+	local uid = splitter:GetAttribute("Uid")
+	emptyHands(lot)
+	walkNear(splitter, 4)
+	invoke("PowerIntent", "Take", uid)
+	task.wait(0.4)
+	if splitter:GetAttribute("State") ~= "Held" then
+		move.splitterAt = os.clock()
+		return false
+	end
+	walkNear(spot.cf.Position, 3)
+	invoke("PowerIntent", "PutDown", uid, spot.cf)
+	task.wait(0.5)
+	if splitter:GetAttribute("State") == "Held" then
+		emptyHands(lot)
+		move.splitterAt = os.clock()
+		return false
+	end
+	walkNear(plug, 3)
+	invoke("PowerIntent", "Take", plug:GetAttribute("Uid"))
+	task.wait(0.4)
+	walkNear(best, 3)
+	local _, code, why = invoke("PowerIntent", "Plug", plug:GetAttribute("Uid"), best, "1")
+	task.wait(0.5)
+	if plug:GetAttribute("State") ~= "Plugged" then
+		emptyHands(lot)
+		move.splitterAt = os.clock()
+		move.lastText = "Drop splitter: " .. tostring(why or code)
+		return false
+	end
+	emptyHands(lot)
+	noteActivity("Plugged the drop splitter into " .. best.Name)
+	return true
+end
 
 local function plugInAll(lot, d)
+	STATE.readySplitter(lot)
 	local done, failed = 0, nil
 	for _, machine in ipairs(machines(lot)) do
 		local loose = danglingNet(lot, machine.model:GetAttribute("Uid"))
@@ -3228,7 +3359,7 @@ local function plugInAll(lot, d)
 		local case = machine.model
 		local used = usedPorts(lot)
 		local uid = case:GetAttribute("Uid")
-		if case:GetAttribute("State") == "Loose" and (not used[uid .. "/Power"] or not used[uid .. "/Net"]) and machineTF(machine.tree) > 0 then
+		if case:GetAttribute("State") == "Loose" and not build.isServer(case) and (not used[uid .. "/Power"] or not used[uid .. "/Net"]) and machineTF(machine.tree) > 0 then
 			local ok, why = wirePC(lot, d, case, move)
 			if not ok and why == "No wall socket with power to spare" and makeRoom(lot, d, machineWatts(machine.tree)) then
 				ok, why = wirePC(lot, d, case, move)
@@ -11553,7 +11684,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.53"
+STATE.version = "1.3.54"
 
 if running() then
 	elevate()
