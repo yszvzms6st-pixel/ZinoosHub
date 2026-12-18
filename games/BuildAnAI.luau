@@ -9103,6 +9103,31 @@ local function stepRig()
 			local rack = planRack(lot, roomLeft, cash)
 			if rack then
 				rig.planText = "Now: filling the empty server card slots"
+				-- Buy and open the cards first. Sliding the node out before the
+				-- van arrives switches the server off for the whole wait.
+				local wanted = {}
+				for _, step in ipairs(rack.steps) do
+					wanted[step.id] = (wanted[step.id] or 0) + 1
+				end
+				local bought, buyWhy = buyMissing(lot, wanted, rig)
+				if not bought then
+					rig.lastText = "Server upgrade stopped: " .. tostring(buyWhy)
+					rig.nextAt = os.clock() + 30
+					return
+				end
+				unpackParts(lot, wanted, rig)
+				local missing
+				for id, need in pairs(wanted) do
+					local loose, boxed = countPart(lot, id)
+					if loose + #boxed < need then
+						missing = id
+					end
+				end
+				if missing then
+					rig.lastText = "Server upgrade stopped: the " .. partName(missing) .. " didn't arrive"
+					rig.nextAt = os.clock() + 45
+					return
+				end
 				local out, outWhy = slideOut(rack.machine)
 				if not out then
 					rig.lastText = "Server upgrade stopped: " .. tostring(outWhy)
@@ -11684,7 +11709,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.54"
+STATE.version = "1.3.55"
 
 if running() then
 	elevate()
