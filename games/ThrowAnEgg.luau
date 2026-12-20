@@ -1227,6 +1227,7 @@ claims.nextOffline = 0
 -- FreeEgg.state(data.FreeEgg, now) == "ready" -> Act "freeEgg" (works from your plot).
 claims.FreeEgg = gameModule(Shared, "FreeEgg")
 claims.nextFreeEgg = 0
+claims.PresentsMore = gameModule(Shared, "PresentsMore")
 
 -- Pen eggs: a Slots child with State "egg" hatches once its ReadyAt has passed.
 local function stepHatch(force)
@@ -1255,6 +1256,94 @@ local function stepHatch(force)
 		noteActivity("Hatched " .. count .. " pen egg" .. (count == 1 and "" or "s"))
 	end
 	return count
+end
+
+-- Eggs tab (Rainbow, Frost, Hero, arena "???" eggs from presents and rewards):
+-- Bag items with t == "mecha". Hold one ("hold", id) while not tossing or lifting,
+-- "mechaPlaceAll" puts the held stack on your plot, then "mechaHatchAll" hatches
+-- everything placed. Plot attr MechaEggs = "id,x,y,z,kind[,roll,time];...".
+claims.nextBagEggs = 0
+function claims.bagEggIds(d)
+	local ids = {}
+	for _, item in ipairs(type(d.Bag) == "table" and d.Bag or {}) do
+		if type(item) == "table" and item.t == "mecha" and item.id ~= nil then
+			table.insert(ids, item.id)
+		end
+	end
+	return ids
+end
+function claims.inBag(id)
+	local d = data()
+	for _, item in ipairs(d and type(d.Bag) == "table" and d.Bag or {}) do
+		if type(item) == "table" and item.id == id and item.t == "mecha" then
+			return true
+		end
+	end
+	return false
+end
+function claims.plotEggsWaiting()
+	local plot = myPlot()
+	local list = plot and plot:GetAttribute("MechaEggs")
+	if type(list) ~= "string" or list == "" then
+		return false
+	end
+	for entry in string.gmatch(list, "[^;]+") do
+		if #string.split(entry, ",") <= 5 then
+			return true
+		end
+	end
+	return false
+end
+function claims.stepBagEggs()
+	if STATE.autoHatch ~= true or os.clock() < claims.nextBagEggs or tossInProgress() then
+		return 0
+	end
+	claims.nextBagEggs = os.clock() + 15
+	local d = data()
+	if not d or bagFull() then
+		return 0
+	end
+	local ids = claims.bagEggIds(d)
+	local placed = 0
+	if #ids > 0 then
+		STATE.status = "Hatching eggs"
+		if benching() then
+			setBench(false)
+		end
+		for _, id in ipairs(ids) do
+			if not running() or tossInProgress() then
+				break
+			end
+			act("hold", id)
+			if waitFor(function()
+				return attr("Held") == id
+			end, 3) then
+				act("mechaPlaceAll")
+				if waitFor(function()
+					return not claims.inBag(id)
+				end, 4) then
+					placed += 1
+				end
+			end
+		end
+	end
+	if placed == 0 and not claims.plotEggsWaiting() then
+		return 0
+	end
+	local before = tonumber(d.Hatched) or 0
+	task.wait(0.5)
+	act("mechaHatchAll")
+	waitFor(function()
+		local now = data()
+		return now ~= nil and (tonumber(now.Hatched) or 0) > before
+	end, 5)
+	local now = data()
+	local got = math.max((now and tonumber(now.Hatched) or before) - before, 0)
+	if got > 0 then
+		stats.hatched += got
+		noteActivity("Hatched " .. got .. " egg" .. (got == 1 and "" or "s") .. " from your Eggs tab")
+	end
+	return got
 end
 
 -- Like codes: every 10,000 likes the game makes a new one (20KLIKES, 30KLIKES...)
@@ -1361,6 +1450,45 @@ local function stepClaims(force)
 					count += 1
 					noteActivity("Claimed Xmas Booth reward " .. index)
 					task.wait(0.5)
+				end
+			end
+		end
+	end
+	-- Prize Track (PresentsMore): today's goals (the CLAIM buttons by TODAY) are
+	-- "winter" {cmd = "goal", k = step}; once the main track is done the Bonus
+	-- Track rewards are "xmasClaim" #TRACK + k, one at a time in order.
+	local More = claims.PresentsMore
+	if More and type(More.today) == "function" then
+		local now = workspace:GetServerTimeNow()
+		local okToday, today = pcall(More.today, d, now)
+		if okToday and type(today) == "table" and type(today.steps) == "table" then
+			for index, step in ipairs(today.steps) do
+				if type(step) == "table" and step.state == "claim" then
+					act("winter", { cmd = "goal", k = index })
+					count += 1
+					noteActivity("Claimed Prize Track daily goal " .. index)
+					task.wait(0.6)
+				end
+			end
+		end
+		local Track = claims.Presents and claims.Presents.TRACK
+		if type(More.canClaim) == "function" and type(More.claimed) == "function" and type(Track) == "table" then
+			for _ = 1, 10 do
+				local current = data() or d
+				local okK, done = pcall(More.claimed, current)
+				local k = (okK and tonumber(done) or 0) + 1
+				local okCan, can = pcall(More.canClaim, current, k, now)
+				if not (okCan and can) then
+					break
+				end
+				act("xmasClaim", #Track + k)
+				count += 1
+				noteActivity("Claimed Bonus Track reward " .. k)
+				if not waitFor(function()
+					local okN, n = pcall(More.claimed, data() or current)
+					return okN and (tonumber(n) or 0) >= k
+				end, 3) then
+					break
 				end
 			end
 		end
@@ -1665,6 +1793,9 @@ end
 STATE.decideMode = decideMode
 
 local function stepMain()
+	-- Eggs tab eggs can only be placed while you're not tossing or lifting.
+	pcall(claims.stepBagEggs)
+	elevate()
 	local mode, why = decideMode()
 	STATE.mode = mode
 	if mode == "toss" then
@@ -3255,8 +3386,8 @@ local function installHub()
 
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
-		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily quests, Pet Index, Xmas Booth, free Forever rewards, playtime gifts and offline cash")
-		toggle(claimBox, "Auto Hatch Pen Eggs", "autoHatch", "Hatches eggs in your pen as soon as they are ready")
+		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily quests, Pet Index, Xmas Booth, Prize Track goals and Bonus Track, the free Stardust Egg, free Forever rewards, playtime gifts and offline cash")
+		toggle(claimBox, "Auto Hatch Eggs", "autoHatch", "Hatches eggs in your pen as soon as they are ready, and the eggs in your Eggs tab (Rainbow, Frost, ??? eggs and more)")
 		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Tries every known code once, and new like codes (like 40KLIKES) as soon as they come out")
 		button(claimBox, "Redeem Codes Again", "Sends every known code again", "ticket", function()
 			task.spawn(function()
@@ -3666,7 +3797,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.5.1"
+STATE.version = "1.6.0"
 
 if running() then
 	elevate()
