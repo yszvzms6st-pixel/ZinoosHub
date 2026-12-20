@@ -11371,7 +11371,7 @@ local function installHub()
 		rigInfo = info(rigBox, "Your PCs", "Loading...")
 
 		local rocketBox = section(aiTab, "Rocket Program", "rocket")
-		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at a careful pace (half the mistakes), inspects it twice and fixes what's found. Then the engine test fire, three hand-built flight computers, roll out, static fire and launch. Needs the rocket range built")
+		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at the normal pace (the fastest way to get a rocket into space, by the game's own maths), has it inspected, checks it by hand and fixes what's found. Then the engine test fire, three hand-built flight computers, roll out, static fire and launch. Needs the rocket range built")
 		rocketInfo = info(rocketBox, "Your rocket", "Loading...")
 
 		local lightBox = section(aiTab, "Lights", "lightbulb")
@@ -12005,14 +12005,20 @@ end
 --  * Lots: orders the material for every section, checks each delivery for a
 --    visible flaw, has your engineers check it too, and sends a bad lot back
 --    (a warranty replaces it free).
---  * Building: orders each section at a careful pace (half the mistakes),
---    inspects every finished section twice and fixes what is found.
+--  * Building: orders each section at the normal pace, has the engineers
+--    inspect every finished section once, checks its 3 points by hand (free,
+--    no engineer time) and fixes what is found. Measured with the game's own
+--    risk maths (2026-12-20, 12 engineers): careful pace + 2 inspections took
+--    7.9 h a rocket and 11.3 h on average to reach space counting failed
+--    flights; normal pace + 1 inspection + hand checks takes 5 h and 9 h.
+--    Rush is faster to build but fails so often that it's slower overall.
 --  * Testing and flying: engine test fire, three hand-built flight computers,
 --    roll out, static fire, launch, then repairs and bringing the booster back.
-STATE.rocket = { nextAt = 0, lastText = "", signed = 0, lots = 0, sentBack = 0, sections = 0, fixed = 0, fires = 0, launches = 0, computers = 0, looked = {}, checked = {}, inspected = {}, waitText = "" }
+STATE.rocket = { nextAt = 0, lastText = "", signed = 0, lots = 0, sentBack = 0, sections = 0, fixed = 0, fires = 0, launches = 0, computers = 0, looked = {}, checked = {}, inspected = {}, paced = {}, handTries = {}, waitText = "" }
 do
 	local rocket = STATE.rocket
-	local PACE = "Careful"
+	local PACE = "Steady"
+	local INSPECTIONS = 1
 	local mods
 	local function load()
 		if mods then
@@ -12722,12 +12728,50 @@ do
 			end
 		end
 		ctx.LotsReady = nil
-		-- 5. Inspect each finished section twice (each pass finds about half).
+		-- 5a. Builds still going at another pace: switch them over.
+		for _, item in ipairs(v.Queue or {}) do
+			local section = item.Kind == "Build" and v.Sections[item.Section]
+			if section and section.Pace ~= PACE and not rocket.paced[tostring(v.Rocket) .. item.Section] then
+				rocket.paced[tostring(v.Rocket) .. item.Section] = true
+				local ok = ask("RocketIntent", "Pace", item.Section, PACE)
+				if ok then
+					rocket.lastText = string.format("Building the %s at the normal pace", sectionName(m, item.Section))
+					return true
+				end
+			end
+		end
+		-- 5b. Check the 3 points on each finished section by hand: free, and
+		-- each one finds about 15% of what's left.
+		do
+			local points = tonumber(m.Bal.Hand and m.Bal.Hand.Points) or 3
+			local folder = range and range:FindFirstChild(m.Bal.Places.Folder or "Rocket")
+			for _, def in ipairs(m.Bal.Sections) do
+				local section = v.Sections[def.Id]
+				local model = folder and folder:FindFirstChild(def.Id)
+				local okAt, at = pcall(R.MoveAt, v, def.Id, now)
+				if section and model and (tonumber(section.Done) or 0) > 0 and okAt and at == "Floor" and not queued(v, "Build", def.Id) then
+					local done = tonumber(section.Hand) or 0
+					for k = 1, points do
+						local key = tostring(v.Rocket) .. def.Id .. k
+						local point = model:FindFirstChild(string.format(m.Bal.Hand.Point or "Inspect%d", k), true)
+						if math.floor(done / 2 ^ (k - 1)) % 2 == 0 and point and point:IsA("Attachment") and (rocket.handTries[key] or 0) < 3 then
+							rocket.handTries[key] = (rocket.handTries[key] or 0) + 1
+							rocket.lastText = string.format("Checking the %s by hand (%d of %d)", sectionName(m, def.Id), k, points)
+							walkNear(point.WorldPosition, 4)
+							task.wait(m.Bal.Hand.Hold or 1.5)
+							ask("RocketIntent", "Hand", def.Id, k)
+							return true
+						end
+					end
+				end
+			end
+		end
+		-- 5c. Have the engineers inspect each finished section (each pass finds about half).
 		local serial = tostring(v.Rocket or 0)
 		for _, def in ipairs(m.Bal.Sections) do
 			local section = v.Sections[def.Id]
 			local key = serial .. def.Id .. tostring(section and section.Built or "")
-			if section and (tonumber(section.Done) or 0) > 0 and not queued(v, "Build", def.Id) and not queued(v, "Order", def.Id) and not queued(v, "Inspect", def.Id) and math.max(rocket.inspected[key] or 0, tonumber(section.Insp) or 0) < 2 then
+			if section and (tonumber(section.Done) or 0) > 0 and not queued(v, "Build", def.Id) and not queued(v, "Order", def.Id) and not queued(v, "Inspect", def.Id) and math.max(rocket.inspected[key] or 0, tonumber(section.Insp) or 0) < INSPECTIONS then
 				local ok, reply = ask("RocketIntent", "Inspect", def.Id)
 				if ok then
 					rocket.inspected[key] = (rocket.inspected[key] or 0) + 1
@@ -13057,7 +13101,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.0"
+STATE.version = "1.4.1"
 
 if running() then
 	elevate()
