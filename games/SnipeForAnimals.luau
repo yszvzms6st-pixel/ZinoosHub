@@ -1818,28 +1818,40 @@ local function buyGun(gun)
 	end
 	return bought
 end
-local shop = { at = 0 }
+local shop = { at = 0, blocked = {} }
+-- Fire an upgrade and only call it bought once the level really went up.
+-- The game refuses quietly (in Gun Game, for one), and the hub used to say
+-- "Bought dummy ..." every 4 seconds while nothing was bought.
+local function upgraded(remote, levelAttr)
+	local before = tonumber(attr(levelAttr)) or 0
+	fire(remote)
+	for _ = 1, 15 do
+		task.wait(0.1)
+		if (tonumber(attr(levelAttr)) or 0) > before then
+			return true
+		end
+	end
+	return false
+end
 local function stepShop()
 	if os.clock() - shop.at < 4 then
 		return
 	end
 	shop.at = os.clock()
 	local options = {}
-	if STATE.autoDummy == true then
+	if STATE.autoDummy == true and (shop.blocked.dummy or 0) < os.clock() then
 		local price, name = nextDummy()
 		if price then
-			options[#options + 1] = { price = price, weight = STATE.boardMode == "Range" and 0.25 or STATE.boardMode == "Luck" and 1 or 0.5, label = "dummy " .. tostring(name), buy = function()
-				fire("AfkUpgrade")
-				return true
+			options[#options + 1] = { price = price, weight = STATE.boardMode == "Range" and 0.25 or STATE.boardMode == "Luck" and 1 or 0.5, label = "dummy " .. tostring(name), kind = "dummy", buy = function()
+				return upgraded("AfkUpgrade", "AfkTargetLevel")
 			end }
 		end
 	end
-	if STATE.autoFarm == true then
+	if STATE.autoFarm == true and (shop.blocked.farm or 0) < os.clock() then
 		local price, level = nextFarm()
 		if price then
-			options[#options + 1] = { price = price, label = "farm level " .. level, buy = function()
-				fire("FarmUpgrade")
-				return true
+			options[#options + 1] = { price = price, label = "farm level " .. level, kind = "farm", buy = function()
+				return upgraded("FarmUpgrade", "FarmLevel")
 			end }
 		end
 	end
@@ -1866,6 +1878,9 @@ local function stepShop()
 			-- A failed gun walk used to retry the instant it finished, so hunting
 			-- pulled you away and the next walk started in the same second.
 			shop.at = os.clock()
+			if cheapest.kind then
+				shop.blocked[cheapest.kind] = os.clock() + 60
+			end
 		end
 	end
 	-- Always hold your best gun.
@@ -2746,8 +2761,24 @@ do
 		trigger = false
 		pcall(function()
 			if typeof(filtergc) == "function" then
-				for _, fn in ipairs(filtergc("function", { Name = "press" }, false)) do
+				-- Since the game update the trigger lives in a shared
+				-- FirstPersonShooting module, one copy per mode (Gold Mine,
+				-- Goblin King, Gun Game): take the copy whose fire() is Gun Game's.
+				local function isGunGame(fn)
 					if string.find(tostring(debug.info(fn, "s")), "GunGame.GunGame", 1, true) then
+						return true
+					end
+					local okUps, ups = pcall(debug.getupvalues, fn)
+					for _, value in pairs(okUps and ups or {}) do
+						local fire = type(value) == "table" and rawget(value, "fire")
+						if type(fire) == "function" and string.find(tostring(debug.info(fire, "s")), "GunGame.GunGame", 1, true) then
+							return true
+						end
+					end
+					return false
+				end
+				for _, fn in ipairs(filtergc("function", { Name = "press" }, false)) do
+					if isGunGame(fn) then
 						trigger = function(down)
 							fn("pad", down)
 						end
@@ -5289,7 +5320,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.10.0"
+STATE.version = "1.10.1"
 
 if running() then
 	elevate()
