@@ -12881,6 +12881,48 @@ do
 				return true
 			end
 		end
+		-- 6. Engine test fire on the stand, once per engine bay. Only needs the
+		-- engine bay built, so it runs while the engineers finish the rest.
+		local bay = v.Sections.EngineBay
+		local function engineTest()
+			-- 6. Engine test fire on the stand, once per engine bay.
+			local engineKey = serial .. "EngineFire" .. tostring(bay and bay.Built or "")
+			if bay and not rocket.inspected[engineKey] and not wasFired(bay, "EngineFire") then
+				if bay.At == "Floor" and R.CanMove(v, "ToStand", ctx) then
+					if ask("RocketIntent", "Move", "ToStand") then
+						rocket.lastText = "Moving the engine bay to the test stand"
+						return true
+					end
+				elseif bay.At == "Stand" then
+					local can, code = R.CanFire(v, "EngineFire", ctx)
+					if can then
+						local ok, why = fireTest(range, "EngineFire", "TestConsole")
+						if ok then
+							rocket.inspected[engineKey] = true
+							rocket.fires += 1
+							rocket.lastText = "Engine test fire"
+							noteActivity(rocket.lastText)
+							return true
+						end
+						rocket.lastText = "Engine test: " .. tostring(why)
+					else
+						rocket.waitText = "Engine test: " .. tostring(code)
+					end
+					return false
+				end
+			end
+			if bay and bay.At == "Stand" and R.CanMove(v, "ToFloor", ctx) then
+				if ask("RocketIntent", "Move", "ToFloor") then
+					rocket.lastText = "Bringing the engine bay back in"
+					return true
+				end
+			end
+			return false
+		end
+		local head = (v.Queue or {})[1]
+		if bay and (tonumber(bay.Done) or 0) > 0 and not (head and (head.Section == "EngineBay" or head.What == "EngineBay")) and engineTest() then
+			return true
+		end
 		if #(v.Queue or {}) > 0 then
 			rocket.waitText = string.format("Engineers working: %d job%s on the board", #v.Queue, #v.Queue == 1 and "" or "s")
 			return false
@@ -12888,38 +12930,8 @@ do
 		if not R.AllBuilt(v) then
 			return false
 		end
-		local bay = v.Sections.EngineBay
-		-- 6. Engine test fire on the stand, once per engine bay.
-		local engineKey = serial .. "EngineFire" .. tostring(bay and bay.Built or "")
-		if bay and not rocket.inspected[engineKey] and not wasFired(bay, "EngineFire") then
-			if bay.At == "Floor" and R.CanMove(v, "ToStand", ctx) then
-				if ask("RocketIntent", "Move", "ToStand") then
-					rocket.lastText = "Moving the engine bay to the test stand"
-					return true
-				end
-			elseif bay.At == "Stand" then
-				local can, code = R.CanFire(v, "EngineFire", ctx)
-				if can then
-					local ok, why = fireTest(range, "EngineFire", "TestConsole")
-					if ok then
-						rocket.inspected[engineKey] = true
-						rocket.fires += 1
-						rocket.lastText = "Engine test fire"
-						noteActivity(rocket.lastText)
-						return true
-					end
-					rocket.lastText = "Engine test: " .. tostring(why)
-				else
-					rocket.waitText = "Engine test: " .. tostring(code)
-				end
-				return false
-			end
-		end
-		if bay and bay.At == "Stand" and R.CanMove(v, "ToFloor", ctx) then
-			if ask("RocketIntent", "Move", "ToFloor") then
-				rocket.lastText = "Bringing the engine bay back in"
-				return true
-			end
+		if engineTest() then
+			return true
 		end
 		-- 7. Three flight computers (fewer works, but the game warns it's risky).
 		local rated = tonumber(m.Bal.Computers.Rated) or 3
@@ -13185,7 +13197,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.3"
+STATE.version = "1.4.4"
 
 if running() then
 	elevate()
