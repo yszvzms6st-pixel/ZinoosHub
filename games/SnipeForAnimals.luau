@@ -3650,6 +3650,113 @@ do
 	hubCleanup(function()
 		mv.setKeep(false)
 	end)
+	-- The slide home: steers you around the crates with the game's own
+	-- left/right steering (A/D), like a good player would. Every crate sits on
+	-- one side, so it keeps you just over the middle on the other side.
+	mv.slide = { keys = {} }
+	function mv.press(key, down)
+		if mv.slide.keys[key] == down then
+			return
+		end
+		mv.slide.keys[key] = down
+		local ok, vim = pcall(game.GetService, game, "VirtualInputManager")
+		if ok and vim then
+			pcall(vim.SendKeyEvent, vim, down, key, false, game)
+		end
+	end
+	function mv.slideCourse()
+		local sl = mv.slide
+		if sl.course == nil then
+			sl.course = false
+			local scripts = LocalPlayer:FindFirstChild("PlayerScripts")
+			local client = scripts and scripts:FindFirstChild("Client")
+			local folder = client and client:FindFirstChild("GoldMine")
+			local module = folder and folder:FindFirstChild("Course")
+			if module and module:IsA("ModuleScript") then
+				local ok, course = pcall(require, module)
+				if ok and type(course) == "table" and type(course.path) == "function" then
+					sl.course = course
+				end
+			end
+		end
+		return sl.course or nil
+	end
+	-- Where something is along the slide (d) and how far right of the middle (x).
+	function mv.slideSpot(pos, guess, window)
+		local sl = mv.slide
+		local frames = sl.frames
+		local from, to = 1, #frames
+		if guess then
+			from = math.max(1, guess - window)
+			to = math.min(#frames, guess + window)
+		end
+		local best, bestDist = from, math.huge
+		for i = from, to do
+			local dist = (frames[i].Position - pos).Magnitude
+			if dist < bestDist then
+				best, bestDist = i, dist
+			end
+		end
+		local frame = frames[best]
+		return best, (pos - frame.Position):Dot(frame.RightVector)
+	end
+	function mv.slideStep()
+		local sl = mv.slide
+		if STATE.goldMine ~= true or attr("GMStep") ~= "Slide" then
+			sl.frames, sl.crates, sl.at = nil, nil, nil
+			mv.press(Enum.KeyCode.A, false)
+			mv.press(Enum.KeyCode.D, false)
+			return
+		end
+		local course = mv.slideCourse()
+		local folder = Workspace:FindFirstChild("GoldMineSlide")
+		local _, root = character()
+		if not course or not folder or not root then
+			return
+		end
+		if not sl.frames then
+			local ok, path = pcall(course.path, 10)
+			if not ok or type(path) ~= "table" or type(path.length) ~= "number" then
+				return
+			end
+			sl.frames = {}
+			for d = 0, path.length do
+				local okFrame, frame = pcall(path.frame, path, d)
+				if not okFrame or typeof(frame) ~= "CFrame" then
+					sl.frames = nil
+					return
+				end
+				sl.frames[#sl.frames + 1] = frame
+			end
+			sl.crates = {}
+		end
+		for _, piece in ipairs(folder:GetChildren()) do
+			if piece:IsA("Model") and not sl.crates[piece] and type(course.Kinds) == "table" and course.Kinds[piece.Name] then
+				local d, x = mv.slideSpot(piece:GetPivot().Position)
+				sl.crates[piece] = { d = d, side = x >= 0 and 1 or -1 }
+			end
+		end
+		local at, x = mv.slideSpot(root.Position, sl.at, 40)
+		sl.at = at
+		local next
+		for _, crate in pairs(sl.crates) do
+			if crate.d + 4 > at and (not next or crate.d < next.d) then
+				next = crate
+			end
+		end
+		local want = next and -next.side * 3.5 or x
+		local left = want - x < -0.6
+		local right = want - x > 0.6
+		mv.press(Enum.KeyCode.A, left)
+		mv.press(Enum.KeyCode.D, right)
+	end
+	trackConnection(RunService.Heartbeat:Connect(function()
+		pcall(mv.slideStep)
+	end))
+	hubCleanup(function()
+		mv.press(Enum.KeyCode.A, false)
+		mv.press(Enum.KeyCode.D, false)
+	end)
 	function mv.place(pos, look)
 		local _, root = character()
 		if not root or not pos then
@@ -6225,7 +6332,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.12.0"
+STATE.version = "1.12.1"
 
 if running() then
 	elevate()
