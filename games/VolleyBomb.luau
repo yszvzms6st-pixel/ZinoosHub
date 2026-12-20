@@ -5838,7 +5838,63 @@ local function installHub()
 	end
 	toggle(lookBox, "Notifications", "notifications")
 	local configBox = section(settingsTab, "Config", "save")
-	info(configBox, "Saving", "Changes save automatically for this Roblox account.")
+	info(configBox, "Saving", "Changes save automatically for this Roblox account. To use the same settings on another account, copy your config and import it there.")
+	do
+		-- Share your settings with another account: copy a code here, paste it there.
+		local shareTag = "ZINOOS-VolleyBomb:"
+		local function shareSay(title, text)
+			notify(title, text)
+		end
+		button(configBox, "Copy My Config", "Copies a code with all your settings. On your other account, paste it into Import Config", "copy", function()
+			saveConfig()
+			local ok, raw = pcall(readfile, CONFIG_PATH)
+			if not ok or type(raw) ~= "string" or raw == "" then
+				shareSay("Copy My Config", "Couldn't read your settings on this executor")
+				return
+			end
+			if typeof(setclipboard) == "function" and pcall(setclipboard, shareTag .. raw) then
+				shareSay("Config copied", "Paste it into Import Config on your other account")
+			else
+				shareSay("Copy My Config", "Your executor can't copy to the clipboard")
+			end
+		end)
+		pcall(function()
+			configBox:Input({
+				Title = "Import Config",
+				Desc = "Paste a code from Copy My Config and press Enter. Your settings change to it and the hub reloads",
+				Placeholder = "Paste a config code here",
+				Callback = function(value)
+					value = type(value) == "string" and value:match("^%s*(.-)%s*$") or ""
+					if value == "" then
+						return
+					end
+					if value:sub(1, #shareTag) ~= shareTag then
+						shareSay("Import Config", value:match("^ZINOOS%-") and "That code is for a different game" or "That isn't a Zinoos config code")
+						return
+					end
+					local raw = value:sub(#shareTag + 1)
+					local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+					if not ok or type(data) ~= "table" or #raw > 200000 then
+						shareSay("Import Config", "That code is broken. Copy it again")
+						return
+					end
+					if typeof(writefile) ~= "function" or not pcall(writefile, CONFIG_PATH, raw) then
+						shareSay("Import Config", "Your executor can't save files")
+						return
+					end
+					shareSay("Config imported", "Reloading the hub with the new settings")
+					task.delay(1, function()
+						pcall(writefile, CONFIG_PATH, raw)
+						local loader = game:HttpGet("https://raw.githubusercontent.com/yszvzms6st-pixel/ZinoosHub/main/ZinoosHub.luau")
+						local run = loadstring(loader)
+						if run then
+							run()
+						end
+					end)
+				end,
+			})
+		end)
+	end
 	button(configBox, "Reset to Defaults", nil, "rotate-ccw", function()
 		confirm("Reset every setting?", "All options go back to their defaults.", function()
 			local defaults = {

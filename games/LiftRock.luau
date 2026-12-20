@@ -8718,7 +8718,7 @@ local function installHub()
 	end
 
 	local saveCard = card(homePage, "CONFIG", 10)
-	local saveNote = label(saveCard, "Saves the toggles, rarities, zone, and priority for this account. Your other account keeps its own save.", 13, muted, Enum.Font.Gotham, 40)
+	local saveNote = label(saveCard, "Saves the toggles, rarities, zone, and priority for this account. To use them on another account, copy your config and import it there.", 13, muted, Enum.Font.Gotham, 40)
 	saveNote.LayoutOrder = 1
 	local saveResult = label(saveCard, "", 13, accent, Enum.Font.Gotham, 18)
 	saveResult.LayoutOrder = 3
@@ -8727,6 +8727,89 @@ local function installHub()
 		saveResult.Text = "Saved for " .. LocalPlayer.DisplayName
 		saveResult.TextColor3 = accent
 	end)
+	do
+		-- Share your settings with another account: copy a code here, paste it there.
+		local shareTag = "ZINOOS-LiftRock:"
+		local shareHttp = game:GetService("HttpService")
+		local function shareSay(text, bad)
+			saveResult.Text = text
+			saveResult.TextColor3 = bad and Color3.fromRGB(255, 120, 120) or accent
+		end
+		actionButton(saveCard, "Copy My Config", 4, false, function()
+			saveConfig()
+			local ok, raw = pcall(readfile, CONFIG_PATH)
+			if not ok or type(raw) ~= "string" or raw == "" then
+				shareSay("Couldn't read your settings on this executor", true)
+				return
+			end
+			if typeof(setclipboard) == "function" and pcall(setclipboard, shareTag .. raw) then
+				shareSay("Copied. Paste it below on your other account and press Import Config")
+			else
+				shareSay("Your executor can't copy to the clipboard", true)
+			end
+		end)
+		local shareBox = Instance.new("TextBox")
+		shareBox.Name = "ConfigImport"
+		shareBox.BackgroundColor3 = panel
+		shareBox.BackgroundTransparency = cardFade
+		shareBox.BorderSizePixel = 0
+		shareBox.ClearTextOnFocus = false
+		shareBox.MultiLine = false
+		shareBox.TextWrapped = true
+		shareBox.Font = Enum.Font.Gotham
+		shareBox.PlaceholderText = "Paste a config code here"
+		shareBox.PlaceholderColor3 = muted
+		shareBox.Text = ""
+		shareBox.TextColor3 = ink
+		shareBox.TextSize = 12
+		shareBox.TextXAlignment = Enum.TextXAlignment.Left
+		shareBox.TextYAlignment = Enum.TextYAlignment.Top
+		shareBox.LayoutOrder = 5
+		shareBox.Size = UDim2.new(1, 0, 0, 46)
+		shareBox.ZIndex = 6
+		shareBox.Parent = saveCard
+		role(shareBox, "field")
+		local shareCorner = Instance.new("UICorner")
+		shareCorner.CornerRadius = UDim.new(0, 8)
+		shareCorner.Parent = shareBox
+		local sharePad = Instance.new("UIPadding")
+		sharePad.PaddingTop = UDim.new(0, 6)
+		sharePad.PaddingBottom = UDim.new(0, 6)
+		sharePad.PaddingLeft = UDim.new(0, 8)
+		sharePad.PaddingRight = UDim.new(0, 8)
+		sharePad.Parent = shareBox
+		actionButton(saveCard, "Import Config", 6, true, function()
+			local value = shareBox.Text:match("^%s*(.-)%s*$") or ""
+			if value == "" then
+				shareSay("Paste a code from Copy My Config first", true)
+				return
+			end
+			if value:sub(1, #shareTag) ~= shareTag then
+				shareSay(value:match("^ZINOOS%-") and "That code is for a different game" or "That isn't a Zinoos config code", true)
+				return
+			end
+			local raw = value:sub(#shareTag + 1)
+			local ok, data = pcall(shareHttp.JSONDecode, shareHttp, raw)
+			if not ok or type(data) ~= "table" or #raw > 200000 then
+				shareSay("That code is broken. Copy it again", true)
+				return
+			end
+			if typeof(writefile) ~= "function" or not pcall(writefile, CONFIG_PATH, raw) then
+				shareSay("Your executor can't save files", true)
+				return
+			end
+			shareBox.Text = ""
+			shareSay("Imported. Reloading the hub with the new settings")
+			task.delay(1, function()
+				pcall(writefile, CONFIG_PATH, raw)
+				local loader = game:HttpGet("https://raw.githubusercontent.com/yszvzms6st-pixel/ZinoosHub/main/ZinoosHub.luau")
+				local run = loadstring(loader)
+				if run then
+					run()
+				end
+			end)
+		end)
+	end
 
 	windowScale.Scale = 0.9
 	sideWrap.GroupTransparency = 1

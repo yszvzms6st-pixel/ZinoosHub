@@ -5629,7 +5629,8 @@ local function installHub()
 
 	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
 	local huntTab = Window:Tab({ Title = "Hunting", Icon = "crosshair" })
-	local adminTab = Window:Tab({ Title = "Admin Abuse", Icon = "zap" })
+	local eventTab = Window:Tab({ Title = "Events", Icon = "party-popper" })
+	local passTab = Window:Tab({ Title = "Christmas Pass", Icon = "gift" })
 	local petTab = Window:Tab({ Title = "Pets", Icon = "paw-print" })
 	local shopTab = Window:Tab({ Title = "Shop", Icon = "store" })
 	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
@@ -5730,42 +5731,18 @@ local function installHub()
 	do
 		local huntBox = section(huntTab, "Hunting", "crosshair")
 		toggle(huntBox, "Auto Hunt", "autoHunt", "Walks onto the shooting line and shoots the most valuable animal in your range, using all the zoom you've got")
-		toggle(huntBox, "Auto Lucky Snipe", "luckySnipe", "Uses your Lucky Snipes for you, but only on the most valuable animal it has seen in the last 10 minutes (a Lucky Snipe = guaranteed Rainbow, Ruby or Gold and a big size). Keeps the switch off for everything else so none get wasted. Never buys any")
+		toggle(huntBox, "Auto Lucky Snipe", "luckySnipe", "Uses your Lucky Snipes for you, but only on the most valuable animal it has seen in your last 10 minutes of hunting (a Lucky Snipe = guaranteed Rainbow, Ruby or Gold and a big size). Keeps the switch off for everything else so none get wasted. Never buys any")
 		toggle(huntBox, "Show Shot Animation", "shotAnimation", "Plays the game's kill animation on every catch, like shooting by hand. Off = no animation and quicker catches")
 		toggle(huntBox, "Hunt During Weather", "huntWeather", "Hunts nonstop while a weather is on (Golden Sun = half of all catches at least Gold) instead of training")
-		toggle(huntBox, "Snow Globe", "snowGlobe", "Plays the Snow Globe for you: shoots the yetis, steps off the red charge path, and shoots the boss. Hunting waits until you're back")
-		toggle(huntBox, "Frost Event", "frostEvent", "Shoots frost moths in a blizzard for shards, then freezes your best animal at the Frost Machine. Frost pays more than Rainbow. A roll costs 1,000 shards and it uses the biggest roll you can pay for")
-		toggle(huntBox, "Complete Index", "completeIndex", "Catches each animal your Index is missing once when it's in range. A full stage gives a permanent trail boost")
-		toggle(huntBox, "Auto Claim Trails", "autoTrails", "Claims the trail of every Index stage you complete (+2% to +22% cash or scope each, they all stack)")
-		toggle(huntBox, "Auto Equip Best Trail", "bestTrail", "Always wears your best trail from the Index (biggest boost, cash first on a tie)")
 		toggle(huntBox, "Skip Continue Screens", "skipPopups", "Presses on for you on \"CLICK TO CONTINUE\" after a hatch and the \"AWESOME!\" reward card (you still get a second to see them)")
 		toggle(huntBox, "Auto Tutorial", "autoTutorial", "New account? Does the game's tutorial for you (hunt, place, dummy, train, gun)")
 		huntInfo = info(huntBox, "Status", "Starting")
-		indexInfo = info(huntBox, "Index", "Loading")
 
-		local passBox = section(huntTab, "Christmas Pass", "gift")
-		toggle(passBox, "Auto Christmas Pass", "autoQuests", "Hunts the animals your pass quests ask for first, then claims every finished quest and every free tier (Premium tiers too if you own it)")
-		toggle(passBox, "Train For Pass Quests", "passTrain", "When a quest says to train, goes to your dummy until it's done, then back to hunting. Only if there's time before it resets")
-		toggle(passBox, "Spend Candy Canes", "passShop", "Buys from the pass shop with the Candy Canes you earn. Never spends Robux")
-		choice(passBox, "Spend Canes On", "Best: Pass XP every day (one more tier), then a Mystery Egg, then Aurora Eggs. Turn on Auto Hatch Eggs to open them", PASS_OPTIONS, function()
-			return STATE.passBuy
-		end, function(option)
-			STATE.passBuy = option
-		end)
-		questInfo = info(passBox, "Your Pass", "Loading")
-
-		local gunBox = section(huntTab, "Gun Game", "swords")
-		toggle(gunBox, "Auto Gun Game", "gunGame", "Every half hour the Christmas Portal opens. Goes in, shoots the waves, dodges and unlocks the next guns, for Candy Canes. Goes back to hunting after. Never buys the Robux respawn")
-		choice(gunBox, "Gun Game Goal", "Highest Wave: plays it safe to last as long as it can, for the daily best-wave board. Shoots whatever is rushing you first, keeps its distance, runs from crowds early and always uses your best gun. Candy Canes: goes for kills and holds your newest gun until every gun is unlocked", GUN_GOAL_OPTIONS, function()
-			return STATE.gunGameGoal
-		end, function(option)
-			STATE.gunGameGoal = option
-		end)
-		gunGameInfo = info(gunBox, "Christmas Portal", "Loading")
-
-		local mineBox = section(huntTab, "Gold Mine", "pickaxe")
-		toggle(mineBox, "Auto Gold Mine", "goldMine", "Every half hour (:00 and :30) a rift opens on the shooting line. Shoots it, feeds the campfire with goblin coal, lights the flamethrower, melts the gate, then melts ice shards and pulls the candy press for Candy Canes (600 a pull) the whole visit. Slides home without losing any of the sack and goes back in at the next rift. With the Gun Game on Highest Wave it comes out in time for the portal")
-		goldMineInfo = info(mineBox, "Goblin Mine", "Loading")
+		local indexBox = section(huntTab, "Index & Trails", "book-open")
+		toggle(indexBox, "Complete Index", "completeIndex", "Catches each animal your Index is missing once when it's in range. A full stage gives a permanent trail boost")
+		toggle(indexBox, "Auto Claim Trails", "autoTrails", "Claims the trail of every Index stage you complete (+2% to +22% cash or scope each, they all stack)")
+		toggle(indexBox, "Auto Equip Best Trail", "bestTrail", "Always wears your best trail from the Index (biggest boost, cash first on a tie)")
+		indexInfo = info(indexBox, "Index", "Loading")
 
 		local boardBox = section(huntTab, "Leaderboard Mode", "trophy")
 		choice(boardBox, "Leaderboard Mode", "Balanced: hunt and train in turns (best for the Money board). Range: train nonstop, dummies first. Animals Caught: hunt nonstop. Luck: hunt nonstop, shoot the rarest animal, guns first", BOARD_OPTIONS, function()
@@ -5792,9 +5769,42 @@ local function installHub()
 	end
 
 	do
-		local adminBox = section(adminTab, "Admin Abuse", "zap")
+		-- Events: every timed or special mode in one place.
+		local mineBox = section(eventTab, "Gold Mine", "pickaxe")
+		toggle(mineBox, "Auto Gold Mine", "goldMine", "Every half hour (:00 and :30) a rift opens on the shooting line. Shoots it, feeds the campfire with goblin coal, lights the flamethrower, melts the gate, then melts ice shards and pulls the candy press for Candy Canes (600 a pull) the whole visit. Slides home without losing any of the sack and goes back in at the next rift. With the Gun Game on Highest Wave it comes out in time for the portal")
+		goldMineInfo = info(mineBox, "Goblin Mine", "Loading")
+
+		local gunBox = section(eventTab, "Gun Game", "swords")
+		toggle(gunBox, "Auto Gun Game", "gunGame", "Every half hour the Christmas Portal opens. Goes in, shoots the waves, dodges and unlocks the next guns, for Candy Canes. Goes back to hunting after. Never buys the Robux respawn")
+		choice(gunBox, "Gun Game Goal", "Highest Wave: plays it safe to last as long as it can, for the daily best-wave board. Shoots whatever is rushing you first, keeps its distance, runs from crowds early and always uses your best gun. Candy Canes: goes for kills and holds your newest gun until every gun is unlocked", GUN_GOAL_OPTIONS, function()
+			return STATE.gunGameGoal
+		end, function(option)
+			STATE.gunGameGoal = option
+		end)
+		gunGameInfo = info(gunBox, "Christmas Portal", "Loading")
+
+		local globeBox = section(eventTab, "Snow Globe", "snowflake")
+		toggle(globeBox, "Auto Snow Globe", "snowGlobe", "Plays the Snow Globe for you: shoots the yetis, steps off the red charge path, and shoots the boss. Hunting waits until you're back")
+
+		local frostBox = section(eventTab, "Frost Event", "wind")
+		toggle(frostBox, "Auto Frost Event", "frostEvent", "Shoots frost moths in a blizzard for shards, then freezes your best animal at the Frost Machine. Frost pays more than Rainbow. A roll costs 1,000 shards and it uses the biggest roll you can pay for")
+
+		local adminBox = section(eventTab, "Admin Abuse", "zap")
 		toggle(adminBox, "Play Admin Abuse", "adminAbuse", "While an admin boost is up, it hunts for luck, money, mystery, rare spawns, size and mutation, and trains when the only boost is training. Auto Hunt and Auto Train still have to be on")
 		adminInfo = info(adminBox, "Live boosts", "Nothing up right now")
+	end
+
+	do
+		local passBox = section(passTab, "Christmas Pass", "gift")
+		toggle(passBox, "Auto Christmas Pass", "autoQuests", "Hunts the animals your pass quests ask for first, then claims every finished quest and every free tier (Premium tiers too if you own it)")
+		toggle(passBox, "Train For Pass Quests", "passTrain", "When a quest says to train, goes to your dummy until it's done, then back to hunting. Only if there's time before it resets")
+		toggle(passBox, "Spend Candy Canes", "passShop", "Buys from the pass shop with the Candy Canes you earn. Never spends Robux")
+		choice(passBox, "Spend Canes On", "Best: Pass XP every day (one more tier), then a Mystery Egg, then Aurora Eggs. Turn on Auto Hatch Eggs to open them", PASS_OPTIONS, function()
+			return STATE.passBuy
+		end, function(option)
+			STATE.passBuy = option
+		end)
+		questInfo = info(passBox, "Your Pass", "Loading")
 	end
 
 	local petInfo
@@ -5956,11 +5966,67 @@ local function installHub()
 		toggle(lookBox, "Hub Notifications", "notifications")
 
 		local configBox = section(settingsTab, "Config", "save")
-		info(configBox, "Saving", "Changes save automatically for this Roblox account.")
+		info(configBox, "Saving", "Changes save automatically for this Roblox account. To use the same settings on another account, copy your config and import it there.")
 		button(configBox, "Save Now", nil, "save", function()
 			saveConfig()
 			notify("Saved", "Settings saved for " .. LocalPlayer.DisplayName)
 		end)
+		do
+			-- Share your settings with another account: copy a code here, paste it there.
+			local shareTag = "ZINOOS-SnipeForAnimals:"
+			local function shareSay(title, text)
+				notify(title, text)
+			end
+			button(configBox, "Copy My Config", "Copies a code with all your settings. On your other account, paste it into Import Config", "copy", function()
+				saveConfig()
+				local ok, raw = pcall(readfile, CONFIG_PATH)
+				if not ok or type(raw) ~= "string" or raw == "" then
+					shareSay("Copy My Config", "Couldn't read your settings on this executor")
+					return
+				end
+				if typeof(setclipboard) == "function" and pcall(setclipboard, shareTag .. raw) then
+					shareSay("Config copied", "Paste it into Import Config on your other account")
+				else
+					shareSay("Copy My Config", "Your executor can't copy to the clipboard")
+				end
+			end)
+			pcall(function()
+				configBox:Input({
+					Title = "Import Config",
+					Desc = "Paste a code from Copy My Config and press Enter. Your settings change to it and the hub reloads",
+					Placeholder = "Paste a config code here",
+					Callback = function(value)
+						value = type(value) == "string" and value:match("^%s*(.-)%s*$") or ""
+						if value == "" then
+							return
+						end
+						if value:sub(1, #shareTag) ~= shareTag then
+							shareSay("Import Config", value:match("^ZINOOS%-") and "That code is for a different game" or "That isn't a Zinoos config code")
+							return
+						end
+						local raw = value:sub(#shareTag + 1)
+						local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+						if not ok or type(data) ~= "table" or #raw > 200000 then
+							shareSay("Import Config", "That code is broken. Copy it again")
+							return
+						end
+						if typeof(writefile) ~= "function" or not pcall(writefile, CONFIG_PATH, raw) then
+							shareSay("Import Config", "Your executor can't save files")
+							return
+						end
+						shareSay("Config imported", "Reloading the hub with the new settings")
+						task.delay(1, function()
+							pcall(writefile, CONFIG_PATH, raw)
+							local loader = game:HttpGet("https://raw.githubusercontent.com/yszvzms6st-pixel/ZinoosHub/main/ZinoosHub.luau")
+							local run = loadstring(loader)
+							if run then
+								run()
+							end
+						end)
+					end,
+				})
+			end)
+		end
 
 		local communityBox = section(settingsTab, "Community", "message-circle")
 		button(communityBox, "Copy Discord Invite", "discord.gg/94pC3T6NZG", "copy", function()
@@ -6159,7 +6225,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.11.2"
+STATE.version = "1.12.0"
 
 if running() then
 	elevate()
