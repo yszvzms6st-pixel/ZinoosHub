@@ -64,6 +64,7 @@ local STATE = {
 	autoStars = true,
 	autoRaid = true,
 	raidBoss = "Rotate",
+	krampusRaids = "Rotate",
 	raidDiff = "Auto",
 	autoRush = true,
 	autoElemRush = true,
@@ -251,6 +252,7 @@ local CHOICES = {
 	AuctionMax = { key = "auctionMax", options = { "Auto", "50K", "100K", "250K", "500K", "1M", "2.5M", "5M" } },
 	JunkGrade = { key = "junkGrade", options = { "Off", "Below B", "Below A", "Below S" } },
 	RaidBoss = { key = "raidBoss", options = { "Arsenal Horror", "Siege Golem", "Twin Devils", "Rotate" } },
+	KrampusRaids = { key = "krampusRaids", options = { "Off", "Daily Quest", "Rotate", "Always" } },
 	RaidDiff = { key = "raidDiff", options = { "Auto", "Normal", "Nightmare", "Abyss" } },
 	ToggleKey = { key = "toggleKey", options = KEY_OPTIONS },
 	TargetMode = { key = "targetMode", options = { "Off", "Lowest HP", "Boss First" } },
@@ -2733,12 +2735,27 @@ local function tryRaid(d)
 		local power = STATE.runTeamPower and STATE.runTeamPower(d) or teamPowerNow(d)
 		boss = raidBossFor(diffIndex, power) or boss
 	end
+	-- Christmas Krampus raid: started solo with "soloWinter".
+	local okWinter, winter = pcall(function()
+		return STATE.krampusPick and STATE.krampusPick(d) == true
+	end)
+	winter = okWinter and winter == true
+	if winter then
+		boss = "krampus"
+	end
 	closeStoryResults()
 	pcall(STATE.prepareRunTeam)
-	local reply = invoke("Raid", "create", diffIndex, boss)
+	local reply = invoke("Raid", winter and "soloWinter" or "create", diffIndex, boss)
 	if type(reply) ~= "table" or not reply.ok then
 		if handleBusyRefusal(reply) then
 			return true
+		end
+		if winter and STATE.pixelmas then
+			-- Krampus refused: go back to normal raids for 10 min.
+			STATE.pixelmas.krampusBlockUntil = os.clock() + 600
+			noteActivity("Krampus raid refused: " .. replyText(reply))
+			modes.raidPauseUntil = os.clock() + 2
+			return false
 		end
 		-- "The next raid can start in 2s" is a short cooldown, not a reason to
 		-- stop raiding for 5 minutes.
@@ -7067,6 +7084,11 @@ local function installHub()
 		end, function(option)
 			STATE.raidDiff = option
 		end)
+		choice(raidBox, "Krampus Raids (Christmas)", "Always wins the daily Krampus quest first. Rotate: every 4th raid. Each win also pays Frost Shards", { "Off", "Daily Quest", "Rotate", "Always" }, function()
+			return STATE.krampusRaids
+		end, function(option)
+			STATE.krampusRaids = option
+		end)
 
 		local rushBox = section(battleTab, "Boss Rush", "flame")
 		toggle(rushBox, "Auto Boss Rush", "autoRush", "Runs it every hour once your team is strong enough")
@@ -8871,6 +8893,41 @@ do
 			px.text = string.format("Christmas quests: %d/%d claimed today · %s Frost Shards%s", done, total, shortNumber(shards), tokenText)
 		end
 	end
+	-- Krampus raids: the daily quest win first, then every 4th raid on Rotate.
+	function STATE.krampusPick(d)
+		local mode = STATE.krampusRaids or "Off"
+		if mode == "Off" or not Raid or not (Raid.Bosses and Raid.Bosses.krampus) then
+			return false
+		end
+		local okOn, on = pcall(function()
+			return Raid.KrampusEnabled:Get()
+		end)
+		if not okOn or on ~= true or os.clock() < (px.krampusBlockUntil or 0) then
+			return false
+		end
+		local P = pixelmasModule()
+		local now = workspace:GetServerTimeNow()
+		if P and tonumber(P.EndAt) and now >= P.EndAt then
+			return false
+		end
+		if mode == "Always" then
+			return true
+		end
+		if P and type(P.Rows) == "function" then
+			local okRows, rows = pcall(P.Rows, d.quest, d.pixelmas, math.floor(now / (tonumber(P.SecondsPerDay) or 86400)))
+			for _, row in ipairs(okRows and type(rows) == "table" and rows or {}) do
+				if row.stat == "krampus" and not row.claimed and (tonumber(row.progress) or 0) < (tonumber(row.goal) or 1) then
+					return true
+				end
+			end
+		end
+		if mode == "Rotate" then
+			px.krampusTurn = (px.krampusTurn or 0) + 1
+			return px.krampusTurn % 4 == 0
+		end
+		return false
+	end
+
 	function px.line()
 		if STATE.autoPixelmas ~= true then
 			return "Christmas quests: off"
@@ -8878,7 +8935,7 @@ do
 		return px.text ~= "" and px.text or "Christmas quests: checking..."
 	end
 end
-STATE.version = "1.24.1"
+STATE.version = "1.25.0"
 
 if running() then
 	elevate()
