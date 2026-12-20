@@ -43,6 +43,8 @@ end
 local STATE = {
 	_gen = token,
 	autoRestock = true,
+	autoVehicles = true,
+	autoDecor = true,
 	autoUpgrade = true,
 	autoMarketing = true,
 	keepCash = "Auto",
@@ -110,6 +112,8 @@ local CONFIG_PATH = "Rayfield/Configurations/ZinoosHub/BuildABank_" .. tostring(
 
 local FLAG_KEYS = {
 	AutoRestock = "autoRestock",
+	AutoVehicles = "autoVehicles",
+	AutoDecor = "autoDecor",
 	AutoUpgrade = "autoUpgrade",
 	AutoMarketing = "autoMarketing",
 	SmartStaff = "smartStaff",
@@ -446,19 +450,73 @@ local function productsFor(stationId)
 	return ok and type(list) == "table" and list or {}
 end
 
--- The product that earns the most per sale among the ones you can sell and carry.
-local function pickProduct(stationId)
-	local tier = bestTier()
-	local best, bestProfit, anyCarry = nil, -math.huge, false
+local function marginOf(product)
+	local supply = Config and Config.Supplies and Config.Supplies[product]
+	if type(supply) ~= "table" then
+		return -math.huge
+	end
+	return (tonumber(supply.sell) or 0) - (tonumber(supply.buy) or 0)
+end
+
+-- Best product this tier can buy. carryOnly skips anything no owned vehicle can bring.
+local function bestForTier(stationId, tier, carryOnly)
+	local best, bestProfit = nil, -math.huge
 	for _, product in ipairs(productsFor(stationId)) do
 		local supply = Config.Supplies and Config.Supplies[product]
-		if type(supply) == "table" then
-			local carry = canCarry(product)
-			anyCarry = anyCarry or carry
-			local profit = (tonumber(supply.sell) or 0) - (tonumber(supply.buy) or 0)
-			if carry and (tonumber(supply.minTier) or 1) <= tier and profit > bestProfit then
-				best, bestProfit = product, profit
+		if type(supply) == "table" and (tonumber(supply.minTier) or 1) <= tier then
+			if not carryOnly or canCarry(product) then
+				local profit = marginOf(product)
+				if profit > bestProfit then
+					best, bestProfit = product, profit
+				end
 			end
+		end
+	end
+	return best
+end
+
+-- Share of each product from the customer mix. A richer tier that wants the
+-- same product adds its weight onto that product.
+local function productMix(stationId, carryOnly)
+	local appeal = tonumber(attr("Appeal")) or 0
+	local weights = nil
+	if Config and type(Config.TierWeights) == "function" then
+		local ok, result = pcall(Config.TierWeights, appeal)
+		if ok and type(result) == "table" then
+			weights = result
+		end
+	end
+	local shares = {}
+	local order = {}
+	local tiers = weights and #weights or bestTier()
+	for tier = 1, tiers do
+		local weight = weights and (tonumber(weights[tier]) or 0) or (tier == bestTier() and 1 or 0)
+		if weight > 0 then
+			local product = bestForTier(stationId, tier, carryOnly)
+			if product then
+				if not shares[product] then
+					shares[product] = 0
+					table.insert(order, product)
+				end
+				shares[product] += weight
+			end
+		end
+	end
+	return order, shares
+end
+
+-- Kept for the desk check: the single product with the biggest share.
+local function pickProduct(stationId)
+	local order, shares = productMix(stationId, true)
+	local best, bestShare, anyCarry = nil, -1, false
+	for _, product in ipairs(productsFor(stationId)) do
+		if canCarry(product) then
+			anyCarry = true
+		end
+	end
+	for _, product in ipairs(order) do
+		if (shares[product] or 0) > bestShare then
+			best, bestShare = product, shares[product]
 		end
 	end
 	return best, anyCarry
@@ -487,7 +545,8 @@ local function supplyPlan()
 		local group = groups[key]
 		if not group then
 			local product, anyCarry = pickProduct(st.id)
-			group = { key = key, name = st.name, stationId = st.id, cap = 0, stock = 0, desks = 0, empty = 0, product = product, anyCarry = anyCarry, products = productsFor(st.id) }
+			local mix, shares = productMix(st.id, true)
+			group = { key = key, name = st.name, stationId = st.id, cap = 0, stock = 0, desks = 0, empty = 0, product = product, mix = mix, shares = shares, anyCarry = anyCarry, products = productsFor(st.id) }
 			groups[key] = group
 		end
 		group.cap += st.cap
@@ -516,33 +575,37 @@ local function stepRestock(force)
 	for key, group in pairs(supplyPlan()) do
 		if not group.product then
 			if group.empty > 0 then
-				table.insert(notes, group.name .. ": " .. (group.anyCarry and "no product your customers buy yet" or "needs a vehicle with more security stars (Garage)"))
+				table.insert(notes, group.name .. ": " .. (group.anyCarry and "no product your customers buy yet" or "needs a vehicle that can carry it (Garage)"))
 			end
 		else
-			-- Order once what you hold (desks, vault, dock and on the way) drops
-			-- below 60% of what the desks fit, enough to fill them and a bit
-			-- more. The vault is shared by every product, so never overstock.
-			local target = group.cap * 1.5
-			local recent = os.clock() - (restock.lastOrder[key] or -1e9) < 240
-			if group.have < group.cap * 0.6 and not recent then
-				local supply = Config.Supplies[group.product]
-				local price = tonumber(supply.buy) or 0
-				local qty = math.clamp(math.floor(target - group.have), 5, math.min(100, tonumber(Config.ORDER_MAX) or 100))
-				local afford = price > 0 and math.floor(spendable() / price) or qty
-				qty = math.min(qty, afford)
-				if qty >= 5 then
-					local ok, err = invoke("OrderTruck", group.product, qty)
-					if ok then
-						restock.lastOrder[key] = os.clock()
-						ordered += 1
-						stats.orders += 1
-						stats.spent += qty * price
-						noteActivity("Ordered " .. qty .. " " .. tostring(supply.name or group.product) .. " for " .. group.name .. " ($" .. shortNumber(qty * price) .. ")")
-					elseif type(err) == "string" then
-						table.insert(notes, group.name .. ": " .. err)
+			-- Each product the customer mix wants is ordered on its own, up to
+			-- its share of the desks. A cooldown is per product, so one order
+			-- does not block the others.
+			for _, product in ipairs(group.mix or { group.product }) do
+				local share = group.shares and group.shares[product] or 1
+				local target = group.cap * 1.5 * share
+				local have = held(inventory(), { product })
+				local recent = os.clock() - (restock.lastOrder[product] or -1e9) < 240
+				if share >= 0.02 and have < target * 0.6 and not recent then
+					local supply = Config.Supplies[product]
+					local price = tonumber(supply and supply.buy) or 0
+					local qty = math.clamp(math.floor(target - have), 5, math.min(100, tonumber(Config.ORDER_MAX) or 100))
+					local afford = price > 0 and math.floor(spendable() / price) or qty
+					qty = math.min(qty, afford)
+					if qty >= 5 then
+						local ok, err = invoke("OrderTruck", product, qty)
+						if ok then
+							restock.lastOrder[product] = os.clock()
+							ordered += 1
+							stats.orders += 1
+							stats.spent += qty * price
+							noteActivity("Ordered " .. qty .. " " .. tostring(supply and supply.name or product) .. " for " .. group.name .. " ($" .. shortNumber(qty * price) .. ")")
+						elseif type(err) == "string" then
+							table.insert(notes, group.name .. ": " .. err)
+						end
+					elseif price > 0 and afford < 5 then
+						table.insert(notes, group.name .. ": waiting for cash")
 					end
-				else
-					table.insert(notes, group.name .. ": waiting for cash")
 				end
 			end
 		end
@@ -552,6 +615,315 @@ local function stepRestock(force)
 end
 STATE.restockNow = function()
 	return stepRestock(true)
+end
+
+-- Vehicles: buy the cheapest truck that can carry a product the customer mix
+-- wants and nothing owned can bring. Then give it a driver.
+local vehiclesJob = { nextTry = 0 }
+
+local function fleetVehicles()
+	local list = {}
+	if Fleet and type(Fleet.Vehicles) == "table" then
+		for id, def in pairs(Fleet.Vehicles) do
+			if type(def) == "table" and type(def.cost) == "number" and def.cost > 0 then
+				table.insert(list, { id = id, cost = def.cost })
+			end
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.cost < b.cost
+	end)
+	return list
+end
+
+local function wantedUncarried()
+	local wanted = {}
+	for _, st in ipairs(stations()) do
+		local order = productMix(st.id, false)
+		for _, product in ipairs(order) do
+			if not canCarry(product) then
+				wanted[product] = true
+			end
+		end
+	end
+	return wanted
+end
+
+local function assignIdleDriver(vehicleId)
+	local kinds = STATE.staffByKind()
+	local drivers = kinds.delivery_driver
+	if not drivers then
+		return false
+	end
+	-- A driver already on a van stays there. Bring one back from leave for the new vehicle.
+	local driver = drivers.leave[1]
+	if driver then
+		if STATE.setLeave("delivery_driver", driver, false) then
+			task.wait(0.4)
+		else
+			driver = nil
+		end
+	end
+	if not driver then
+		driver = drivers.idle[1] or drivers.busy[1]
+	end
+	if not driver then
+		return false
+	end
+	local ok = invoke("AssignDriverVehicle", driver:GetAttribute("StaffId"), vehicleId)
+	return ok == true
+end
+
+function STATE.stepVehicles(force)
+	if not force and (STATE.autoVehicles ~= true or os.clock() < vehiclesJob.nextTry) then
+		return 0
+	end
+	vehiclesJob.nextTry = os.clock() + 25
+	local assigned = {}
+	for _, id in ipairs(commaList(attr("DriverVehicle"))) do
+		assigned[id] = true
+	end
+	for _, id in ipairs(ownedVehicles()) do
+		if not assigned[id] then
+			assignIdleDriver(id)
+		end
+	end
+	local wanted = wantedUncarried()
+	local need = false
+	for _ in pairs(wanted) do
+		need = true
+		break
+	end
+	if not need then
+		return 0
+	end
+	local owned = {}
+	for _, id in ipairs(ownedVehicles()) do
+		owned[id] = true
+	end
+	local budget = spendable() * 0.25
+	for _, vehicle in ipairs(fleetVehicles()) do
+		if not owned[vehicle.id] and vehicle.cost <= budget then
+			local carries = false
+			for product in pairs(wanted) do
+				local ok, yes = pcall(Fleet.canCarry, vehicle.id, product)
+				if ok and yes then
+					carries = true
+					break
+				end
+			end
+			if carries then
+				local ok, err = invoke("BuyVehicle", vehicle.id)
+				if ok then
+					noteActivity("Bought a " .. vehicle.id .. " ($" .. shortNumber(vehicle.cost) .. ")")
+					task.wait(0.5)
+					assignIdleDriver(vehicle.id)
+					return 1
+				elseif type(err) == "string" then
+					noteActivity("Vehicle: " .. err)
+				end
+				return 0
+			end
+		end
+	end
+	return 0
+end
+
+-- Decorations: raise appeal with the best appeal per dollar, inside the bank,
+-- off the customer path, and never more than half of spendable cash.
+local decorJob = { nextTry = 0 }
+
+local function itemLocked(id, item)
+	local level = tonumber(attr("Level")) or 1
+	if (tonumber(item.level) or 1) > level then
+		return true
+	end
+	if item.pass or item.pack then
+		local Shop = gameModule(Shared, "Shop")
+		if Shop and type(Shop.ownsItem) == "function" then
+			local ok, owns = pcall(Shop.ownsItem, LocalPlayer, item)
+			if not ok or owns ~= true then
+				return true
+			end
+		else
+			return true
+		end
+	end
+	return false
+end
+
+local function decorCandidates()
+	local list = {}
+	if not Config or type(Config.Items) ~= "table" then
+		return list
+	end
+	local ownedGroup = {}
+	local items = plotFolder("Items")
+	for _, model in ipairs(items and items:GetChildren() or {}) do
+		local id = model:GetAttribute("ItemId")
+		local def = id and Config.Items[id]
+		if type(def) == "table" then
+			local group = def.decayAs or id
+			ownedGroup[group] = (ownedGroup[group] or 0) + 1
+		end
+	end
+	for id, item in pairs(Config.Items) do
+		if type(item) == "table" and item.layer == "object" and (tonumber(item.appeal) or 0) > 0 then
+			local cost = type(Config.ItemCost) == "function" and tonumber(Config.ItemCost(id)) or tonumber(item.cost)
+			if cost and cost > 0 and not itemLocked(id, item) then
+				local group = item.decayAs or id
+				local appeal = (tonumber(item.appeal) or 0) * (0.85 ^ (ownedGroup[group] or 0))
+				table.insert(list, { id = id, cost = cost, appeal = appeal, score = appeal / cost })
+			end
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.score > b.score
+	end)
+	return list
+end
+
+local function frontWallGz(plot)
+	local base = plot and plot:FindFirstChild("Base")
+	local items = plot and plot:FindFirstChild("Items")
+	if not base or not items or not Config then
+		return 17
+	end
+	local origin = base.Position - base.Size / 2
+	local front = math.huge
+	for _, model in ipairs(items:GetChildren()) do
+		local id = model:GetAttribute("ItemId")
+		local def = id and Config.Items[id]
+		if type(def) == "table" and def.layer == "edge" then
+			local gz = math.floor((model:GetPivot().Position.Z - origin.Z) / 4)
+			if gz < front then
+				front = gz
+			end
+		end
+	end
+	return front < math.huge and front or 17
+end
+
+local function blockedCells(plot)
+	local blocked = {}
+	local base = plot:FindFirstChild("Base")
+	local items = plot:FindFirstChild("Items")
+	if not base or not items or not Config then
+		return blocked
+	end
+	local origin = base.Position - base.Size / 2
+	local function mark(gx, gz, radius)
+		for dx = -radius, radius do
+			for dz = -radius, radius do
+				blocked[(gx + dx) .. "," .. (gz + dz)] = true
+			end
+		end
+	end
+	for _, model in ipairs(items:GetChildren()) do
+		local id = model:GetAttribute("ItemId")
+		local def = id and Config.Items[id]
+		if type(def) == "table" and def.layer ~= "object" and def.layer ~= "floor" and def.layer ~= "roof" and def.layer ~= "ceiling" then
+			local p = model:GetPivot().Position
+			mark(math.floor((p.X - origin.X) / 4), math.floor((p.Z - origin.Z) / 4), 2)
+		end
+	end
+	local npcs = plot:FindFirstChild("NPCs")
+	for _, npc in ipairs(npcs and npcs:GetChildren() or {}) do
+		if npc.Name == "Customer" then
+			local root = npc:FindFirstChild("HumanoidRootPart")
+			if root then
+				local p = root.Position
+				mark(math.floor((p.X - origin.X) / 4), math.floor((p.Z - origin.Z) / 4), 1)
+			end
+		end
+	end
+	return blocked
+end
+
+function STATE.stepDecor(force)
+	if not force and (STATE.autoDecor ~= true or os.clock() < decorJob.nextTry) then
+		return 0
+	end
+	decorJob.nextTry = os.clock() + 8
+	local appeal = tonumber(attr("Appeal")) or 0
+	if appeal >= 2000 then
+		return 0
+	end
+	local plot = myPlot()
+	local items = plot and plot:FindFirstChild("Items")
+	local Grid = gameModule(Shared, "Grid")
+	if not plot or not items or not Grid then
+		return 0
+	end
+	local budget = spendable() * 0.5
+	local blocked = blockedCells(plot)
+	local base = plot:FindFirstChild("Base")
+	local origin = base and (base.Position - base.Size / 2)
+	local minGx, maxGx, minGz, maxGz = math.huge, -math.huge, math.huge, -math.huge
+	for _, model in ipairs(items:GetChildren()) do
+		local id = model:GetAttribute("ItemId")
+		local def = id and Config.Items[id]
+		if origin and type(def) == "table" and def.layer == "edge" then
+			local p = model:GetPivot().Position
+			local gx = math.floor((p.X - origin.X) / 4)
+			local gz = math.floor((p.Z - origin.Z) / 4)
+			if gx < minGx then minGx = gx end
+			if gx > maxGx then maxGx = gx end
+			if gz < minGz then minGz = gz end
+			if gz > maxGz then maxGz = gz end
+		end
+	end
+	if minGx == math.huge then
+		return 0
+	end
+	local cells = {}
+	for gx = minGx + 2, maxGx - 2 do
+		for gz = minGz + 2, maxGz - 2 do
+			table.insert(cells, { gx = gx, gz = gz })
+		end
+	end
+	local function decorCount()
+		local n = 0
+		for _, model in ipairs(items:GetChildren()) do
+			local id = model:GetAttribute("ItemId")
+			local def = id and Config.Items[id]
+			if type(def) == "table" and def.layer == "object" and (tonumber(def.appeal) or 0) > 0 then
+				n += 1
+			end
+		end
+		return n
+	end
+	local checked = 0
+	for _, choice in ipairs(decorCandidates()) do
+		if choice.appeal >= 1 and choice.cost <= budget and choice.cost <= spendable() then
+			for _, cell in ipairs(cells) do
+				if not blocked[cell.gx .. "," .. cell.gz] then
+					checked += 1
+					if checked % 25 == 0 then
+						task.wait()
+					end
+					if checked > 80 then
+						return 0
+					end
+					local okFree, free = pcall(Grid.isFree, items, choice.id, cell.gx, cell.gz, 0, nil, 0, nil)
+					if okFree and free then
+						local target = nil
+						pcall(function()
+							target = Grid.buildTarget(items, choice.id, cell.gx, cell.gz, 0, 0)
+						end)
+						local before = decorCount()
+						invoke("PlaceItem", attr("BuildSeat"), choice.id, cell.gx, cell.gz, 0, nil, 0, nil, target)
+						task.wait(0.2)
+						if decorCount() > before then
+							noteActivity("Placed " .. choice.id .. " for appeal")
+							return 1
+						end
+					end
+				end
+			end
+		end
+	end
+	return 0
 end
 
 -- Upgrades ---------------------------------------------------------------------
@@ -753,6 +1125,7 @@ local function setLeave(kind, npc, leave)
 	staffing.lastText = tostring(err or "Refused")
 	return false
 end
+STATE.setLeave = setLeave
 
 local function rank(npc)
 	return (tonumber(npc:GetAttribute("StaffLevel")) or 0) * 1e6 + (tonumber(npc:GetAttribute("Jobs")) or 0)
@@ -2322,7 +2695,9 @@ local function installHub()
 	local supplyInfo, upgradeInfo, marketInfo
 	do
 		local supplyBox = section(bankTab, "Supplies", "package")
-		toggle(supplyBox, "Auto Restock", "autoRestock", "Orders stock for every kind of desk before it runs out: the product that earns the most that your customers buy and your vehicles can carry. A Delivery Driver brings it in")
+		toggle(supplyBox, "Auto Restock", "autoRestock", "Orders stock for every kind of desk before it runs out, split across the products each customer tier buys, as long as a vehicle can carry them. A Delivery Driver brings it in")
+		toggle(supplyBox, "Auto Vehicles", "autoVehicles", "Buys the cheapest vehicle that can carry a product your customers want and nothing you own can bring, up to a quarter of the cash the hub is allowed to spend, then gives it a driver")
+		toggle(supplyBox, "Auto Decorate", "autoDecor", "Places decorations inside the bank, off the path customers walk, picking the most appeal for the money. Stops around 2000 appeal and spends at most half the cash the hub is allowed to spend")
 		button(supplyBox, "Restock Now", "Checks every desk and orders what's missing", "truck", function()
 			task.spawn(function()
 				local count = STATE.restockNow()
@@ -2767,7 +3142,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.0.0"
+STATE.version = "1.1.0"
 
 if running() then
 	elevate()
@@ -2795,11 +3170,13 @@ task.spawn(function()
 	while running() do
 		pcall(stepClaims)
 		pcall(stepRestock)
+		pcall(STATE.stepVehicles)
+		pcall(STATE.stepDecor)
 		pcall(stepStaff)
 		pcall(stepUpgrades)
 		pcall(stepMarketing)
 		if not thieves.busy then
-			local on = STATE.autoRestock or STATE.autoUpgrade or STATE.autoMarketing or STATE.smartStaff or STATE.catchThieves or STATE.autoClaim
+			local on = STATE.autoRestock or STATE.autoVehicles or STATE.autoDecor or STATE.autoUpgrade or STATE.autoMarketing or STATE.smartStaff or STATE.catchThieves or STATE.autoClaim
 			STATE.status = on and "Running your bank" or "Turn on a feature to start"
 		end
 		elevate()
