@@ -96,6 +96,7 @@ local STATE = {
 	autoArena = false,
 	autoArenaShop = false,
 	autoPixelmas = true,
+	pixelmasTokens = true,
 	autoDungeon = false,
 	autoWaveReset = false,
 	waveResetAt = "100",
@@ -221,6 +222,7 @@ local FLAG_KEYS = {
 	AutoArena = "autoArena",
 	AutoArenaShop = "autoArenaShop",
 	AutoPixelmas = "autoPixelmas",
+	PixelmasTokens = "pixelmasTokens",
 	AutoDungeon = "autoDungeon",
 	AutoWaveReset = "autoWaveReset",
 	AutoSellPets = "autoSellPets",
@@ -7337,7 +7339,8 @@ local function installHub()
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
 		toggle(claimBox, "Auto Claim", "autoClaim", "Daily gift, missions, achievements, Index, offline rewards and World Boss bags")
-		toggle(claimBox, "Auto Christmas Quests", "autoPixelmas", "Claims the Pixelmas daily quests for Frost Shards. Never spends them")
+		toggle(claimBox, "Auto Christmas Quests", "autoPixelmas", "Claims the Pixelmas daily quests for Frost Shards")
+		toggle(claimBox, "Buy Mythic Tokens With Shards", "pixelmasTokens", "Spends Frost Shards on Mythic Tokens (800 each, up to 10). Shards only work during the event")
 		STATE.pixelmasInfo = info(claimBox, "Christmas Event", "Loading...")
 
 		local codeBox = section(rewardTab, "Codes", "ticket")
@@ -8779,7 +8782,7 @@ do
 	end
 end
 -- Pixelmas (Christmas event): claim the finished daily quests for Frost
--- Shards. Shards are only shown here, never spent.
+-- Shards, and (if on) turn them into Mythic Tokens, 800 each, 10 per event.
 do
 	local px = { nextAt = 0, text = "", claimed = 0 }
 	STATE.pixelmas = px
@@ -8834,8 +8837,38 @@ do
 		end
 		d = data() or d
 		local shards = type(d.pixelmas) == "table" and tonumber(d.pixelmas.shards) or 0
+		local tokenText = ""
+		if STATE.pixelmasTokens == true and type(P.Shop) == "table" and type(P.Purchased) == "function" then
+			for _, item in ipairs(P.Shop) do
+				if item.Id == "mythic" then
+					local okPrice, price = pcall(function()
+						return item.Price:Get()
+					end)
+					local okLimit, limit = pcall(function()
+						return item.Limit:Get()
+					end)
+					price = okPrice and tonumber(price) or 800
+					limit = okLimit and tonumber(limit) or 10
+					local okBought, bought = pcall(P.Purchased, d.pixelmas, item.Id, item.Daily, day)
+					bought = okBought and tonumber(bought) or 0
+					if bought < limit and shards >= price then
+						local ok, why = invoke("PixelmasBuy", day, item.Id, bought, price)
+						if ok == true then
+							bought += 1
+							shards -= price
+							noteActivity(string.format("Christmas shop: bought a Mythic Token (%d/%d)", bought, limit))
+						else
+							tokenText = " · token buy refused: " .. tostring(why or "?")
+						end
+					end
+					if tokenText == "" then
+						tokenText = bought >= limit and string.format(" · all %d Mythic Tokens bought", limit) or string.format(" · Mythic Tokens %d/%d (next at %s shards)", bought, limit, shortNumber(price))
+					end
+				end
+			end
+		end
 		if ready == 0 then
-			px.text = string.format("Christmas quests: %d/%d claimed today · %s Frost Shards saved", done, total, shortNumber(shards))
+			px.text = string.format("Christmas quests: %d/%d claimed today · %s Frost Shards%s", done, total, shortNumber(shards), tokenText)
 		end
 	end
 	function px.line()
@@ -8845,7 +8878,7 @@ do
 		return px.text ~= "" and px.text or "Christmas quests: checking..."
 	end
 end
-STATE.version = "1.24.0"
+STATE.version = "1.24.1"
 
 if running() then
 	elevate()
