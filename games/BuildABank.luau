@@ -45,6 +45,7 @@ local STATE = {
 	autoRestock = true,
 	autoVehicles = true,
 	autoDecor = true,
+	autoGrow = true,
 	autoUpgrade = true,
 	autoMarketing = true,
 	keepCash = "Auto",
@@ -114,6 +115,7 @@ local FLAG_KEYS = {
 	AutoRestock = "autoRestock",
 	AutoVehicles = "autoVehicles",
 	AutoDecor = "autoDecor",
+	AutoGrow = "autoGrow",
 	AutoUpgrade = "autoUpgrade",
 	AutoMarketing = "autoMarketing",
 	SmartStaff = "smartStaff",
@@ -568,7 +570,7 @@ local function stepRestock(force)
 	if not force and (STATE.autoRestock ~= true or os.clock() < restock.nextTry) then
 		return 0
 	end
-	restock.nextTry = os.clock() + 20
+	restock.nextTry = os.clock() + 8
 	readStatement()
 	local ordered = 0
 	local notes = {}
@@ -844,11 +846,7 @@ function STATE.stepDecor(force)
 	if not force and (STATE.autoDecor ~= true or os.clock() < decorJob.nextTry) then
 		return 0
 	end
-	decorJob.nextTry = os.clock() + 8
-	local appeal = tonumber(attr("Appeal")) or 0
-	if appeal >= 2000 then
-		return 0
-	end
+	decorJob.nextTry = os.clock() + 2
 	local plot = myPlot()
 	local items = plot and plot:FindFirstChild("Items")
 	local Grid = gameModule(Shared, "Grid")
@@ -856,30 +854,25 @@ function STATE.stepDecor(force)
 		return 0
 	end
 	local budget = spendable() * 0.5
-	local blocked = blockedCells(plot)
-	local base = plot:FindFirstChild("Base")
-	local origin = base and (base.Position - base.Size / 2)
-	local minGx, maxGx, minGz, maxGz = math.huge, -math.huge, math.huge, -math.huge
+	local cells = {}
+	local doorGz = frontWallGz(plot)
+	local backGz = doorGz
 	for _, model in ipairs(items:GetChildren()) do
 		local id = model:GetAttribute("ItemId")
-		local def = id and Config.Items[id]
-		if origin and type(def) == "table" and def.layer == "edge" then
-			local p = model:GetPivot().Position
-			local gx = math.floor((p.X - origin.X) / 4)
-			local gz = math.floor((p.Z - origin.Z) / 4)
-			if gx < minGx then minGx = gx end
-			if gx > maxGx then maxGx = gx end
-			if gz < minGz then minGz = gz end
-			if gz > maxGz then maxGz = gz end
+		if (id == "wall" or id == "wall_window") and model:GetAttribute("R") == 2 then
+			local gz = model:GetAttribute("Gz")
+			if type(gz) == "number" and gz > backGz then
+				backGz = gz
+			end
 		end
 	end
-	if minGx == math.huge then
-		return 0
-	end
-	local cells = {}
-	for gx = minGx + 2, maxGx - 2 do
-		for gz = minGz + 2, maxGz - 2 do
-			table.insert(cells, { gx = gx, gz = gz })
+	for _, model in ipairs(items:GetChildren()) do
+		local id = model:GetAttribute("ItemId")
+		if id == "floor_marble" or id == "floor_wood" then
+			local gx, gz = model:GetAttribute("Gx"), model:GetAttribute("Gz")
+			if type(gx) == "number" and type(gz) == "number" and gz > doorGz + 1 and gz < backGz then
+				table.insert(cells, { gx = gx, gz = gz })
+			end
 		end
 	end
 	local function decorCount()
@@ -893,31 +886,352 @@ function STATE.stepDecor(force)
 		end
 		return n
 	end
-	local checked = 0
-	for _, choice in ipairs(decorCandidates()) do
-		if choice.appeal >= 1 and choice.cost <= budget and choice.cost <= spendable() then
-			for _, cell in ipairs(cells) do
-				if not blocked[cell.gx .. "," .. cell.gz] then
-					checked += 1
-					if checked % 25 == 0 then
-						task.wait()
-					end
-					if checked > 80 then
-						return 0
-					end
-					local okFree, free = pcall(Grid.isFree, items, choice.id, cell.gx, cell.gz, 0, nil, 0, nil)
-					if okFree and free then
-						local target = nil
-						pcall(function()
-							target = Grid.buildTarget(items, choice.id, cell.gx, cell.gz, 0, 0)
-						end)
-						local before = decorCount()
-						invoke("PlaceItem", attr("BuildSeat"), choice.id, cell.gx, cell.gz, 0, nil, 0, nil, target)
-						task.wait(0.2)
-						if decorCount() > before then
-							noteActivity("Placed " .. choice.id .. " for appeal")
-							return 1
+	-- Keep one bank layout: queue, lounge, side plants, ceiling lights.
+	-- Random appeal pieces made the hall look dumped together.
+	local layout = {
+		{ "rope_barrier", 22, 20 }, { "rope_barrier", 23, 20 }, { "rope_barrier", 24, 20 },
+		{ "rope_barrier", 25, 20 }, { "rope_barrier", 26, 20 }, { "rope_barrier", 27, 20 },
+		{ "rope_barrier", 20, 31 }, { "rope_barrier", 21, 31 }, { "rope_barrier", 22, 31 },
+		{ "rope_barrier", 23, 31 }, { "rope_barrier", 24, 31 }, { "rope_barrier", 25, 31 },
+		{ "rope_barrier", 26, 31 }, { "rope_barrier", 27, 31 },
+		{ "rug", 20, 28 }, { "rug", 23, 28 }, { "rug", 26, 28 },
+		{ "coffee_table", 20, 28 }, { "coffee_table", 23, 28 }, { "coffee_table", 26, 28 },
+		{ "sofa", 20, 29 }, { "sofa", 23, 29 }, { "sofa", 26, 29 },
+		{ "plant", 19, 28 }, { "plant", 28, 28 },
+		{ "chandelier", 23, 24 }, { "chandelier", 23, 30 },
+		{ "aquarium", 27, 30 },
+		{ "bank_clock", 27, 18 }, { "coin_sculpture", 19, 18 },
+		{ "floor_lamp", 19, 34 },
+	}
+	local placed = 0
+	for _, piece in ipairs(layout) do
+		if placed >= 4 then
+			break
+		end
+		local id, gx, gz = piece[1], piece[2], piece[3]
+		local cost = type(Config.ItemCost) == "function" and tonumber(Config.ItemCost(id)) or 0
+		local have = false
+		for _, model in ipairs(items:GetChildren()) do
+			if model:GetAttribute("ItemId") == id and model:GetAttribute("Gx") == gx and model:GetAttribute("Gz") == gz then
+				have = true
+				break
+			end
+		end
+		if not have and cost and cost <= budget and cost <= spendable() then
+			local okFree, free = pcall(Grid.isFree, items, id, gx, gz, 0, nil, 0, nil)
+			if okFree and free then
+				local target = nil
+				pcall(function()
+					target = Grid.buildTarget(items, id, gx, gz, 0, 0)
+				end)
+				local before = decorCount()
+				invoke("PlaceItem", attr("BuildSeat"), id, gx, gz, 0, nil, 0, nil, target)
+				task.wait(0.15)
+				if decorCount() > before or id == "rug" or id == "chandelier" or id == "rope_barrier" then
+					local now = false
+					for _, model in ipairs(items:GetChildren()) do
+						if model:GetAttribute("ItemId") == id and model:GetAttribute("Gx") == gx and model:GetAttribute("Gz") == gz then
+							now = true
+							break
 						end
+					end
+					if now then
+						placed += 1
+						budget -= cost
+						noteActivity("Placed " .. id .. " in the bank layout")
+					end
+				end
+			end
+		end
+	end
+	return placed
+end
+
+-- Grow the teller hall backward onto land you already own, and buy the next
+-- touching chunk when the hall reaches the edge. The front doors stay put.
+local growJob = { nextTry = 0, lastText = "" }
+
+local function itemAt(items, id, gx, gz)
+	for _, model in ipairs(items:GetChildren()) do
+		if model:GetAttribute("ItemId") == id and model:GetAttribute("Gx") == gx and model:GetAttribute("Gz") == gz then
+			return model
+		end
+	end
+	return nil
+end
+
+local function placePiece(items, Grid, id, gx, gz, rot)
+	if itemAt(items, id, gx, gz) then
+		return true
+	end
+	local okFree, free = pcall(Grid.isFree, items, id, gx, gz, rot, nil, 0, nil)
+	if not okFree or not free then
+		return false
+	end
+	local target = nil
+	pcall(function()
+		target = Grid.buildTarget(items, id, gx, gz, rot, 0)
+	end)
+	local before = #items:GetChildren()
+	invoke("PlaceItem", attr("BuildSeat"), id, gx, gz, rot, nil, 0, nil, target)
+	task.wait(0.15)
+	return #items:GetChildren() > before or itemAt(items, id, gx, gz) ~= nil
+end
+
+local function hallBack(items)
+	local back = nil
+	for _, model in ipairs(items:GetChildren()) do
+		local id = model:GetAttribute("ItemId")
+		if (id == "wall" or id == "wall_window") and model:GetAttribute("R") == 2 then
+			local gz = model:GetAttribute("Gz")
+			local gx = model:GetAttribute("Gx")
+			if type(gz) == "number" and type(gx) == "number" and gx >= 17 and gx <= 28 then
+				if not back or gz > back then
+					back = gz
+				end
+			end
+		end
+	end
+	return back
+end
+
+local function chunkOwned(gx, gz)
+	if not Config or type(Config.ChunkOf) ~= "function" or type(Config.ParseChunks) ~= "function" then
+		return false
+	end
+	local ok, cx, cz = pcall(Config.ChunkOf, gx, gz)
+	if not ok then
+		return false
+	end
+	local owned = Config.ParseChunks(attr("Chunks"))
+	return type(owned) == "table" and owned[tostring(cx) .. "," .. tostring(cz)] == true, cx, cz
+end
+
+local function buyTouchingLand(cx, cz)
+	if type(cx) ~= "number" or type(cz) ~= "number" then
+		return false
+	end
+	if not Config.ChunkBuyable(cx, cz) then
+		return false
+	end
+	if Config.ChunkGamepass(cx, cz) and not Config.GAMEPASS_LAND_LIVE then
+		return false
+	end
+	local owned = Config.ParseChunks(attr("Chunks"))
+	local touches = owned[tostring(cx - 1) .. "," .. tostring(cz)] or owned[tostring(cx + 1) .. "," .. tostring(cz)] or owned[tostring(cx) .. "," .. tostring(cz - 1)] or owned[tostring(cx) .. "," .. tostring(cz + 1)]
+	if not touches then
+		return false
+	end
+	local bought = tonumber(attr("ChunksBought")) or 0
+	local cost = type(Config.ChunkCost) == "function" and tonumber(Config.ChunkCost(bought)) or nil
+	if not cost or cost > spendable() then
+		growJob.lastText = "Next land costs $" .. shortNumber(cost or 0)
+		return false
+	end
+	local before = tostring(attr("Chunks") or "")
+	invoke("BuyLand", attr("BuildSeat"), cx, cz, before)
+	task.wait(0.4)
+	if tostring(attr("Chunks") or "") ~= before then
+		stats.spent += cost
+		noteActivity("Bought land " .. cx .. "," .. cz .. " ($" .. shortNumber(cost) .. ")")
+		growJob.lastText = "Bought land " .. cx .. "," .. cz
+		return true
+	end
+	return false
+end
+
+function STATE.stepGrow(force)
+	if not force and (STATE.autoGrow ~= true or os.clock() < growJob.nextTry) then
+		return 0
+	end
+	growJob.nextTry = os.clock() + 3
+	local plot = myPlot()
+	local items = plot and plot:FindFirstChild("Items")
+	local Grid = gameModule(Shared, "Grid")
+	if not plot or not items or not Grid or not Config then
+		return 0
+	end
+	local back = hallBack(items)
+	if not back then
+		growJob.lastText = "Could not find the back wall"
+		return 0
+	end
+	-- Stop once the hall is deep enough for a lot more desks. Land past that
+	-- can wait until this room is earning.
+	if back >= 35 then
+		-- Keep the side walls closed even after the hall stops growing.
+		local repaired = 0
+		for gz = 26, back - 1 do
+			if not itemAt(items, "wall", 16, gz) and placePiece(items, Grid, "wall", 16, gz, 1) then
+				repaired += 1
+			end
+			if not itemAt(items, "wall", 29, gz) and placePiece(items, Grid, "wall", 29, gz, 3) then
+				repaired += 1
+			end
+		end
+		growJob.lastText = repaired > 0 and "Closed a gap in the hall wall" or "Teller hall is expanded"
+		return repaired
+	end
+	local target = math.min(35, back + 6)
+	local placed = 0
+	local function need(gx, gz)
+		local owned, cx, cz = chunkOwned(gx, gz)
+		if owned then
+			return true
+		end
+		buyTouchingLand(cx, cz)
+		return chunkOwned(gx, gz)
+	end
+	-- A roof on the wall line can knock a back-wall piece out. Put the wall back
+	-- before doing anything else.
+	for gx = 17, 28 do
+		if not itemAt(items, "wall", gx, back) and not itemAt(items, "wall_window", gx, back) then
+			local roof = itemAt(items, "roof", gx, back)
+			if roof then
+				invoke("RemoveItem", attr("BuildSeat"), roof:GetAttribute("Uid"))
+				task.wait(0.12)
+			end
+			placePiece(items, Grid, "wall", gx, back, 2)
+			growJob.lastText = "Closing the back wall"
+			return 1
+		end
+	end
+	-- Floors and roofs go behind the current back wall, never on the wall line.
+	for gz = back + 1, target - 1 do
+		for gx = 17, 28 do
+			if placed >= 16 then
+				return placed
+			end
+			if need(gx, gz) then
+				if not itemAt(items, "floor_marble", gx, gz) and not itemAt(items, "floor_wood", gx, gz) then
+					if placePiece(items, Grid, "floor_marble", gx, gz, 0) then
+						placed += 1
+					end
+				end
+				if not itemAt(items, "roof", gx, gz) then
+					if placePiece(items, Grid, "roof", gx, gz, 0) then
+						placed += 1
+					end
+				end
+			end
+		end
+		if need(16, gz) and not itemAt(items, "wall", 16, gz) and placePiece(items, Grid, "wall", 16, gz, 1) then
+			placed += 1
+		end
+		if need(29, gz) and not itemAt(items, "wall", 29, gz) then
+			if placePiece(items, Grid, "wall", 29, gz, 3) then
+				placed += 1
+			end
+		end
+		if not itemAt(items, "wall", 20, gz) and placePiece(items, Grid, "wall", 20, gz, 1) then
+			placed += 1
+		end
+	end
+	for gx = 17, 28 do
+		if need(gx, target) then
+			if placePiece(items, Grid, "wall", gx, target, 2) then
+				placed += 1
+			end
+		end
+	end
+	-- Open the old back wall only after the new shell is closed.
+	local closed = true
+	for gx = 17, 28 do
+		if not itemAt(items, "wall", gx, target) then
+			closed = false
+		end
+	end
+	if closed and target > back then
+		for _, model in ipairs(items:GetChildren()) do
+			local id = model:GetAttribute("ItemId")
+			if (id == "wall" or id == "wall_window") and model:GetAttribute("Gz") == back and model:GetAttribute("R") == 2 then
+				local gx = model:GetAttribute("Gx")
+				if type(gx) == "number" and gx >= 17 and gx <= 28 then
+					invoke("RemoveItem", attr("BuildSeat"), model:GetAttribute("Uid"))
+					task.wait(0.12)
+					placed += 1
+				end
+			end
+		end
+		noteActivity("Expanded the teller hall")
+		growJob.lastText = "Teller hall back wall is now at " .. target
+		-- The old wall line is inside the hall now, so floor and roof it.
+		for gx = 17, 28 do
+			if not itemAt(items, "floor_marble", gx, back) and not itemAt(items, "floor_wood", gx, back) then
+				placePiece(items, Grid, "floor_marble", gx, back, 0)
+			end
+			if not itemAt(items, "roof", gx, back) then
+				placePiece(items, Grid, "roof", gx, back, 0)
+			end
+		end
+	else
+		growJob.lastText = "Expanding the teller hall"
+	end
+	return placed
+end
+
+-- More teller windows, so the extra hall space actually serves customers.
+local deskJob = { nextTry = 0 }
+
+function STATE.stepDesks(force)
+	if not force and (STATE.autoGrow ~= true or os.clock() < deskJob.nextTry) then
+		return 0
+	end
+	deskJob.nextTry = os.clock() + 4
+	local plot = myPlot()
+	local items = plot and plot:FindFirstChild("Items")
+	local Grid = gameModule(Shared, "Grid")
+	if not items or not Grid then
+		return 0
+	end
+	local tellers = 0
+	for _, model in ipairs(items:GetChildren()) do
+		if model:GetAttribute("ItemId") == "teller" then
+			tellers += 1
+		end
+	end
+	if tellers >= 8 then
+		return 0
+	end
+	local cost = type(Config.ItemCost) == "function" and tonumber(Config.ItemCost("teller")) or 300
+	if not cost or cost > spendable() then
+		return 0
+	end
+	local back = hallBack(items) or 26
+	-- Two straight rows, same columns, with a lane in front of each.
+	local slots = {
+		{ 20, 22 }, { 22, 22 }, { 24, 22 }, { 26, 22 },
+		{ 20, 33 }, { 22, 33 }, { 24, 33 }, { 26, 33 },
+	}
+	for _, slot in ipairs(slots) do
+		local gx, gz = slot[1], slot[2]
+		if gz < back then
+			local have = false
+			for _, model in ipairs(items:GetChildren()) do
+				if model:GetAttribute("ItemId") == "teller" and model:GetAttribute("Gx") == gx and model:GetAttribute("Gz") == gz then
+					have = true
+					break
+				end
+			end
+			if not have then
+				local okFree, free = pcall(Grid.isFree, items, "teller", gx, gz, 0, nil, 0, nil)
+				if okFree and free then
+					local target = nil
+					pcall(function()
+						target = Grid.buildTarget(items, "teller", gx, gz, 0, 0)
+					end)
+					invoke("PlaceItem", attr("BuildSeat"), "teller", gx, gz, 0, nil, 0, nil, target)
+					task.wait(0.2)
+					local now = 0
+					for _, piece in ipairs(items:GetChildren()) do
+						if piece:GetAttribute("ItemId") == "teller" then
+							now += 1
+						end
+					end
+					if now > tellers then
+						stats.spent += cost
+						noteActivity("Placed a teller window")
+						return 1
 					end
 				end
 			end
@@ -2697,7 +3011,8 @@ local function installHub()
 		local supplyBox = section(bankTab, "Supplies", "package")
 		toggle(supplyBox, "Auto Restock", "autoRestock", "Orders stock for every kind of desk before it runs out, split across the products each customer tier buys, as long as a vehicle can carry them. A Delivery Driver brings it in")
 		toggle(supplyBox, "Auto Vehicles", "autoVehicles", "Buys the cheapest vehicle that can carry a product your customers want and nothing you own can bring, up to a quarter of the cash the hub is allowed to spend, then gives it a driver")
-		toggle(supplyBox, "Auto Decorate", "autoDecor", "Places decorations inside the bank, off the path customers walk, picking the most appeal for the money. Stops around 2000 appeal and spends at most half the cash the hub is allowed to spend")
+		toggle(supplyBox, "Auto Decorate", "autoDecor", "Keeps the bank laid out: a rope queue at each teller row, a lounge with sofas and rugs, plants on the side walls, and chandeliers. It only fills a spot that is empty")
+		toggle(supplyBox, "Auto Grow", "autoGrow", "Extends the teller hall onto land you own, buys the next touching plot when the hall reaches the edge, and adds teller windows so the extra room earns")
 		button(supplyBox, "Restock Now", "Checks every desk and orders what's missing", "truck", function()
 			task.spawn(function()
 				local count = STATE.restockNow()
@@ -3116,6 +3431,15 @@ local freshPath = CONFIG_PATH
 local freshMark = CONFIG_PATH .. ".chosen"
 local freshHadMark = freshIsFile(freshMark)
 loadSaved()
+-- A save from before Auto Grow has no key for it. Leave the new default on.
+if typeof(readfile) == "function" and typeof(isfile) == "function" and isfile(CONFIG_PATH) then
+	local okSaved, savedFlags = pcall(function()
+		return HttpService:JSONDecode(readfile(CONFIG_PATH))
+	end)
+	if okSaved and type(savedFlags) == "table" and savedFlags.AutoGrow == nil then
+		STATE.autoGrow = true
+	end
+end
 if not freshHadMark then
 	-- Settings saved before this update hold every toggle the old defaults
 	-- had on, picked or not. A file that still matches them all starts off.
@@ -3142,7 +3466,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.1.0"
+STATE.version = "1.2.1"
 
 if running() then
 	elevate()
@@ -3171,16 +3495,18 @@ task.spawn(function()
 		pcall(stepClaims)
 		pcall(stepRestock)
 		pcall(STATE.stepVehicles)
+		pcall(STATE.stepGrow)
+		pcall(STATE.stepDesks)
 		pcall(STATE.stepDecor)
 		pcall(stepStaff)
 		pcall(stepUpgrades)
 		pcall(stepMarketing)
 		if not thieves.busy then
-			local on = STATE.autoRestock or STATE.autoVehicles or STATE.autoDecor or STATE.autoUpgrade or STATE.autoMarketing or STATE.smartStaff or STATE.catchThieves or STATE.autoClaim
+			local on = STATE.autoRestock or STATE.autoVehicles or STATE.autoDecor or STATE.autoGrow or STATE.autoUpgrade or STATE.autoMarketing or STATE.smartStaff or STATE.catchThieves or STATE.autoClaim
 			STATE.status = on and "Running your bank" or "Turn on a feature to start"
 		end
 		elevate()
-		task.wait(2)
+		task.wait(1)
 	end
 end)
 
