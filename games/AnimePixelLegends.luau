@@ -95,6 +95,7 @@ local STATE = {
 	autoRevive = true,
 	autoArena = false,
 	autoArenaShop = false,
+	autoPixelmas = true,
 	autoDungeon = false,
 	autoWaveReset = false,
 	waveResetAt = "100",
@@ -219,6 +220,7 @@ local FLAG_KEYS = {
 	AutoRevive = "autoRevive",
 	AutoArena = "autoArena",
 	AutoArenaShop = "autoArenaShop",
+	AutoPixelmas = "autoPixelmas",
 	AutoDungeon = "autoDungeon",
 	AutoWaveReset = "autoWaveReset",
 	AutoSellPets = "autoSellPets",
@@ -378,7 +380,9 @@ local ClientFolder = ReplicatedStorage:WaitForChild("Client")
 local Remotes = ReplicatedStorage:WaitForChild("Remotes")
 local function gameModule(parent, name)
 	local ok, result = pcall(function()
-		return require(parent:WaitForChild(name, 20))
+		local screens = parent:FindFirstChild("Screens")
+		local found = parent:FindFirstChild(name) or (screens and screens:FindFirstChild(name)) or parent:WaitForChild(name, 20)
+		return require(found)
 	end)
 	elevate()
 	return ok and result or nil
@@ -2493,7 +2497,7 @@ local RUN_CHECKS = {
 	["Boss Rush"] = { "BossRushUI", "InRush" },
 	Raid = { "RaidUI", "InRaid" },
 	["Element Rush"] = { "ElemRushUI", "InFight" },
-	Arena = { "ArenaUI", "InArena" },
+	Arena = { "ArenaSeasonUI", "InArena" },
 	Dungeon = { "DungeonUI", "InFight" },
 }
 
@@ -3124,7 +3128,7 @@ local function stepModes()
 		end,
 		["Arena"] = function()
 			if STATE.arena and STATE.arena.step then
-				STATE.arena.step()
+				STATE.arena.step(true)
 			end
 			return modes.busy == "Arena"
 		end,
@@ -3164,6 +3168,21 @@ local function stepModes()
 			end
 		end
 		return false
+	end
+	-- Full arena tickets stop refilling: spend one before anything else so
+	-- none are wasted (one short fight every 2 hours).
+	-- Hold the other modes for up to 45s so the fight can start after a raid.
+	if STATE.autoArena == true and STATE.arena and STATE.arena.ticketsFull and STATE.arena.ticketsFull(d) then
+		if runners["Arena"]() then
+			STATE.arena.fullSince = nil
+			return
+		end
+		STATE.arena.fullSince = STATE.arena.fullSince or os.clock()
+		if os.clock() - STATE.arena.fullSince < 45 then
+			return
+		end
+	elseif STATE.arena then
+		STATE.arena.fullSince = nil
 	end
 	for _, name in ipairs(order) do
 		if holdFor(name) then
@@ -7060,7 +7079,7 @@ local function installHub()
 		toggle(bossBox, "Auto Secret Boss", "autoSecretBoss", "Fights the rare Secret Boss only when your team clearly wins")
 
 		local arenaBox = section(battleTab, "Arena", "trophy")
-		toggle(arenaBox, "Auto Arena", "autoArena", "Fights your daily arena matches against the weakest opponent. Uses your PvP team, or your current team if that slot is empty. Starts by itself when the Arena opens")
+		toggle(arenaBox, "Auto Arena", "autoArena", "Uses your arena tickets on the season ladder. Picks a clearly weaker opponent that pays the most points, else the weakest one")
 		toggle(arenaBox, "Auto Arena Shop", "autoArenaShop", "Spends arena tokens on the best items, mythic token first. Never gems or Robux")
 
 		local dungeonBox = section(battleTab, "Dungeon", "castle")
@@ -7318,6 +7337,8 @@ local function installHub()
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
 		toggle(claimBox, "Auto Claim", "autoClaim", "Daily gift, missions, achievements, Index, offline rewards and World Boss bags")
+		toggle(claimBox, "Auto Christmas Quests", "autoPixelmas", "Claims the Pixelmas daily quests for Frost Shards. Never spends them")
+		STATE.pixelmasInfo = info(claimBox, "Christmas Event", "Loading...")
 
 		local codeBox = section(rewardTab, "Codes", "ticket")
 		toggle(codeBox, "Auto Redeem Codes", "autoCodes", "Redeems every working code. Ones that need a higher level are retried every 15 min")
@@ -7596,6 +7617,9 @@ local function installHub()
 		end
 		setInfo(heroInfo, table.concat(teamLines, "\n"))
 		setInfo(STATE.powerInfo, STATE.power.text())
+		if STATE.pixelmasInfo and STATE.pixelmas then
+			setInfo(STATE.pixelmasInfo, STATE.pixelmas.line())
+		end
 
 		local freeIn = freeReadyIn(d)
 		local freeText = freeIn <= 0 and "Free x10 ready" or ("Free x10 in " .. string.format("%d:%02d:%02d", freeIn // 3600, freeIn % 3600 // 60, freeIn % 60))
@@ -7836,7 +7860,8 @@ do
 	STATE.power = power
 	local function mod(parent, name)
 		local ok, m = pcall(function()
-			return require(parent:FindFirstChild(name))
+			local screens = parent:FindFirstChild("Screens")
+			return require(parent:FindFirstChild(name) or (screens and screens:FindFirstChild(name)))
 		end)
 		elevate()
 		return ok and type(m) == "table" and m or nil
@@ -8081,7 +8106,8 @@ do
 	local SHOP_ORDER = { "mtoken", "crest", "egg", "scroll", "gems" }
 	local function mod(parent, name)
 		local ok, m = pcall(function()
-			return require(parent:FindFirstChild(name))
+			local screens = parent:FindFirstChild("Screens")
+			return require(parent:FindFirstChild(name) or (screens and screens:FindFirstChild(name)))
 		end)
 		elevate()
 		return ok and type(m) == "table" and m or nil
@@ -8167,6 +8193,13 @@ do
 	function arena.stepFight(d)
 		if STATE.autoArena ~= true then
 			return
+		end
+		local Season = mod(Shared, "ArenaSeason")
+		if Season and type(Season.IsOn) == "function" then
+			local okOn, on = pcall(Season.IsOn)
+			if okOn and on == true then
+				return arena.stepSeason(d, Season)
+			end
 		end
 		local Arena = mod(Shared, "Arena")
 		if not Arena then
@@ -8269,7 +8302,136 @@ do
 		end
 	end
 
+	-- Arena Season (from placeVersion 917): real power, ranked points, tickets
+	-- (5 max, one back every 2 hours). Pick the clearly weaker opponent that
+	-- pays the most points; with none, the weakest one.
+	function arena.pickSeason(list, mine)
+		mine = tonumber(mine) or 0
+		local best, bestScore
+		for _, opp in ipairs(type(list) == "table" and list or {}) do
+			if type(opp) == "table" and opp.userId ~= nil and not arena.beat[tostring(opp.userId)] then
+				local power = tonumber(opp.power) or math.huge
+				local safe = mine > 0 and power <= mine * 0.9
+				local score = safe and (1e9 + (tonumber(opp.win) or 0) * 1e6 - power / 1e3) or -power
+				if not best or score > bestScore then
+					best, bestScore = opp, score
+				end
+			end
+		end
+		return best
+	end
+
+	function arena.ticketsFull(d)
+		local Season = mod(Shared, "ArenaSeason")
+		if not Season or type(Season.Tickets) ~= "function" then
+			return false
+		end
+		local okOn, on = pcall(Season.IsOn)
+		local okTickets, tickets = pcall(Season.Tickets, type(d.ar) == "table" and d.ar or {}, workspace:GetServerTimeNow())
+		return okOn and on == true and okTickets and (tonumber(tickets) or 0) >= (tonumber(Season.TicketMax) or 5)
+	end
+
+	function arena.stepSeason(d, Season)
+		if modes.busy and modes.busy ~= "Arena" then
+			arena.text = "Arena: waiting until " .. tostring(modes.busy) .. " ends"
+			return
+		end
+		if modes.busy ~= "Arena" and os.clock() - (modes.lastEndAt or -100) < 8 then
+			arena.text = "Arena: waiting its turn"
+			return
+		end
+		if modes.busy == "Arena" then
+			local SeasonUI = mod(ClientFolder, "ArenaSeasonUI")
+			local inFight = false
+			if SeasonUI and type(SeasonUI.InArena) == "function" then
+				local okFight, value = pcall(SeasonUI.InArena)
+				inFight = okFight and value == true
+			end
+			if inFight or os.clock() - (modes.since or 0) < 120 then
+				arena.text = inFight and "Arena: fighting" or "Arena: waiting for the result"
+				return
+			end
+			modes.own["Arena"] = nil
+			modes.busy = nil
+			arena.text = "Arena: the last fight never reported back"
+			arena.nextAt = os.clock() + 8
+			return
+		end
+		if arena.beatDay ~= d.day then
+			arena.beat, arena.beatDay = {}, d.day
+		end
+		local okLevel, levelOk = pcall(Season.LevelOk, d)
+		if okLevel and levelOk == false then
+			arena.text = "Arena: reach level " .. tostring(Season.MinLevel or 25) .. " first"
+			arena.nextAt = os.clock() + 300
+			return
+		end
+		local okTickets, tickets = pcall(Season.Tickets, type(d.ar) == "table" and d.ar or {}, workspace:GetServerTimeNow())
+		tickets = okTickets and tonumber(tickets) or nil
+		if tickets and tickets <= 0 then
+			arena.text = "Arena: no tickets left, one comes back every 2 hours"
+			arena.nextAt = os.clock() + 300
+			return
+		end
+		local found = invoke("ArenaSeason", "find")
+		if type(found) ~= "table" or not found.ok then
+			arena.text = "Arena: " .. replyText(found)
+			arena.nextAt = os.clock() + 60
+			return
+		end
+		local pick = arena.pickSeason(found.list, found.power)
+		if not pick then
+			arena.text = "Arena: no opponent to fight right now, looking again later"
+			arena.nextAt = os.clock() + 90
+			return
+		end
+		arena.lastId = pick.userId
+		local reply = invoke("ArenaSeason", "fight", pick.userId)
+		if type(reply) == "table" and reply.ok then
+			modes.busy, modes.since = "Arena", os.clock()
+			modes.own["Arena"] = true
+			arena.text = string.format("Arena: fighting %s (%s power, +%s / -%s points, %s tickets)", tostring(pick.name or "opponent"), shortNumber(tonumber(pick.power) or 0), tostring(pick.win or "?"), tostring(pick.lose or "?"), tostring(tickets or "?"))
+			noteActivity(arena.text)
+		else
+			local msg = string.lower(replyText(reply))
+			if string.find(msg, "ticket", 1, true) then
+				arena.nextAt = os.clock() + 600
+			elseif string.find(msg, "raid party", 1, true) and STATE.autoRaid == true then
+				-- Arena only gets its turn when the next raid is a long way off.
+				invoke("Raid", "leave")
+				arena.nextAt = os.clock() + 3
+			elseif string.find(msg, "already in", 1, true) or string.find(msg, "finish", 1, true) then
+				-- Another run is still going (e.g. right after reloading the hub).
+				arena.nextAt = os.clock() + 20
+			else
+				arena.beat[tostring(pick.userId)] = true
+				arena.nextAt = os.clock() + 20
+			end
+			arena.text = "Arena fight refused: " .. replyText(reply)
+		end
+	end
+
 	function arena.onEnd(payload)
+		if payload.season ~= nil then
+			arena.lastEnd = payload
+			-- The game closes its result screen with "leave"; until then every
+			-- other mode is refused with "already in a fight".
+			task.delay(3, function()
+				invoke("ArenaSeason", "leave")
+			end)
+			local change = tonumber(payload.change) or 0
+			local rival = type(payload.rival) == "table" and payload.rival or {}
+			local outcome = "lost"
+			if payload.win == true or payload.result == "win" or change > 0 then
+				modes.arenaWins = (modes.arenaWins or 0) + 1
+				outcome = "won"
+			else
+				modes.arenaLosses = (modes.arenaLosses or 0) + 1
+			end
+			arena.text = string.format("Arena %s vs %s (%s%d points, now %s, +%s tokens)", outcome, tostring(rival.name or payload.name or "?"), change >= 0 and "+" or "", change, tostring(payload.after or "?"), tostring(payload.tokens or 0))
+			noteActivity(arena.text)
+			return
+		end
 		if arena.lastId ~= nil and (payload.why2 == "same" or payload.result == "win") then
 			arena.beat[tostring(arena.lastId)] = true
 		end
@@ -8296,8 +8458,17 @@ do
 		noteActivity(arena.text)
 	end
 
-	function arena.step()
+	-- The main loop only shops. Fights start from the Priority order, so a
+	-- raid party or a higher mode is never interrupted.
+	function arena.step(turn)
 		if STATE.autoArena ~= true and STATE.autoArenaShop ~= true then
+			return
+		end
+		if turn ~= true then
+			local d = data()
+			if d then
+				arena.stepShop(d)
+			end
 			return
 		end
 		if os.clock() < arena.nextAt then
@@ -8339,7 +8510,8 @@ do
 	local BOON_RANK = { chest = 100, revive = 80, surge = 70, atk = 60, bars = 55, hp = 40, partyheal = 35, fullheal = 30, heal = 20, pact = 5 }
 	local function mod(parent, name)
 		local ok, m = pcall(function()
-			return require(parent:FindFirstChild(name))
+			local screens = parent:FindFirstChild("Screens")
+			return require(parent:FindFirstChild(name) or (screens and screens:FindFirstChild(name)))
 		end)
 		elevate()
 		return ok and type(m) == "table" and m or nil
@@ -8552,6 +8724,14 @@ do
 			end
 			return
 		end
+		if DungeonUI and type(DungeonUI.Allowed) == "function" then
+			local okAllowed, allowed = pcall(DungeonUI.Allowed)
+			if okAllowed and allowed == false then
+				dg.text = "Dungeon: not open for players yet (turns on by itself when it is)"
+				dg.nextAt = os.clock() + 120
+				return
+			end
+		end
 		local reply = invoke("Dungeon", "solo")
 		if type(reply) ~= "table" or reply.ok == false then
 			local msg = string.lower(replyText(reply))
@@ -8598,7 +8778,74 @@ do
 		return text
 	end
 end
-STATE.version = "1.23.2"
+-- Pixelmas (Christmas event): claim the finished daily quests for Frost
+-- Shards. Shards are only shown here, never spent.
+do
+	local px = { nextAt = 0, text = "", claimed = 0 }
+	STATE.pixelmas = px
+	local function pixelmasModule()
+		local ok, m = pcall(function()
+			return require(Shared:FindFirstChild("Pixelmas"))
+		end)
+		elevate()
+		return ok and type(m) == "table" and m or nil
+	end
+	function px.step()
+		if STATE.autoPixelmas ~= true or os.clock() < px.nextAt then
+			return
+		end
+		px.nextAt = os.clock() + 45
+		local P = pixelmasModule()
+		local d = data()
+		if not P or not d or type(P.Rows) ~= "function" then
+			px.text = "Christmas event: not in the game"
+			px.nextAt = os.clock() + 300
+			return
+		end
+		local now = workspace:GetServerTimeNow()
+		if tonumber(P.EndAt) and now >= P.EndAt then
+			px.text = "Christmas event: over"
+			px.nextAt = os.clock() + 600
+			return
+		end
+		local day = math.floor(now / (tonumber(P.SecondsPerDay) or 86400))
+		local okRows, rows = pcall(P.Rows, d.quest, d.pixelmas, day)
+		if not okRows or type(rows) ~= "table" then
+			px.text = "Christmas event: quests not loaded yet"
+			return
+		end
+		local done, total, ready = 0, 0, 0
+		for i, row in ipairs(rows) do
+			total += 1
+			if row.claimed then
+				done += 1
+			elseif (tonumber(row.progress) or 0) >= (tonumber(row.goal) or math.huge) then
+				local ok, why = invoke("PixelmasClaim", day, i)
+				if ok == true then
+					done += 1
+					px.claimed += tonumber(row.reward) or 0
+					noteActivity(string.format("Christmas quest: %s (+%s Frost Shards)", tostring(row.title), tostring(row.reward)))
+					task.wait(0.6)
+				else
+					ready += 1
+					px.text = "Christmas quest refused: " .. tostring(why or "?")
+				end
+			end
+		end
+		d = data() or d
+		local shards = type(d.pixelmas) == "table" and tonumber(d.pixelmas.shards) or 0
+		if ready == 0 then
+			px.text = string.format("Christmas quests: %d/%d claimed today · %s Frost Shards saved", done, total, shortNumber(shards))
+		end
+	end
+	function px.line()
+		if STATE.autoPixelmas ~= true then
+			return "Christmas quests: off"
+		end
+		return px.text ~= "" and px.text or "Christmas quests: checking..."
+	end
+end
+STATE.version = "1.24.0"
 
 if running() then
 	elevate()
@@ -8650,7 +8897,7 @@ task.spawn(function()
 			STATE.status = modes.busy and ("Paused, still in " .. modes.busy) or "Paused"
 			task.wait(0.5)
 		else
-		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes, STATE.power.step, STATE.arena.step, STATE.dungeon.step }) do
+		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes, STATE.power.step, STATE.arena.step, STATE.dungeon.step, STATE.pixelmas.step }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
