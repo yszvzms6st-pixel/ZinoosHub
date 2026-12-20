@@ -1529,13 +1529,19 @@ end
 
 -- Teleport: stand `gap` studs from `target` on the floor, on the same side of
 -- any wall as it, with nothing in the way. Spots on your side are tried first.
-local function teleportNear(target, gap, facing)
+-- `ignore`: what the target sits in or on (the rocket, a console), so the
+-- floor search looks past it to the ground and the target itself doesn't
+-- count as a wall.
+local function teleportNear(target, gap, facing, ignore)
 	local root, humanoid, character = rootPart()
 	local lot = myLot()
 	if not root or not humanoid or not lot then
 		return false
 	end
 	local skip = { character, lot:FindFirstChild("Objects"), lot:FindFirstChild("Cables") }
+	for _, item in ipairs(ignore or {}) do
+		table.insert(skip, item)
+	end
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = skip
@@ -1639,7 +1645,7 @@ end
 -- Instead of Walking is on (and there's a clear spot), else a normal walk. A
 -- wall in the way: opens a shut door by you or the target and walks a path
 -- through the doorway.
-local function walkNear(model, gap)
+local function walkNear(model, gap, ignore)
 	local root, humanoid = rootPart()
 	if not root or not humanoid then
 		return false
@@ -1656,7 +1662,7 @@ local function walkNear(model, gap)
 		if away <= gap + 1 and up <= 8 then
 			return true
 		end
-		if teleportNear(target, gap, facing) then
+		if teleportNear(target, gap, facing, ignore) then
 			local now = typeof(model) == "Vector3" and model or model:GetPivot().Position
 			local upNow = math.abs(root.Position.Y - now.Y)
 			local awayNow = (Vector3.new(now.X, 0, now.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
@@ -1723,6 +1729,8 @@ local function walkNear(model, gap)
 	end
 	return false
 end
+
+STATE.walkNear = walkNear
 
 -- Shuts the doors the hub opened on the way (not the cooling doors), once
 -- you're clear of the doorway.
@@ -12050,6 +12058,70 @@ do
 		local ok, code, why = invoke(remote, ...)
 		return ok == true, code, why
 	end
+	-- Out at the range: teleport too (with Teleport Instead of Walking on),
+	-- looking past the rocket and the consoles for the ground.
+	-- Out at the range: a teleport too (with Teleport Instead of Walking on).
+	-- Finds clear ground `near` to `far` studs from the spot, never inside the
+	-- rocket, and looks past the rocket and the console itself for the ground.
+	-- Everything there is checked by distance (Fit 12, consoles 14, hand
+	-- checks 30), so a few studs further out is fine.
+	local function rangeTeleport(at, near, far, extra)
+		local root, humanoid, character = rootPart()
+		local range = myRange()
+		if STATE.fastMoves ~= true or not root or not humanoid or not character or not range then
+			return false
+		end
+		local skip = { character }
+		for _, item in ipairs({ range:FindFirstChild("Rocket"), extra }) do
+			table.insert(skip, item)
+		end
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = skip
+		params.RespectCanCollide = true
+		local overlap = OverlapParams.new()
+		overlap.FilterType = Enum.RaycastFilterType.Exclude
+		overlap.FilterDescendantsInstances = { character }
+		overlap.RespectCanCollide = true
+		local hip = humanoid.HipHeight + root.Size.Y / 2
+		local ground = Workspace:Raycast(at + Vector3.new(0, 6, 0), Vector3.new(0, -30, 0), params)
+		local groundY = ground and ground.Normal.Y > 0.7 and ground.Position.Y or at.Y - 3
+		local flat = Vector3.new(at.X, 0, at.Z)
+		local me = Vector3.new(root.Position.X, 0, root.Position.Z)
+		local toMe = (me - flat).Magnitude > 0.1 and (me - flat).Unit or Vector3.new(1, 0, 0)
+		for _, radius in ipairs({ near, (near + far) / 2, far }) do
+			for turn = 0, 15 do
+				local angle = math.rad(math.ceil(turn / 2) * 22.5 * (turn % 2 == 0 and 1 or -1))
+				local dir = Vector3.new(toMe.X * math.cos(angle) - toMe.Z * math.sin(angle), 0, toMe.X * math.sin(angle) + toMe.Z * math.cos(angle))
+				local point = flat + dir * radius
+				local hit = Workspace:Raycast(Vector3.new(point.X, groundY + 5, point.Z), Vector3.new(0, -10, 0), params)
+				if hit and hit.Normal.Y > 0.7 and math.abs(hit.Position.Y - groundY) < 2 then
+					local body = Workspace:GetPartBoundsInBox(CFrame.new(hit.Position + Vector3.new(0, 2.7, 0)), Vector3.new(2, 4.6, 2), overlap)
+					if #body == 0 then
+						local stand = hit.Position + Vector3.new(0, hip, 0)
+						character:PivotTo(CFrame.new(stand) * (root.CFrame - root.CFrame.Position))
+						root.AssemblyLinearVelocity = Vector3.zero
+						humanoid:MoveTo(stand)
+						task.wait(0.3)
+						return true
+					end
+				end
+			end
+		end
+		return false
+	end
+	local function goTo(at, gap, extra, far)
+		if rangeTeleport(at, gap, far or gap + 4, extra) then
+			return true
+		end
+		local range = myRange()
+		local ignore = { extra }
+		if range and range:FindFirstChild("Rocket") then
+			table.insert(ignore, 1, range.Rocket)
+		end
+		return walkNear(at, gap, ignore)
+	end
+	rocket.goTo = goTo
 	local function snap(m, d)
 		local ok, s = pcall(m.Read.Snap, LocalPlayer, d)
 		elevate()
@@ -12533,7 +12605,7 @@ do
 		rocket.lastText = "Fitting the flight computer"
 		local fitted, code, why
 		for _, gap in ipairs({ 6, 4, 8 }) do
-			walkNear(at, gap)
+			goTo(at, gap, nil, 10)
 			task.wait(0.4)
 			fitted, code, why = ask("RocketIntent", "Fit")
 			if fitted then
@@ -12559,14 +12631,14 @@ do
 	end
 	local function console(range, name)
 		local part = range:FindFirstChild(name, true)
-		return part and (part:IsA("BasePart") and part.Position or part:GetPivot().Position)
+		return part and (part:IsA("BasePart") and part.Position or part:GetPivot().Position), part
 	end
 	local function fireTest(range, test, consoleName)
-		local at = console(range, consoleName)
+		local at, part = console(range, consoleName)
 		if not at then
 			return false, "Can't find the " .. consoleName
 		end
-		walkNear(at, 5)
+		goTo(at, 4, part, 10)
 		task.wait(0.4)
 		local ok, code, why = ask("RocketIntent", "Fire", test)
 		return ok, why or code
@@ -12757,7 +12829,7 @@ do
 						if math.floor(done / 2 ^ (k - 1)) % 2 == 0 and point and point:IsA("Attachment") and (rocket.handTries[key] or 0) < 3 then
 							rocket.handTries[key] = (rocket.handTries[key] or 0) + 1
 							rocket.lastText = string.format("Checking the %s by hand (%d of %d)", sectionName(m, def.Id), k, points)
-							walkNear(point.WorldPosition, 4)
+							goTo(point.WorldPosition, 4, nil, 12)
 							task.wait(m.Bal.Hand.Hold or 1.5)
 							ask("RocketIntent", "Hand", def.Id, k)
 							return true
@@ -12898,9 +12970,9 @@ do
 			return false
 		end
 		if onPad then
-			local at = console(range, "LaunchConsole")
+			local at, part = console(range, "LaunchConsole")
 			if at then
-				walkNear(at, 5)
+				goTo(at, 4, part, 10)
 				task.wait(0.4)
 			end
 			local ok, code, why = ask("FlightIntent", "Launch")
@@ -13113,7 +13185,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.2"
+STATE.version = "1.4.3"
 
 if running() then
 	elevate()
