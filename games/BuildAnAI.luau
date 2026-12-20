@@ -13144,6 +13144,19 @@ do
 			end
 		end)
 		rig.busy, build.busy = false, false
+		-- Nothing left to do out at the range: teleport back home to your
+		-- building instead of standing out there.
+		if ok and rocket.waitText ~= "" and STATE.fastMoves == true then
+			local lot = myLot()
+			local spawn = lot and lot:FindFirstChild("Building") and lot.Building:FindFirstChild("Spawn")
+			local root = rootPart()
+			if spawn and root then
+				local home = spawn:GetPivot().Position
+				if (Vector3.new(home.X, 0, home.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude > 150 then
+					pcall(walkNear, home + Vector3.new(0, 2, 0), 3)
+				end
+			end
+		end
 		if not ok then
 			STATE.lastError = tostring(err)
 			rocket.lastText = "Rocket: " .. tostring(err)
@@ -13275,7 +13288,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.6"
+STATE.version = "1.4.7"
 
 if running() then
 	elevate()
