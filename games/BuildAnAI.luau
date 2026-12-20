@@ -11379,7 +11379,7 @@ local function installHub()
 		rigInfo = info(rigBox, "Your PCs", "Loading...")
 
 		local rocketBox = section(aiTab, "Rocket Program", "rocket")
-		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at the normal pace (the fastest way to get a rocket into space, by the game's own maths), has it inspected, checks it by hand and fixes what's found. Then the engine test fire, three hand-built flight computers, roll out, static fire and launch. Needs the rocket range built")
+		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at the normal pace (the fastest way to get a rocket into space, by the game's own maths), checks it by hand and fixes the serious defects. Each step runs as soon as the game allows it: engine test fire, three hand-built flight computers, roll out, static fire and launch. Closes the test result cards for you. Needs the rocket range built")
 		rocketInfo = info(rocketBox, "Your rocket", "Loading...")
 
 		local lightBox = section(aiTab, "Lights", "lightbulb")
@@ -12013,8 +12013,8 @@ end
 --  * Lots: orders the material for every section, checks each delivery for a
 --    visible flaw, has your engineers check it too, and sends a bad lot back
 --    (a warranty replaces it free).
---  * Building: orders each section at the normal pace, has the engineers
---    inspect every finished section once, checks its 3 points by hand (free,
+--  * Building: orders each section at the normal pace, checks it by hand
+--    (its 3 points: free,
 --    no engineer time) and fixes what is found. Measured with the game's own
 --    risk maths (2026-12-20, 12 engineers): careful pace + 2 inspections took
 --    7.9 h a rocket and 11.3 h on average to reach space counting failed
@@ -12022,11 +12022,13 @@ end
 --    Rush is faster to build but fails so often that it's slower overall.
 --  * Testing and flying: engine test fire, three hand-built flight computers,
 --    roll out, static fire, launch, then repairs and bringing the booster back.
-STATE.rocket = { nextAt = 0, lastText = "", signed = 0, lots = 0, sentBack = 0, sections = 0, fixed = 0, fires = 0, launches = 0, computers = 0, looked = {}, checked = {}, inspected = {}, paced = {}, handTries = {}, waitText = "" }
+STATE.rocket = { nextAt = 0, lastText = "", signed = 0, lots = 0, sentBack = 0, sections = 0, fixed = 0, fires = 0, launches = 0, computers = 0, looked = {}, checked = {}, inspected = {}, paced = {}, handTries = {}, cancelled = {}, waitText = "" }
 do
 	local rocket = STATE.rocket
 	local PACE = "Steady"
-	local INSPECTIONS = 1
+	-- Engineer inspections: none. By the game's own risk maths they cost more
+	-- time than the flights they save (the free hand checks stay).
+	local INSPECTIONS = 0
 	local mods
 	local function load()
 		if mods then
@@ -12735,7 +12737,12 @@ do
 
 	-- Whether a section has been through this test (the game keeps a list).
 	local function wasFired(section, test)
-		for _, entry in ipairs(section and type(section.Fires) == "table" and section.Fires or {}) do
+		local fires = section and type(section.Fires) == "table" and section.Fires or {}
+		-- The game keeps a count per test: { EngineFire = 1 }.
+		if (tonumber(fires[test]) or 0) > 0 then
+			return true
+		end
+		for _, entry in ipairs(fires) do
 			if entry == test or (type(entry) == "table" and (entry.Test == test or entry.Kind == test or entry.Id == test)) then
 				return true
 			end
@@ -12771,7 +12778,15 @@ do
 		end
 		-- 3. Defects that have been found: fix them.
 		for _, def in ipairs(m.Bal.Sections) do
-			if v.Sections[def.Id] and R.CanFixAll(v, def.Id, ctx) then
+			-- Only serious defects: a minor one rarely matters, and fixing it
+			-- holds the rocket on the floor.
+			local serious = false
+			for _, issue in ipairs(v.Issues or {}) do
+				if type(issue) == "table" and issue.Section == def.Id and issue.Sev ~= "Minor" and not issue.Fixed then
+					serious = true
+				end
+			end
+			if serious and v.Sections[def.Id] and R.CanFixAll(v, def.Id, ctx) then
 				local ok, reply = ask("RocketIntent", "FixAll", def.Id)
 				if ok then
 					rocket.fixed += 1
@@ -12923,15 +12938,37 @@ do
 		if bay and (tonumber(bay.Done) or 0) > 0 and not (head and (head.Section == "EngineBay" or head.What == "EngineBay")) and engineTest() then
 			return true
 		end
-		if #(v.Queue or {}) > 0 then
-			rocket.waitText = string.format("Engineers working: %d job%s on the board", #v.Queue, #v.Queue == 1 and "" or "s")
-			return false
+		-- Wait for builds, repairs and fixes of serious defects. Leftover
+		-- inspections and fixes of minor defects don't hold the rocket up: the
+		-- game says roll out as soon as every section is built.
+		local serious = false
+		for _, issue in ipairs(v.Issues or {}) do
+			if type(issue) == "table" and issue.Sev ~= "Minor" and not issue.Fixed then
+				serious = true
+			end
 		end
-		if not R.AllBuilt(v) then
+		local blocking, optional = 0, {}
+		for _, item in ipairs(v.Queue or {}) do
+			if item.Kind == "Inspect" or (item.Kind == "Fix" and not serious) then
+				table.insert(optional, item)
+			else
+				blocking += 1
+			end
+		end
+		if blocking > 0 or not R.AllBuilt(v) then
+			rocket.waitText = string.format("Engineers working: %d job%s on the board", #(v.Queue or {}), #(v.Queue or {}) == 1 and "" or "s")
 			return false
 		end
 		if engineTest() then
 			return true
+		end
+		-- Take the leftover checks off the board before the rocket leaves.
+		for _, item in ipairs(optional) do
+			if not rocket.cancelled[tostring(item.Id)] then
+				rocket.cancelled[tostring(item.Id)] = true
+				ask("RocketIntent", "Cancel", item.Id)
+				task.wait(0.3)
+			end
 		end
 		-- 7. Three flight computers (fewer works, but the game warns it's risky).
 		local rated = tonumber(m.Bal.Computers.Rated) or 3
@@ -12982,6 +13019,14 @@ do
 			return false
 		end
 		if onPad then
+			-- The game opens launches with its own update (Part 2, Sat 26 Dec
+			-- 2026). Until then the rocket waits on the pad, ready to fly.
+			if LocalPlayer:GetAttribute("RocketFlightOpen") ~= true then
+				rocket.waitText = "Ready to fly: the game opens launches in its next update"
+				rocket.lastText = rocket.waitText
+				rocket.nextAt = os.clock() + 60
+				return false
+			end
 			local at, part = console(range, "LaunchConsole")
 			if at then
 				goTo(at, 4, part, 10)
@@ -13013,7 +13058,40 @@ do
 		return false
 	end
 
+	-- The test and flight result cards stay up in the middle of the screen
+	-- until you press Close: close them after a few seconds.
+	local function closeResult()
+		local gui = LocalPlayer:FindFirstChild("PlayerGui")
+		local sheets = gui and gui:FindFirstChild("ProgramFrame")
+		sheets = sheets and sheets:FindFirstChild("Sheets", true)
+		local result = sheets and sheets:FindFirstChild("Result")
+		local done = result and result:FindFirstChild("Done", true)
+		local shown = result and result:IsA("GuiObject") and result.Visible
+		local at = result and result.Parent
+		while shown and at and at ~= gui do
+			if (at:IsA("GuiObject") and not at.Visible) or (at:IsA("ScreenGui") and not at.Enabled) then
+				shown = false
+			end
+			at = at.Parent
+		end
+		if not shown or not done then
+			rocket.resultSince = nil
+			return
+		end
+		rocket.resultSince = rocket.resultSince or os.clock()
+		if os.clock() - rocket.resultSince > 5 and typeof(getconnections) == "function" then
+			rocket.resultSince = nil
+			for _, connection in ipairs(getconnections(done.Activated)) do
+				pcall(function()
+					connection:Fire()
+				end)
+			end
+		end
+	end
 	function rocket.step()
+		if STATE.autoRocket == true then
+			pcall(closeResult)
+		end
 		if STATE.autoRocket ~= true or os.clock() < rocket.nextAt then
 			return
 		end
@@ -13197,7 +13275,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.4"
+STATE.version = "1.4.6"
 
 if running() then
 	elevate()
