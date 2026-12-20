@@ -58,6 +58,7 @@ local STATE = {
 	tossMinutes = 2,
 	playAbuse = true,
 	blizzardToss = true,
+	meteorToss = true,
 	autoUpgradeBench = true,
 	autoUnlockSlots = true,
 	autoEquipBest = true,
@@ -140,6 +141,7 @@ local FLAG_KEYS = {
 	LeaderboardMode = "leaderboardMode",
 	PlayAbuse = "playAbuse",
 	BlizzardToss = "blizzardToss",
+	MeteorToss = "meteorToss",
 	AutoUpgradeBench = "autoUpgradeBench",
 	AutoUnlockSlots = "autoUnlockSlots",
 	AutoEquipBest = "autoEquipBest",
@@ -472,6 +474,32 @@ local function blizzardText()
 	return "Next Blizzard in " .. clockText(left)
 end
 STATE.blizzardText = blizzardText
+
+-- Meteor Shower (20 Dec update): every 15 minutes for 5 minutes (skipped on the
+-- hour). Each toss in it has a 25% chance of a Meteor pet (x1.5 cash). Your own
+-- shower (player attr MeteorUntil) counts too: Config.meteorShower covers both.
+local function meteor()
+	if not Config or type(Config.meteorShower) ~= "function" then
+		return nil, 0
+	end
+	local ok, shower, left = pcall(Config.meteorShower)
+	if not ok or shower == nil then
+		return nil, 0
+	end
+	return shower == true, tonumber(left) or 0
+end
+
+local function meteorText()
+	local shower, left = meteor()
+	if shower == nil then
+		return "No Meteor Shower event"
+	end
+	if shower then
+		return "METEOR SHOWER NOW (" .. clockText(left) .. " left)"
+	end
+	return "Next Meteor Shower in " .. clockText(left)
+end
+STATE.meteorText = meteorText
 
 -- Tossing --------------------------------------------------------------------
 -- The hub uses the game's own toss: Toss.begin() opens the meter and the game's
@@ -1742,6 +1770,9 @@ local function decideMode()
 	end
 	if STATE.blizzardToss and canToss and blizzard() == true and not boardOn("Highest Throw") then
 		return "toss", "Blizzard (frozen pets)"
+	end
+	if STATE.meteorToss and canToss and meteor() == true and not boardOn("Highest Throw") then
+		return "toss", "Meteor Shower (meteor pets)"
 	end
 	if boardOn("Highest Throw") then
 		local ready, height = recordReady(d)
@@ -3356,7 +3387,7 @@ local function installHub()
 		boardInfo = info(liveBox, "Live", "Loading the boards...")
 	end
 
-	local abuseInfo, blizzardInfo
+	local abuseInfo, blizzardInfo, meteorInfo
 	do
 		local abuseBox = section(abuseTab, "Admin Abuse", "zap")
 		toggle(abuseBox, "Play Admin Abuse", "playAbuse", "When Admin Abuse starts: Strength abuse = lift, Luck / Cash / Triple Toss / 100x Luck Tosses / 2x Presents = toss non-stop. Goes back to normal after")
@@ -3366,7 +3397,12 @@ local function installHub()
 		toggle(stormBox, "Toss During Blizzards", "blizzardToss", "A Blizzard comes every 30 minutes for 5 minutes and can freeze your pets (x2). The hub tosses the whole storm")
 		blizzardInfo = info(stormBox, "Storm", "Checking...")
 
+		local meteorBox = section(abuseTab, "Meteor Shower", "flame")
+		toggle(meteorBox, "Toss During Meteor Showers", "meteorToss", "A Meteor Shower comes every 15 minutes for 5 minutes. Each toss has a 25% chance of a Meteor pet (x1.5 cash). The hub tosses the whole shower")
+		meteorInfo = info(meteorBox, "Shower", "Checking...")
+
 		local newsBox = section(abuseTab, "Update", "newspaper")
+		info(newsBox, "20 Dec update", "Meteor Showers every 15 minutes (Meteor pets earn x1.5), a free Stardust Egg every 12 hours, the Zenith and Ascendant bars, and cheaper Present Shop prices. The hub does all of it.")
 		info(newsBox, "13 Dec update", "New top arena, new bars (the top ones need a level too), a new x10,935 trail and the Present Shop: spend the presents you pop on eggs, Lucky Throws and 10 Mystery Boxes a day. The hub does all of it.")
 	end
 
@@ -3643,7 +3679,7 @@ local function installHub()
 			clockText(elapsed)
 		))
 		local storm = blizzard()
-		setInfo(abuseCard, STATE.abuseText() .. "\n" .. STATE.blizzardText() .. (STATE.playAbuse and "" or "\nPlay Admin Abuse is off"))
+		setInfo(abuseCard, STATE.abuseText() .. "\n" .. STATE.blizzardText() .. "\n" .. STATE.meteorText() .. (STATE.playAbuse and "" or "\nPlay Admin Abuse is off"))
 		local lines = {
 			string.format("Tosses %d (%d perfect, %d lucky, %d in Admin Abuse)", stats.tosses, stats.perfects, stats.lucky, stats.abuseTosses),
 			string.format("Strength +%s  ·  2x bubbles %d  ·  Reveals skipped %d", shortNumber(stats.strengthGained), stats.bubbles, stats.skips),
@@ -3672,6 +3708,7 @@ local function installHub()
 		end
 		setInfo(abuseInfo, table.concat(abuseLines, "\n"))
 		setInfo(blizzardInfo, STATE.blizzardText() .. (storm and STATE.blizzardToss and "\nTossing for frozen pets" or ""))
+		setInfo(meteorInfo, STATE.meteorText() .. (meteor() and STATE.meteorToss and "\nTossing for meteor pets" or ""))
 		setInfo(boardInfo, boardText())
 		if STATE.leaderboardMode then
 			local modeLines = { "Climbing " .. tostring(STATE.boardTarget), tostring(STATE.detail ~= "" and STATE.detail or STATE.status) }
@@ -3797,7 +3834,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.0"
+STATE.version = "1.6.1"
 
 if running() then
 	elevate()
