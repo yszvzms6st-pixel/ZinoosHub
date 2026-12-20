@@ -65,6 +65,7 @@ local STATE = {
 	snowGlobe = true,
 	gunGame = true,
 	gunGameGoal = "Highest Wave",
+	goldMine = true,
 	frostEvent = true,
 	adminAbuse = true,
 	autoEquip = true,
@@ -154,6 +155,7 @@ local FLAG_KEYS = {
 	HuntWeather = "huntWeather",
 	SnowGlobe = "snowGlobe",
 	GunGame = "gunGame",
+	GoldMine = "goldMine",
 	FrostEvent = "frostEvent",
 	AdminAbuse = "adminAbuse",
 	AutoEquip = "autoEquip",
@@ -1736,6 +1738,10 @@ local function buyGun(gun)
 	if STATE.buying == true or attr("GunGame") == true then
 		return false
 	end
+	local gmStep = attr("GMStep")
+	if type(gmStep) == "string" and gmStep ~= "None" then
+		return false
+	end
 	local pad = gunPad()
 	local _, root = character()
 	if not pad or not root then
@@ -2675,10 +2681,12 @@ do
 		return attr("GunGame") == true
 	end
 	STATE.inGunGame = inside
+	STATE.gunGamePortal = portal
 	-- Highest Wave: survive first, kills second.
 	function gg.pushing()
 		return STATE.gunGameGoal ~= "Candy Canes"
 	end
+	STATE.gunGamePushing = gg.pushing
 
 	-- The game's plan: every gun with its damage, speed and kills needed.
 	local planRaw, plan
@@ -3399,7 +3407,606 @@ do
 	end
 end
 
+-- Gold Mine (the Goblin Mine rift). Every half hour (:00 and :30) a rift opens
+-- for 5 minutes on the shooting line. One shot takes you in. Then the game's
+-- steps, in order: go to the campfire, shoot goblins for coal (it feeds the fire
+-- by itself), grab the flamethrower, light it on the pad, melt the ice gate,
+-- walk the caves, then melt the ice shards in the mine. Every 30 shards fill the
+-- candy press, and a pull of its lever makes 600 Candy Canes into your sack. The
+-- shards grow back, so it keeps melting and pressing for the whole visit, then
+-- slides home with the sack (paid out at the bottom) and goes back through the
+-- rift in time for the next one.
+local stepGoldMine
+do
+	local folder = Shared:FindFirstChild("GoldMine")
+	local GMConfig = folder and gameModule(folder, "Config")
+	local GMSchedule = folder and gameModule(folder, "Schedule")
+	local gm = {
+		joinAt = 0, enteredAt = nil, stepName = "None", stepSince = os.clock(), presses = 0, made = 0, paid = 0,
+		canesBefore = nil, lastSync = 0, slideFrom = nil, leaving = false, homeAt = 0, sellAt = 0,
+	}
+	local function gmNow()
+		if GMSchedule and type(GMSchedule.now) == "function" then
+			local ok, value = pcall(GMSchedule.now)
+			if ok and tonumber(value) then
+				return value
+			end
+		end
+		return Workspace:GetServerTimeNow()
+	end
+	-- open?, and the time that changes (closing time when open, next opening when shut).
+	local function riftOpen(at)
+		if not GMSchedule or type(GMSchedule.open) ~= "function" then
+			return false, nil
+		end
+		local ok, open, untilAt = pcall(GMSchedule.open, at)
+		if not ok then
+			return false, nil
+		end
+		return open == true, tonumber(untilAt)
+	end
+	local function step()
+		local value = attr("GMStep")
+		return type(value) == "string" and value or "None"
+	end
+	local function inside()
+		return step() ~= "None"
+	end
+	STATE.inGoldMine = inside
+	local function cfg(group, key, default)
+		local t = GMConfig and GMConfig[group]
+		local v = type(t) == "table" and t[key] or nil
+		return v ~= nil and v or default
+	end
+	local function marker(name)
+		local mine = Workspace:FindFirstChild("GoldMine")
+		local markers = mine and mine:FindFirstChild("Markers")
+		return markers and markers:FindFirstChild(name)
+	end
+	local function where(inst)
+		if not inst then
+			return nil
+		end
+		if inst:IsA("BasePart") then
+			return inst.Position
+		end
+		if inst:IsA("Model") then
+			local ok, pivot = pcall(inst.GetPivot, inst)
+			return ok and pivot.Position or nil
+		end
+		return nil
+	end
+	local function remote(name)
+		local r = Remotes:FindFirstChild(name)
+		return r and r:IsA("RemoteEvent") and r or nil
+	end
+	-- Inside the mine the hub moves you straight to each spot (the camp, the
+	-- gate, the mine and the slide are hundreds of studs apart).
+	local function place(pos, look)
+		local _, root = character()
+		if not root or not pos then
+			return false
+		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = look and CFrame.lookAt(pos, Vector3.new(look.X, pos.Y, look.Z)) or CFrame.new(pos)
+		return true
+	end
+	-- Keeps you floating on one spot while the flame works (shards sit on
+	-- rocks and roofs with nothing to stand on).
+	local function hold(cf, seconds, every)
+		local stop = os.clock() + seconds
+		local nextBeat = 0
+		while os.clock() < stop and running() and STATE.goldMine == true do
+			local _, root = character()
+			if root then
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.CFrame = cf
+			end
+			if every and os.clock() >= nextBeat then
+				nextBeat = os.clock() + 0.4
+				every()
+			end
+			RunService.Heartbeat:Wait()
+		end
+	end
+	local function flamer()
+		local char = LocalPlayer.Character
+		local tool = char and char:FindFirstChild("Flamethrower")
+		if tool and tool:IsA("Tool") then
+			return tool, true
+		end
+		local pack = LocalPlayer:FindFirstChildOfClass("Backpack")
+		tool = pack and pack:FindFirstChild("Flamethrower")
+		return tool and tool:IsA("Tool") and tool or nil, false
+	end
+	local function holdFlamer()
+		local tool, held = flamer()
+		local _, _, hum = character()
+		if tool and not held and hum then
+			pcall(hum.EquipTool, hum, tool)
+		end
+		return tool ~= nil
+	end
+	local function flame(on, dir)
+		local torch = remote("GoldMineTorch")
+		if not torch then
+			return
+		end
+		if dir then
+			pcall(torch.FireServer, torch, "aim", dir)
+		end
+		if on ~= nil then
+			pcall(torch.FireServer, torch, "fire", on)
+		end
+	end
+	-- Melts one thing (the gate or a shard): stand next to it, flame on, hold
+	-- the flame on it a little past the game's melt time, then tell it done.
+	local melted = {}
+	local function melt(name, target, seconds, standOff)
+		local heat = remote("GoldMineMelt")
+		local _, root = character()
+		if not heat or not root or not target then
+			return false
+		end
+		local centre = where(marker("MineZone")) or target
+		local away = Vector3.new(centre.X - target.X, 0, centre.Z - target.Z)
+		away = away.Magnitude > 0.1 and away.Unit or Vector3.new(0, 0, -1)
+		local from = target + away * standOff
+		local cf = CFrame.lookAt(from, target)
+		local dir = (target - from).Unit
+		melted[name] = nil
+		hold(cf, 0.3)
+		flame(true, dir)
+		pcall(heat.FireServer, heat, "heat", name, true)
+		hold(cf, seconds, function()
+			flame(nil, dir)
+		end)
+		pcall(heat.FireServer, heat, "done", name)
+		local waited = os.clock()
+		while melted[name] == nil and os.clock() - waited < 0.6 do
+			hold(cf, 0.05)
+		end
+		return melted[name] == true
+	end
+	local listening = false
+	local function listen()
+		if listening then
+			return
+		end
+		local heat = remote("GoldMineMelt")
+		local sell = remote("GoldMineSell")
+		if not heat then
+			return
+		end
+		listening = true
+		trackConnection(heat.OnClientEvent:Connect(function(kind, name, ok)
+			if kind == "spike" and type(name) == "string" then
+				melted[name] = ok == true
+			elseif kind == "gate" then
+				melted.Gate = name == true
+			end
+		end))
+		if sell then
+			trackConnection(sell.OnClientEvent:Connect(function(kind, amount)
+				if kind == "Sold" and tonumber(amount) then
+					gm.paid += tonumber(amount)
+				end
+			end))
+		end
+	end
+	-- The slide home takes 5% of the sack for every block you hit (up to 40%).
+	-- The game's own slide runs the ride; this keeps its hits from counting.
+	local guard = genv.ZinoosGoldMineGuard
+	if type(guard) ~= "table" then
+		guard = { on = false }
+		genv.ZinoosGoldMineGuard = guard
+	end
+	guard.on = false
+	local function guardSlide(on)
+		guard.on = on
+		if not on or guard.hooked then
+			return
+		end
+		if typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function" then
+			return
+		end
+		local slide = remote("GoldMineSlide")
+		if not slide then
+			return
+		end
+		guard.remote = slide
+		local wrap = typeof(newcclosure) == "function" and newcclosure or function(f)
+			return f
+		end
+		local ok = pcall(function()
+			local old
+			old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+				if guard.on and self == guard.remote and getnamecallmethod() == "FireServer" then
+					local what = ...
+					if what == "Hit" then
+						return nil
+					elseif what == "Finish" then
+						return old(self, "Finish", 0)
+					end
+				end
+				return old(self, ...)
+			end))
+		end)
+		guard.hooked = ok
+	end
+	hubCleanup(function()
+		guard.on = false
+		pcall(flame, false)
+	end)
+
+	-- When to slide out: in time to catch the next rift (or the Christmas
+	-- Portal when the Gun Game is going for the best wave), and always before
+	-- the game's own time limit on a visit.
+	local function leaveAt()
+		local limit = (gm.enteredAt or gmNow()) + (tonumber(cfg("Run", "MaxSeconds", 2700)) or 2700) - 100
+		local open, at = riftOpen()
+		local nextOpen = at
+		if open and at then
+			local _, after = riftOpen(at + 1)
+			nextOpen = after
+		end
+		local by = limit
+		if nextOpen then
+			by = math.min(by, nextOpen - 25)
+		end
+		if STATE.gunGame == true and type(STATE.gunGamePortal) == "function" and type(STATE.gunGamePushing) == "function" and STATE.gunGamePushing() then
+			local portalOpen, portalAt = STATE.gunGamePortal()
+			if not portalOpen and portalAt and portalAt > gmNow() then
+				by = math.min(by, portalAt - 25)
+			end
+		end
+		return by
+	end
+	STATE.goldMineLeaveAt = leaveAt
+
+	local function enter()
+		local rift = Workspace:FindFirstChild("GoldMineRift")
+		if not rift or not rift:IsA("BasePart") or rift:GetAttribute("Open") ~= true then
+			return false
+		end
+		STATE.status = "Gold Mine  ·  shooting the rift"
+		leaveScope()
+		leaveTraining()
+		gm.canesBefore = tonumber(attr("CandyCanes")) or 0
+		local hits = tonumber(GMConfig and GMConfig.RiftHits) or 1
+		for _ = 1, math.max(hits, 1) + 1 do
+			fire("ShotTarget", rift, rift.Position)
+			local asked = os.clock()
+			while running() and not inside() and os.clock() - asked < 0.5 do
+				task.wait(0.1)
+			end
+			if inside() then
+				break
+			end
+		end
+		local asked = os.clock()
+		while running() and not inside() and os.clock() - asked < 6 do
+			task.wait(0.2)
+		end
+		if not inside() then
+			gm.joinAt = os.clock() + 15
+			return false
+		end
+		gm.enteredAt = gmNow()
+		gm.leaving = false
+		gm.presses, gm.made, gm.paid = 0, 0, 0
+		notify("Gold Mine", "In the rift. Making Candy Canes")
+		-- The game plays its tunnel and drops you at the hub.
+		local arrived = os.clock()
+		while running() and os.clock() - arrived < 6 do
+			local _, root = character()
+			local hub = where(marker("HubArrive"))
+			if root and hub and (root.Position - hub).Magnitude < 80 then
+				break
+			end
+			task.wait(0.2)
+		end
+		task.wait(0.5)
+		return true
+	end
+
+	local function shootGoblins()
+		local coal = remote("GoldMineCoal")
+		local camp = Workspace:FindFirstChild("GoldMineCamp")
+		if not coal then
+			return
+		end
+		local shot = false
+		if camp then
+			for _, part in ipairs(camp:GetChildren()) do
+				if step() ~= "Camp" or (tonumber(attr("GMFire")) or 0) >= (tonumber(cfg("Fire", "Sizes", 5)) or 5) or STATE.goldMine ~= true then
+					break
+				end
+				local id = part.Name == "Hit" and part:IsA("BasePart") and part:GetAttribute("Target")
+				if id then
+					shot = true
+					local stamp = Clock and type(Clock.now) == "function" and Clock.now() or gmNow()
+					pcall(coal.FireServer, coal, "hit", id, stamp, part.Position)
+					task.wait(math.max(tonumber(cfg("Coal", "ShotGap", 0.35)) or 0.35, 0.35) + 0.02)
+				end
+			end
+		end
+		if not shot and os.clock() - gm.lastSync > 3 then
+			gm.lastSync = os.clock()
+			pcall(coal.FireServer, coal, "sync")
+			task.wait(0.5)
+		end
+	end
+
+	local function pad()
+		for _, part in ipairs(game:GetService("CollectionService"):GetTagged("GoldMineLightPad")) do
+			if part:IsA("BasePart") then
+				return part
+			end
+		end
+		return nil
+	end
+
+	local function spikeCount()
+		local s = tostring(attr("GMSpikes") or "")
+		local n = 0
+		for i = 1, #s do
+			if s:sub(i, i) == "1" then
+				n += 1
+			end
+		end
+		return n, s
+	end
+
+	local function pull()
+		local cart = remote("GoldMineCart")
+		local press = marker("Press")
+		local at = where(press)
+		if not cart or not at then
+			return false
+		end
+		local before = tonumber(attr("GMCoins")) or 0
+		place(at + Vector3.new(0, 0, -6), at)
+		task.wait(0.4)
+		pcall(cart.FireServer, cart, "press")
+		local asked = os.clock()
+		while running() and os.clock() - asked < 6 do
+			task.wait(0.25)
+			if (tonumber(attr("GMReady")) or 0) <= 0 and (tonumber(attr("GMCoins")) or 0) > before then
+				break
+			end
+		end
+		local got = (tonumber(attr("GMCoins")) or 0) - before
+		if got > 0 then
+			gm.presses += 1
+			gm.made += got
+			return true
+		end
+		return false
+	end
+
+	local function mine()
+		local pressFull = (tonumber(attr("GMPress")) or 0) >= 0.999
+		if gmNow() >= leaveAt() then
+			-- Press what's in it, then slide out.
+			if (tonumber(attr("GMPress")) or 0) > 0 and not gm.leaving then
+				gm.leaving = true
+				STATE.status = "Gold Mine  ·  last pull of the press"
+				pull()
+			end
+			gm.leaving = true
+			local start = marker("SlideStart")
+			local pos = where(start)
+			if pos then
+				STATE.status = "Gold Mine  ·  sliding home with the sack"
+				flame(false)
+				guardSlide(true)
+				gm.slideFrom = tonumber(attr("GMCoins")) or 0
+				place(pos + Vector3.new(0, 2, 0))
+				local asked = os.clock()
+				while running() and step() == "Mine" and os.clock() - asked < 4 do
+					task.wait(0.2)
+				end
+			end
+			return
+		end
+		if pressFull then
+			STATE.status = "Gold Mine  ·  pulling the press lever"
+			flame(false)
+			pull()
+			return
+		end
+		local count, spikes = spikeCount()
+		if count == 0 then
+			STATE.status = string.format("Gold Mine  ·  waiting for the shards to grow back  ·  press %d%%", math.floor((tonumber(attr("GMPress")) or 0) * 100))
+			flame(false)
+			task.wait(1)
+			return
+		end
+		holdFlamer()
+		local seconds = (tonumber(cfg("Mine", "MeltSeconds", 1.5)) or 1.5) + 0.15
+		for i = 1, #spikes do
+			if not running() or STATE.goldMine ~= true or step() ~= "Mine" then
+				break
+			end
+			if (tonumber(attr("GMPress")) or 0) >= 0.999 or gmNow() >= leaveAt() then
+				break
+			end
+			if tostring(attr("GMSpikes") or ""):sub(i, i) == "1" then
+				local name = string.format("Spike_%02d", i)
+				local target = where(marker(name))
+				if target then
+					STATE.status = string.format("Gold Mine  ·  melting shards  ·  press %d%%  ·  %s canes in the sack", math.floor((tonumber(attr("GMPress")) or 0) * 100), shortNumber(attr("GMCoins") or 0))
+					melt(name, target, seconds, 7)
+				end
+			end
+		end
+	end
+
+	function stepGoldMine()
+		local now = step()
+		if now ~= gm.stepName then
+			gm.stepName = now
+			gm.stepSince = os.clock()
+		end
+		if now == "None" then
+			guardSlide(false)
+			if STATE.goldMine ~= true or STATE.buying == true or os.clock() < gm.joinAt or inSnowGlobe() then
+				return false
+			end
+			if type(STATE.inGunGame) == "function" and STATE.inGunGame() then
+				return false
+			end
+			local open, closesAt = riftOpen()
+			if not open or not closesAt or closesAt - gmNow() < 15 then
+				return false
+			end
+			if not character() then
+				return false
+			end
+			listen()
+			enter()
+			return true
+		end
+		if STATE.goldMine ~= true then
+			STATE.status = "In the Gold Mine (Auto Gold Mine is off)"
+			return true
+		end
+		listen()
+		gm.enteredAt = gm.enteredAt or gmNow()
+		if not character() then
+			task.wait(0.5)
+			return true
+		end
+		local since = os.clock() - gm.stepSince
+		if now == "Hub" then
+			flame(false)
+			guardSlide(false)
+			if gm.leaving or gmNow() >= leaveAt() then
+				-- Sold: back through the rift to the shooting line.
+				STATE.status = "Gold Mine  ·  going home"
+				local warp = remote("GoldMineWarp")
+				local prompt = Workspace:FindFirstChild("GoldMineHomeRiftPrompt")
+				local at = where(prompt) or where(marker("HubRiftHome"))
+				if warp and at and os.clock() >= gm.homeAt then
+					gm.homeAt = os.clock() + 8
+					place(at + Vector3.new(0, -1, 4), at)
+					task.wait(0.4)
+					pcall(warp.FireServer, warp, "Home")
+					local asked = os.clock()
+					while running() and inside() and os.clock() - asked < 8 do
+						task.wait(0.25)
+					end
+					if not inside() then
+						local won = (tonumber(attr("CandyCanes")) or 0) - (gm.canesBefore or 0)
+						notify("Gold Mine", string.format("Back home  ·  +%s Candy Canes", shortNumber(math.max(won, gm.paid))))
+						gm.enteredAt, gm.leaving = nil, false
+						gm.joinAt = os.clock() + 20
+					end
+				end
+				task.wait(0.5)
+				return true
+			end
+			STATE.status = "Gold Mine  ·  going to the campfire"
+			local fireAt = where(pad()) or where(marker("CampFire"))
+			if fireAt then
+				place(fireAt + Vector3.new(0, 4, 0))
+			end
+			task.wait(0.6)
+			return true
+		elseif now == "Camp" then
+			local fireAt = where(pad()) or where(marker("CampFire"))
+			local _, root = character()
+			if fireAt and root and (root.Position - fireAt).Magnitude > 9 then
+				place(fireAt + Vector3.new(0, 4, 0))
+			end
+			local sizes = tonumber(cfg("Fire", "Sizes", 5)) or 5
+			if (tonumber(attr("GMFire")) or 0) < sizes then
+				STATE.status = string.format("Gold Mine  ·  shooting goblins for coal  ·  fire %d/%d", tonumber(attr("GMFire")) or 0, sizes)
+				shootGoblins()
+				return true
+			end
+			STATE.status = "Gold Mine  ·  lighting the flamethrower"
+			local torch = remote("GoldMineTorch")
+			if not flamer() and torch then
+				pcall(torch.FireServer, torch, "take")
+				task.wait(0.8)
+			end
+			holdFlamer()
+			if torch and attr("GMTorch") ~= true then
+				pcall(torch.FireServer, torch, "fuel")
+				task.wait(1.2)
+			end
+			return true
+		elseif now == "Torch" then
+			STATE.status = "Gold Mine  ·  melting the ice gate"
+			holdFlamer()
+			local gate = where(marker("IceGate"))
+			if since < 4 then
+				task.wait(math.max(0, 4 - since))
+			end
+			if gate then
+				melt("Gate", gate, (tonumber(cfg("Gate", "Seconds", 3)) or 3) + 0.4, 12)
+				flame(false)
+			end
+			task.wait(0.5)
+			return true
+		elseif now == "Caves" then
+			local need = tonumber(GMConfig and GMConfig.MinTime and GMConfig.MinTime.Caves) or 15
+			STATE.status = string.format("Gold Mine  ·  through the caves  ·  %ds", math.max(0, math.ceil(need + 0.5 - since)))
+			if since >= need + 0.5 then
+				local spawn = where(marker("MineRespawn"))
+				if spawn then
+					place(spawn + Vector3.new(0, 3, 0))
+				end
+				task.wait(1)
+			else
+				task.wait(0.5)
+			end
+			return true
+		elseif now == "Mine" then
+			mine()
+			return true
+		elseif now == "Slide" then
+			STATE.status = "Gold Mine  ·  sliding home with the sack"
+			guardSlide(true)
+			task.wait(0.5)
+			return true
+		elseif now == "Sell" then
+			STATE.status = "Gold Mine  ·  selling the sack"
+			if since > 3 then
+				for _, part in ipairs(game:GetService("CollectionService"):GetTagged("SellPad")) do
+					if part:IsA("BasePart") and part:IsDescendantOf(Workspace) then
+						place(part.Position + Vector3.new(0, 3, 0))
+						break
+					end
+				end
+			end
+			task.wait(0.5)
+			return true
+		end
+		task.wait(0.5)
+		return true
+	end
+
+	STATE.goldMineText = function()
+		local open, at = riftOpen()
+		if inside() then
+			local leave = math.max(0, math.floor(leaveAt() - gmNow()))
+			return string.format("In the mine  ·  %s\n%s canes in the sack  ·  %d presses\nSlides home in %d:%02d", step(), shortNumber(attr("GMCoins") or 0), gm.presses, leave // 60, leave % 60)
+		end
+		if not at then
+			return "The rift isn't running right now"
+		end
+		local left = math.max(0, math.floor(at - gmNow()))
+		return string.format(open and "The rift is open  ·  closes in %d:%02d" or "The rift opens in %d:%02d", left // 60, left % 60)
+	end
+end
+
 local function stepMain()
+	if stepGoldMine() then
+		return
+	end
 	if stepGunGame() then
 		return
 	end
@@ -4895,6 +5502,7 @@ local function installHub()
 	local sessionCard = card(homeTab, "This Session", "Loading...", "clock", Color3.fromHex("#6B7280"))
 	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
 
+	local goldMineInfo
 	local huntInfo, questInfo, gunGameInfo, indexInfo, boardInfo, adminInfo
 	do
 		local huntBox = section(huntTab, "Hunting", "crosshair")
@@ -4930,6 +5538,10 @@ local function installHub()
 			STATE.gunGameGoal = option
 		end)
 		gunGameInfo = info(gunBox, "Christmas Portal", "Loading")
+
+		local mineBox = section(huntTab, "Gold Mine", "pickaxe")
+		toggle(mineBox, "Auto Gold Mine", "goldMine", "Every half hour (:00 and :30) a rift opens on the shooting line. Shoots it, feeds the campfire with goblin coal, lights the flamethrower, melts the gate, then melts ice shards and pulls the candy press for Candy Canes (600 a pull) the whole visit. Slides home without losing any of the sack and goes back in at the next rift. With the Gun Game on Highest Wave it comes out in time for the portal")
+		goldMineInfo = info(mineBox, "Goblin Mine", "Loading")
 
 		local boardBox = section(huntTab, "Leaderboard Mode", "trophy")
 		choice(boardBox, "Leaderboard Mode", "Balanced: hunt and train in turns (best for the Money board). Range: train nonstop, dummies first. Animals Caught: hunt nonstop. Luck: hunt nonstop, shoot the rarest animal, guns first", BOARD_OPTIONS, function()
@@ -5230,6 +5842,9 @@ local function installHub()
 		setInfo(boardInfo, "Mode: " .. tostring(STATE.boardMode) .. "\n" .. STATE.boardText())
 		setInfo(questInfo, STATE.questText())
 		setInfo(gunGameInfo, STATE.gunGameText())
+		if goldMineInfo and type(STATE.goldMineText) == "function" then
+			setInfo(goldMineInfo, STATE.goldMineText())
+		end
 		setInfo(indexInfo, string.format("%d animals still to catch", STATE.indexMissing()))
 		setInfo(petInfo, string.format("%d pets  ·  %d in your pen  ·  %d eggs\nPen earns $%s/s", #list, out, STATE.eggCount(), shortNumber(income)))
 		setInfo(shopInfo, "The hub buys the cheapest upgrade it can afford first.\n" .. tostring(STATE.shopText or ""))
@@ -5320,7 +5935,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.10.1"
+STATE.version = "1.11.0"
 
 if running() then
 	elevate()
