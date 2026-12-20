@@ -8803,6 +8803,50 @@ do
 		return text
 	end
 end
+-- Best pet: with Auto Best Team on, wear the pet that gives the most team
+-- power by the game's own number (Meta.TeamPower). Pets were never swapped.
+do
+	local bp = { nextAt = 0, text = "" }
+	STATE.bestPet = bp
+	function bp.step()
+		if STATE.autoTeam ~= true or os.clock() < bp.nextAt then
+			return
+		end
+		bp.nextAt = os.clock() + 60
+		local d = data()
+		if not d or type(d.petBag) ~= "table" or not Meta or type(Meta.TeamPower) ~= "function" then
+			return
+		end
+		local function power(id)
+			local ok, value = pcall(Meta.TeamPower, setmetatable({ petId = id }, { __index = d }))
+			return ok and tonumber(value) or 0
+		end
+		local current = d.petId ~= "" and d.petId or nil
+		local now = power(current)
+		local bestId, best = nil, now
+		for id in pairs(d.petBag) do
+			if id ~= current then
+				local value = power(id)
+				if value > best then
+					bestId, best = id, value
+				end
+			end
+		end
+		if not bestId or best - now < 1 then
+			bp.text = "Pet: wearing your strongest pet"
+			return
+		end
+		local reply = invoke("Pet", "equip", bestId)
+		if type(reply) == "table" and reply.ok == false then
+			bp.text = "Pet swap refused: " .. replyText(reply)
+			bp.nextAt = os.clock() + 20
+			return
+		end
+		local pet = d.petBag[bestId]
+		bp.text = string.format("Pet: switched to %s (+%s power)", tostring(pet and pet.k or bestId), shortNumber(best - now))
+		noteActivity(bp.text)
+	end
+end
 -- Pixelmas (Christmas event): claim the finished daily quests for Frost
 -- Shards, and (if on) turn them into Mythic Tokens, 800 each, 10 per event.
 do
@@ -8935,7 +8979,7 @@ do
 		return px.text ~= "" and px.text or "Christmas quests: checking..."
 	end
 end
-STATE.version = "1.25.0"
+STATE.version = "1.25.1"
 
 if running() then
 	elevate()
@@ -8987,7 +9031,7 @@ task.spawn(function()
 			STATE.status = modes.busy and ("Paused, still in " .. modes.busy) or "Paused"
 			task.wait(0.5)
 		else
-		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes, STATE.power.step, STATE.arena.step, STATE.dungeon.step, STATE.pixelmas.step }) do
+		for _, step in ipairs({ stepBattle, stepClaims, STATE.stepCodes, stepSummon, stepGrades, stepLevel, stepAwaken, stepTeam, stepPets, stepSkins, stepCrests, stepRamen, stepTavern, stepGuild, stepGear, stepModes, STATE.power.step, STATE.arena.step, STATE.dungeon.step, STATE.pixelmas.step, STATE.bestPet.step }) do
 			local ok, err = pcall(step)
 			if not ok then
 				STATE.lastError = tostring(err)
