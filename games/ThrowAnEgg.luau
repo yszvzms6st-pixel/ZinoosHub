@@ -1223,6 +1223,10 @@ claims.Forever = gameModule(Shared, "Forever")
 claims.PlayGifts = gameModule(Shared, "PlayGifts")
 claims.nextHatch = 0
 claims.nextOffline = 0
+-- Free Stardust Egg (added 19 Dec): one every 12 hours on your plot's stand.
+-- FreeEgg.state(data.FreeEgg, now) == "ready" -> Act "freeEgg" (works from your plot).
+claims.FreeEgg = gameModule(Shared, "FreeEgg")
+claims.nextFreeEgg = 0
 
 -- Pen eggs: a Slots child with State "egg" hatches once its ReadyAt has passed.
 local function stepHatch(force)
@@ -1380,6 +1384,23 @@ local function stepClaims(force)
 			act("playGift", "all")
 			count += #ready
 			noteActivity("Claimed " .. #ready .. " playtime gift" .. (#ready == 1 and "" or "s"))
+		end
+	end
+	local FreeEgg = claims.FreeEgg
+	if FreeEgg and type(FreeEgg.state) == "function" and type(d.FreeEgg) == "table" and (force or os.clock() >= claims.nextFreeEgg) then
+		local ok, st = pcall(FreeEgg.state, d.FreeEgg, workspace:GetServerTimeNow())
+		if ok and st == "ready" and not bagFull() then
+			claims.nextFreeEgg = os.clock() + 60
+			local due = d.FreeEgg.Due
+			act("freeEgg")
+			if waitFor(function()
+				local now = data()
+				return now ~= nil and type(now.FreeEgg) == "table" and now.FreeEgg.Due ~= due
+			end, 4) then
+				count += 1
+				stats.freeEggs = (stats.freeEggs or 0) + 1
+				noteActivity("Opened the free " .. tostring(FreeEgg.NAME or "Stardust Egg"))
+			end
 		end
 	end
 	-- Offline cash: the free claim only (the x10 is a Robux product).
@@ -3645,7 +3666,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.5.0"
+STATE.version = "1.5.1"
 
 if running() then
 	elevate()
