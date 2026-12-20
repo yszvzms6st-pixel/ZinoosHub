@@ -3583,27 +3583,114 @@ do
 		local r = Remotes:FindFirstChild(name)
 		return r and r:IsA("RemoteEvent") and r or nil
 	end
-	-- Inside the mine the hub moves you straight to each spot (the camp, the
-	-- gate, the mine and the slide are hundreds of studs apart).
-	local function place(pos, look)
+	-- Inside the mine the camp, the gate, the shards and the slide are hundreds
+	-- of studs apart, so the hub glides you there: quick, smooth start and stop,
+	-- always upright and facing what you're going to (no snapping, no spinning).
+	local mv = {}
+	function mv.upright(pos, look)
+		if look and Vector3.new(look.X - pos.X, 0, look.Z - pos.Z).Magnitude > 0.05 then
+			return CFrame.lookAt(pos, Vector3.new(look.X, pos.Y, look.Z))
+		end
+		local _, root = character()
+		local face = root and root.CFrame.LookVector or Vector3.new(0, 0, -1)
+		face = Vector3.new(face.X, 0, face.Z)
+		if face.Magnitude < 0.05 then
+			face = Vector3.new(0, 0, -1)
+		end
+		return CFrame.lookAt(pos, pos + face.Unit)
+	end
+	function mv.still(root, cf)
+		mv.target = cf
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = cf
+	end
+	-- While you're in the camp, the caves and the mine the hub holds your
+	-- character every frame, with no bumping into rocks and no tripping, so
+	-- nothing can knock you over or fling you. The slide is left to the game.
+	mv.noTrip = { Enum.HumanoidStateType.FallingDown, Enum.HumanoidStateType.Ragdoll, Enum.HumanoidStateType.Flying }
+	function mv.setKeep(on)
+		if mv.keep == on then
+			return
+		end
+		mv.keep = on
+		if not on then
+			mv.target = nil
+		end
+		local _, _, hum = character()
+		if hum then
+			for _, state in ipairs(mv.noTrip) do
+				pcall(hum.SetStateEnabled, hum, state, not on)
+			end
+		end
+	end
+	trackConnection(RunService.Stepped:Connect(function()
+		if not mv.keep or not mv.target then
+			return
+		end
+		local st = attr("GMStep")
+		if st ~= "Camp" and st ~= "Torch" and st ~= "Caves" and st ~= "Mine" then
+			-- The slide (or home) started: hand the character back right away.
+			mv.setKeep(false)
+			return
+		end
+		local char, root = character()
+		if not root then
+			return
+		end
+		for _, part in ipairs(char:GetChildren()) do
+			if part:IsA("BasePart") and part.CanCollide then
+				part.CanCollide = false
+			end
+		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = mv.target
+	end))
+	hubCleanup(function()
+		mv.setKeep(false)
+	end)
+	function mv.place(pos, look)
 		local _, root = character()
 		if not root or not pos then
 			return false
 		end
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.CFrame = look and CFrame.lookAt(pos, Vector3.new(look.X, pos.Y, look.Z)) or CFrame.new(pos)
+		local start = root.Position
+		local dist = (pos - start).Magnitude
+		local travel = Vector3.new(pos.X - start.X, 0, pos.Z - start.Z)
+		if dist > 700 or dist < 0.5 then
+			mv.still(root, mv.upright(pos, look))
+			return true
+		end
+		local seconds = math.max(dist / 150, 0.15)
+		local began = os.clock()
+		while running() do
+			local _, r = character()
+			if not r then
+				return false
+			end
+			local t = math.clamp((os.clock() - began) / seconds, 0, 1)
+			local eased = t * t * (3 - 2 * t)
+			local at = start:Lerp(pos, eased)
+			-- Faces the way it's going, then turns to the target on arrival.
+			local face = (t < 0.85 and travel.Magnitude > 2) and (at + travel) or look
+			mv.still(r, mv.upright(at, face))
+			if t >= 1 then
+				break
+			end
+			RunService.Heartbeat:Wait()
+		end
 		return true
 	end
-	-- Keeps you floating on one spot while the flame works (shards sit on
-	-- rocks and roofs with nothing to stand on).
-	local function hold(cf, seconds, every)
+	-- Keeps you still on one spot while the flame works (some shards sit on
+	-- rocks and roofs with nothing to stand on, so you hover there upright).
+	function mv.hold(cf, seconds, every)
 		local stop = os.clock() + seconds
 		local nextBeat = 0
 		while os.clock() < stop and running() and STATE.goldMine == true do
 			local _, root = character()
 			if root then
-				root.AssemblyLinearVelocity = Vector3.zero
-				root.CFrame = cf
+				mv.still(root, cf)
 			end
 			if every and os.clock() >= nextBeat then
 				nextBeat = os.clock() + 0.4
@@ -3611,6 +3698,25 @@ do
 			end
 			RunService.Heartbeat:Wait()
 		end
+	end
+	-- Where to stand for a shard: on the floor when the shard is at floor
+	-- height, else hovering level with it.
+	mv.ground = RaycastParams.new()
+	mv.ground.FilterType = Enum.RaycastFilterType.Exclude
+	function mv.standSpot(from, target, skip)
+		local char, root, hum = character()
+		if not root then
+			return from
+		end
+		mv.ground.FilterDescendantsInstances = { char, skip, Workspace:FindFirstChild("GoldMineMineFx") }
+		local hit = Workspace:Raycast(from + Vector3.new(0, 4, 0), Vector3.new(0, -30, 0), mv.ground)
+		if hit then
+			local stand = hit.Position + Vector3.new(0, (hum and hum.HipHeight or 2) + root.Size.Y / 2, 0)
+			if math.abs(stand.Y - target.Y) <= 5 then
+				return stand
+			end
+		end
+		return from
 	end
 	local function flamer()
 		local char = LocalPlayer.Character
@@ -3654,20 +3760,25 @@ do
 		local centre = where(marker("MineZone")) or target
 		local away = Vector3.new(centre.X - target.X, 0, centre.Z - target.Z)
 		away = away.Magnitude > 0.1 and away.Unit or Vector3.new(0, 0, -1)
-		local from = target + away * standOff
-		local cf = CFrame.lookAt(from, target)
+		local from = mv.standSpot(target + away * standOff, target, name ~= "Gate" and marker(name) or marker("IceGate"))
+		local cf = mv.upright(from, target)
 		local dir = (target - from).Unit
 		melted[name] = nil
-		hold(cf, 0.3)
+		local _, here = character()
+		local far = here and (here.Position - from).Magnitude or 0
+		mv.place(from, target)
+		-- The server sees you arrive a moment later: after a long glide, wait
+		-- for it before starting the flame or it says no.
+		mv.hold(cf, far > 15 and 0.45 or 0.15)
 		flame(true, dir)
 		pcall(heat.FireServer, heat, "heat", name, true)
-		hold(cf, seconds, function()
+		mv.hold(cf, seconds, function()
 			flame(nil, dir)
 		end)
 		pcall(heat.FireServer, heat, "done", name)
 		local waited = os.clock()
 		while melted[name] == nil and os.clock() - waited < 0.6 do
-			hold(cf, 0.05)
+			mv.hold(cf, 0.05)
 		end
 		return melted[name] == true
 	end
@@ -3869,7 +3980,7 @@ do
 			return false
 		end
 		local before = tonumber(attr("GMCoins")) or 0
-		place(at + Vector3.new(0, 0, -6), at)
+		mv.place(at + Vector3.new(0, 0, -6), at)
 		task.wait(0.4)
 		pcall(cart.FireServer, cart, "press")
 		local asked = os.clock()
@@ -3905,7 +4016,7 @@ do
 				flame(false)
 				guardSlide(true)
 				gm.slideFrom = tonumber(attr("GMCoins")) or 0
-				place(pos + Vector3.new(0, 2, 0))
+				mv.place(pos + Vector3.new(0, 2, 0))
 				local asked = os.clock()
 				while running() and step() == "Mine" and os.clock() - asked < 4 do
 					task.wait(0.2)
@@ -3937,7 +4048,15 @@ do
 			end
 			if tostring(attr("GMSpikes") or ""):sub(i, i) == "1" then
 				local name = string.format("Spike_%02d", i)
-				local target = where(marker(name))
+				local shard = marker(name)
+				local target = where(shard)
+				-- Roof shards hang under a rock: aim at the ice itself, not the rock.
+				if shard and shard:IsA("Model") and shard:GetAttribute("Piece") ~= nil then
+					local ok, box = pcall(shard.GetBoundingBox, shard)
+					if ok and box then
+						target = box.Position
+					end
+				end
 				if target then
 					STATE.status = string.format("Gold Mine  ·  melting shards  ·  press %d%%  ·  %s canes in the sack", math.floor((tonumber(attr("GMPress")) or 0) * 100), shortNumber(attr("GMCoins") or 0))
 					melt(name, target, seconds, 7)
@@ -3948,6 +4067,7 @@ do
 
 	function stepGoldMine()
 		local now = step()
+		mv.setKeep(STATE.goldMine == true and (now == "Camp" or now == "Torch" or now == "Caves" or now == "Mine"))
 		if now ~= gm.stepName then
 			gm.stepName = now
 			gm.stepSince = os.clock()
@@ -3993,7 +4113,7 @@ do
 				local at = where(prompt) or where(marker("HubRiftHome"))
 				if warp and at and os.clock() >= gm.homeAt then
 					gm.homeAt = os.clock() + 8
-					place(at + Vector3.new(0, -1, 4), at)
+					mv.place(at + Vector3.new(0, -1, 4), at)
 					task.wait(0.4)
 					pcall(warp.FireServer, warp, "Home")
 					local asked = os.clock()
@@ -4013,7 +4133,7 @@ do
 			STATE.status = "Gold Mine  ·  going to the campfire"
 			local fireAt = where(pad()) or where(marker("CampFire"))
 			if fireAt then
-				place(fireAt + Vector3.new(0, 4, 0))
+				mv.place(fireAt + Vector3.new(0, 4, 0))
 			end
 			task.wait(0.6)
 			return true
@@ -4021,7 +4141,7 @@ do
 			local fireAt = where(pad()) or where(marker("CampFire"))
 			local _, root = character()
 			if fireAt and root and (root.Position - fireAt).Magnitude > 9 then
-				place(fireAt + Vector3.new(0, 4, 0))
+				mv.place(fireAt + Vector3.new(0, 4, 0))
 			end
 			local sizes = tonumber(cfg("Fire", "Sizes", 5)) or 5
 			if (tonumber(attr("GMFire")) or 0) < sizes then
@@ -4060,7 +4180,7 @@ do
 			if since >= need + 0.5 then
 				local spawn = where(marker("MineRespawn"))
 				if spawn then
-					place(spawn + Vector3.new(0, 3, 0))
+					mv.place(spawn + Vector3.new(0, 3, 0))
 				end
 				task.wait(1)
 			else
@@ -4080,7 +4200,7 @@ do
 			if since > 3 then
 				for _, part in ipairs(game:GetService("CollectionService"):GetTagged("SellPad")) do
 					if part:IsA("BasePart") and part:IsDescendantOf(Workspace) then
-						place(part.Position + Vector3.new(0, 3, 0))
+						mv.place(part.Position + Vector3.new(0, 3, 0))
 						break
 					end
 				end
@@ -6039,7 +6159,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.11.1"
+STATE.version = "1.11.2"
 
 if running() then
 	elevate()
