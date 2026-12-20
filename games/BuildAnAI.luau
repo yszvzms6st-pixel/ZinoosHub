@@ -12796,6 +12796,18 @@ do
 				end
 				return true
 			end
+			-- Fit them as soon as the avionics ring is built: it's your job, not
+			-- the engineers', so it doesn't have to wait for the other sections.
+			local okFit, canFit = pcall(R.CanFit, v, ctx)
+			if lot and range and okFit and canFit and #(v.Computers or {}) < rated and ready > 0 and (rocket.fitAgain or 0) < os.clock() then
+				local ok, why = buildFlightComputer(lot, range)
+				if not ok then
+					rocket.lastText = "Flight computer: " .. tostring(why)
+					rocket.fitAgain = os.clock() + 120
+					pcall(emptyHands, lot)
+				end
+				return true
+			end
 		end
 		if #(v.Queue or {}) > 0 then
 			rocket.waitText = string.format("Engineers working: %d job%s on the board", #v.Queue, #v.Queue == 1 and "" or "s")
@@ -13101,7 +13113,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.1"
+STATE.version = "1.4.2"
 
 if running() then
 	elevate()
