@@ -66,6 +66,7 @@ local STATE = {
 	gunGame = true,
 	gunGameGoal = "Highest Wave",
 	goldMine = true,
+	luckySnipe = true,
 	frostEvent = true,
 	adminAbuse = true,
 	autoEquip = true,
@@ -156,6 +157,7 @@ local FLAG_KEYS = {
 	SnowGlobe = "snowGlobe",
 	GunGame = "gunGame",
 	GoldMine = "goldMine",
+	LuckySnipe = "luckySnipe",
 	FrostEvent = "frostEvent",
 	AdminAbuse = "adminAbuse",
 	AutoEquip = "autoEquip",
@@ -377,6 +379,99 @@ local function luckySnipeOn()
 		end
 	end
 	return false
+end
+
+-- Auto Lucky Snipe: a Lucky Snipe (bought with Robux) gives the catch a
+-- guaranteed Rainbow, Ruby or Gold mutation and a big size. Instead of letting
+-- them go on whatever animal comes next, the hub keeps the switch off and saves
+-- each one for the most valuable animal it has seen in the last 10 minutes.
+do
+	-- Kept in genv so a re-execute remembers what it has seen.
+	local lucky = type(genv.ZinoosSnipeLucky) == "table" and genv.ZinoosSnipeLucky or { seen = {}, used = 0 }
+	genv.ZinoosSnipeLucky = lucky
+	lucky.askedAt = 0
+	lucky.seen = type(lucky.seen) == "table" and lucky.seen or {}
+	lucky.used = tonumber(lucky.used) or 0
+	STATE.lucky = lucky
+	local function luckyCharges()
+		return tonumber(attr("LuckySnipes")) or 0
+	end
+	local function luckySwitch(on)
+		if luckySnipeOn() == on then
+			return true
+		end
+		if os.clock() - lucky.askedAt > 1.5 then
+			lucky.askedAt = os.clock()
+			if type(LuckySnipeSwitch) == "table" and type(LuckySnipeSwitch.set) == "function" then
+				pcall(LuckySnipeSwitch.set, on)
+			else
+				fire("LuckySnipeSwitch", on)
+			end
+		end
+		return false
+	end
+	-- Hunting time only (a gap over 20 s = you were in the Gold Mine, the Gun
+	-- Game or training), so 10 minutes means 10 minutes of hunting.
+	lucky.hunted = tonumber(lucky.hunted) or 0
+	local function luckyNote(value)
+		local now = os.clock()
+		if lucky.lastNote and now - lucky.lastNote < 20 then
+			lucky.hunted += now - lucky.lastNote
+		end
+		lucky.lastNote = now
+		value = tonumber(value) or 0
+		if value <= 0 then
+			return
+		end
+		table.insert(lucky.seen, { h = lucky.hunted, v = value })
+		while lucky.seen[1] and (lucky.hunted - (tonumber(lucky.seen[1].h) or -1e9) > 600 or #lucky.seen > 400) do
+			table.remove(lucky.seen, 1)
+		end
+	end
+	local function luckyTop()
+		local top = 0
+		for _, entry in ipairs(lucky.seen) do
+			top = math.max(top, entry.v)
+		end
+		return top
+	end
+	lucky.charges = luckyCharges()
+	trackConnection(LocalPlayer:GetAttributeChangedSignal("LuckySnipes"):Connect(function()
+		local now = luckyCharges()
+		if now < (lucky.charges or now) and STATE.luckySnipe == true then
+			lucky.used += 1
+			notify("Lucky Snipe used", string.format("On the %s  ·  %d left", tostring(lucky.target or "best animal"), now))
+			if now <= 0 then
+				luckySwitch(false)
+			end
+		end
+		lucky.charges = now
+	end))
+	-- What to send with a shot: true/false, or nil = wait a moment (the switch is
+	-- still turning on for the best animal).
+	function STATE.luckyFor(value)
+		luckyNote(value)
+		if STATE.luckySnipe ~= true then
+			return luckySnipeOn()
+		end
+		if luckyCharges() <= 0 then
+			luckySwitch(false)
+			return false
+		end
+		value = tonumber(value)
+		-- Only after 3 minutes of hunting, so a fresh start doesn't make the
+		-- first animal look like the best.
+		local warm = lucky.hunted >= 180
+		if value and value > 0 and warm and value >= luckyTop() * 0.98 then
+			if luckySwitch(true) then
+				lucky.pending = os.clock()
+				return true
+			end
+			return nil
+		end
+		luckySwitch(false)
+		return false
+	end
 end
 local function invoke(name, ...)
 	local remote = Remotes:FindFirstChild(name)
@@ -1434,7 +1529,7 @@ local function stepHunt()
 		end
 		hunt.lastShot = os.clock()
 		fire("ShotFx", Vector3.new(0, tonumber(farHerd.Y) or 0, tonumber(farHerd.Z) or 0))
-		fire("HerdShoot", farHerd.Id, luckySnipeOn(), counters.nextShot())
+		fire("HerdShoot", farHerd.Id, STATE.luckyFor(nil) == true, counters.nextShot())
 		stats.shots += 1
 		hunt.target = farHerd.Name
 		-- An animal that won't go down after a few shots gets skipped for a bit.
@@ -1453,6 +1548,11 @@ local function stepHunt()
 	local target, value = bestTarget()
 	if not target then
 		STATE.status = string.format("Hunting · waiting for animals in range (Stage %s)", tostring(reachStage()))
+		return
+	end
+	local useLucky = STATE.luckyFor(value)
+	if useLucky == nil then
+		STATE.status = string.format("Hunting · turning Lucky Snipe on for the %s ($%s/s)", target.Name, shortNumber(value))
 		return
 	end
 	hunt.lastShot = os.clock()
@@ -1479,9 +1579,12 @@ local function stepHunt()
 			hunt.shots[id] = { model = copy, hit = pivot.Position, time = os.clock() }
 		end
 	end
-	fire("HerdShoot", id, luckySnipeOn(), counters.nextShot())
+	fire("HerdShoot", id, useLucky, counters.nextShot())
 	stats.shots += 1
 	hunt.target = target.Name
+	if useLucky and STATE.luckySnipe == true then
+		STATE.lucky.target = target.Name
+	end
 	local reason = hunt.why == "quest" and " · for your quest" or hunt.why == "index" and " · new for your Index" or ""
 	STATE.status = string.format("Hunting · %s ($%s/s)%s · Stage %s", target.Name, shortNumber(value), reason, tostring(reachStage()))
 	if hunt.refusedRun >= 40 and os.clock() - hunt.refusedAt < 10 then
@@ -5507,6 +5610,7 @@ local function installHub()
 	do
 		local huntBox = section(huntTab, "Hunting", "crosshair")
 		toggle(huntBox, "Auto Hunt", "autoHunt", "Walks onto the shooting line and shoots the most valuable animal in your range, using all the zoom you've got")
+		toggle(huntBox, "Auto Lucky Snipe", "luckySnipe", "Uses your Lucky Snipes for you, but only on the most valuable animal it has seen in the last 10 minutes (a Lucky Snipe = guaranteed Rainbow, Ruby or Gold and a big size). Keeps the switch off for everything else so none get wasted. Never buys any")
 		toggle(huntBox, "Show Shot Animation", "shotAnimation", "Plays the game's kill animation on every catch, like shooting by hand. Off = no animation and quicker catches")
 		toggle(huntBox, "Hunt During Weather", "huntWeather", "Hunts nonstop while a weather is on (Golden Sun = half of all catches at least Gold) instead of training")
 		toggle(huntBox, "Snow Globe", "snowGlobe", "Plays the Snow Globe for you: shoots the yetis, steps off the red charge path, and shoots the boss. Hunting waits until you're back")
@@ -5935,7 +6039,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.11.0"
+STATE.version = "1.11.1"
 
 if running() then
 	elevate()
