@@ -50,6 +50,8 @@ local STATE = {
 	autoDaily = true,
 	autoCodes = true,
 	autoContracts = true,
+	autoSeason = true,
+	autoRocket = true,
 	autoRig = true,
 	autoBuild = true,
 	autoMove = true,
@@ -120,6 +122,8 @@ local FLAG_KEYS = {
 	AutoDaily = "autoDaily",
 	AutoCodes = "autoCodes",
 	AutoContracts = "autoContracts",
+	AutoSeason = "autoSeason",
+	AutoRocket = "autoRocket",
 	AutoRig = "autoRig",
 	AutoBuild = "autoBuild",
 	AutoMove = "autoMove",
@@ -8145,6 +8149,10 @@ do
 	hall.idleSeen = {}
 	function hall.sellSpares(lot, d)
 		local keep = {}
+		-- Flight computers waiting for the rocket.
+		if STATE.autoRocket == true then
+			keep.NodeN4 = true
+		end
 		local new, old = kinds().GenB, kinds().GenA
 		local swapping = false
 		for _, item in ipairs(genReady("GenB", d) and old and lot.Objects:GetChildren() or {}) do
@@ -11345,6 +11353,8 @@ local function installHub()
 	end
 
 	local rigInfo
+	local rocketInfo
+	local seasonInfo
 	do
 		local rigBox = section(aiTab, "PC Upgrades", "cpu")
 		toggle(rigBox, "Auto Upgrade Rig", "autoRig", "Buys the biggest compute jump your cash allows: a better graphics card plus the RAM and power supply it needs. Walks over, opens the boxes, swaps the parts in, sells the old ones back for half, switches your PC on and recycles the boxes. Parts you already own are used first. Only if the room can stay cool and the breaker can take it. Never during the last 10% of a run")
@@ -11359,6 +11369,10 @@ local function installHub()
 			end)
 		end)
 		rigInfo = info(rigBox, "Your PCs", "Loading...")
+
+		local rocketBox = section(aiTab, "Rocket Program", "rocket")
+		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at a careful pace (half the mistakes), inspects it twice and fixes what's found. Then the engine test fire, three hand-built flight computers, roll out, static fire and launch. Needs the rocket range built")
+		rocketInfo = info(rocketBox, "Your rocket", "Loading...")
 
 		local lightBox = section(aiTab, "Lights", "lightbulb")
 		toggle(lightBox, "Auto Decorate", "autoDecor", "Buys LED strips or string lights and hangs them in neat lines round your place: along the top of your server racks, then round the walls of each big room. Works in every building and puts them back up after a move. They cost next to nothing and use no power. Lights you hung yourself are left alone")
@@ -11383,6 +11397,10 @@ local function installHub()
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
 		toggle(claimBox, "Auto Daily Crate", "autoDaily", "Opens the free daily crate in the shop every day")
 		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Redeems every working code from the game's own list (cash boosts, training boosts, GPU crates), new ones too. Training boosts wait for a run so they aren't wasted")
+
+		local seasonBox = section(rewardTab, "Frost Season", "snowflake")
+		toggle(seasonBox, "Auto Season", "autoSeason", "Claims every season reward the moment it opens. Does the shop missions (order parts, order GPUs, open boxes, sell parts, recycle boxes) with the cheapest part going and sells it straight back, swaps a mission the hub can't do for a new one once a day, and turns spare Frostbytes into cash (500 for 5 minutes of your income)")
+		seasonInfo = info(seasonBox, "Season", "Loading...")
 
 		local codeBox = section(rewardTab, "Codes", "ticket")
 		local typedCode = ""
@@ -11719,6 +11737,31 @@ local function installHub()
 		end
 		pcRows[#pcRows + 1] = string.format("Upgrades %d · PCs built %d · spent $%s · sold old parts for $%s", rig.upgrades, build.built, shortNumber(rig.spent + build.spent), shortNumber(rig.sold))
 		setInfo(rigInfo, table.concat(pcRows, "\n"))
+		if rocketInfo then
+			local okRocket, rocketText = pcall(STATE.rocket.summary)
+			setInfo(rocketInfo, okRocket and rocketText or tostring(rocketText))
+		end
+		if seasonInfo then
+			local frost = d and type(d.Season) == "table" and type(d.Season.Frost) == "table" and d.Season.Frost or nil
+			local seasonRows = {}
+			if frost then
+				local claimed = 0
+				for _ in pairs(type(frost.Claimed) == "table" and frost.Claimed or {}) do
+					claimed += 1
+				end
+				seasonRows[#seasonRows + 1] = string.format("Frostbytes %s · rewards claimed %d", shortNumber(tonumber(frost.Bytes) or 0), claimed)
+				local today = type(frost.Today) == "table" and frost.Today or {}
+				for _, mission in ipairs(type(today.Missions) == "table" and today.Missions or {}) do
+					seasonRows[#seasonRows + 1] = string.format("%s %s: %s of %s", mission.Done == true and "Done" or "To do", tostring(mission.Id), shortNumber(tonumber(mission.Have) or 0), shortNumber(tonumber(mission.Need) or 0))
+				end
+			else
+				seasonRows[1] = "No season on this save"
+			end
+			if STATE.season.lastText ~= "" then
+				seasonRows[#seasonRows + 1] = STATE.season.lastText
+			end
+			setInfo(seasonInfo, table.concat(seasonRows, "\n"))
+		end
 	end
 
 	task.spawn(function()
@@ -11754,6 +11797,1198 @@ local function installHub()
 		end
 	end
 end
+
+-- Frost season ------------------------------------------------------------------
+-- The season pass has 30 tiers of rewards (lights, cash, crates, boosts). Each
+-- tier opens with Frostbytes from three daily missions, the daily check-in and
+-- play time. The hub claims every tier the moment it opens, does the shop
+-- missions with the cheapest part the shop sells (and sells it straight back),
+-- swaps one mission it can't do for a new one each day, and turns spare
+-- Frostbytes into cash (5 minutes of your income for 500).
+STATE.season = { nextAt = 0, claimed = 0, lastText = "", swapped = {}, opened = nil, shopFails = {}, bought = 0 }
+do
+	local season = STATE.season
+	-- Missions the hub does itself with a cheap part from the shop.
+	local SHOP = { OrderParts = true, OrderGpu = true, OrderMany = true, OpenBoxes = true, SellParts = true, RecycleBoxes = true }
+	-- Missions that get done anyway: by playing, or by another switch that's on.
+	local function doneAnyway(id)
+		if id == "EarnTime" or id == "PlayTime" then
+			return true
+		end
+		local by = { DailyCrate = "autoDaily", StartRun = "autoTrain", TrainTime = "autoTrain", Contract = "autoContracts", Contracts2 = "autoContracts", ShipNext = "autoTrain" }
+		return by[id] ~= nil and STATE[by[id]] == true
+	end
+	local function frost(d)
+		local s = d and type(d.Season) == "table" and d.Season.Frost
+		return type(s) == "table" and s or nil
+	end
+	-- The cheapest thing in the shop that the shop will actually sell you.
+	local function cheapest(gpuOnly)
+		local list = {}
+		for id, def in pairs(partById) do
+			local price = tonumber(def.Price) or 0
+			if price > 0 and not season.shopFails[id] and (not gpuOnly or def.Kind == "Gpu") and def.Kind ~= "Case" and def.Kind ~= "Rack" then
+				table.insert(list, { id = id, price = price })
+			end
+		end
+		table.sort(list, function(a, b)
+			return a.price < b.price
+		end)
+		return list
+	end
+	-- Buys `count` of the cheapest part (GPUs first when a mission wants them),
+	-- opens every box, sells the parts back and bins the boxes.
+	local function shopRun(lot, count, gpus)
+		local bought = {}
+		local function order(gpuOnly, amount)
+			for _, pick in ipairs(cheapest(gpuOnly)) do
+				if amount <= 0 or not running() then
+					return
+				end
+				-- One at a time: an order of several comes in one box, and the
+				-- box missions count boxes.
+				local got = 0
+				for _ = 1, amount do
+					local ok, why = buy(pick.id, 1)
+					if not ok then
+						if got == 0 then
+							season.shopFails[pick.id] = tostring(why)
+						end
+						break
+					end
+					got += 1
+				end
+				if got > 0 then
+					bought[pick.id] = (bought[pick.id] or 0) + got
+					season.bought += got
+					return
+				end
+			end
+		end
+		emptyHands(lot)
+		order(true, gpus)
+		order(false, count - gpus)
+		if next(bought) == nil then
+			return false, "the shop wouldn't sell a part"
+		end
+		unpackParts(lot, bought, season)
+		-- Sell what came out of the boxes.
+		for id in pairs(bought) do
+			for _, item in ipairs(lot.Objects:GetChildren()) do
+				if item:GetAttribute("PartId") == id and item:GetAttribute("Kind") ~= "Box" and item:GetAttribute("State") ~= "Seated" and item:GetAttribute("HostKind") ~= "Machine" and running() then
+					invoke("ShopIntent", "Sell", item:GetAttribute("Uid"))
+					task.wait(0.35)
+				end
+			end
+		end
+		emptyHands(lot)
+		recycleBoxes(lot)
+		return true
+	end
+	function season.step()
+		if STATE.autoSeason ~= true or os.clock() < season.nextAt then
+			return
+		end
+		season.nextAt = os.clock() + 30
+		local d = data()
+		local s = frost(d)
+		if not s then
+			season.lastText = "Season: not open on this save"
+			return
+		end
+		local now = Workspace:GetServerTimeNow()
+		local today = type(s.Today) == "table" and s.Today or {}
+		-- Open the season page once a day: that's where the check-in is counted.
+		if season.opened ~= today.Day then
+			season.opened = today.Day
+			invoke("SeasonIntent", "Open")
+		end
+		if (tonumber(LocalPlayer:GetAttribute("SeasonClaimable")) or 0) > 0 then
+			local ok, reply = invoke("SeasonIntent", "ClaimAll")
+			if ok == true and type(reply) == "table" then
+				local got = type(reply.Ids) == "table" and #reply.Ids or tonumber(reply.Claimed) or 0
+				season.claimed += got
+				season.lastText = string.format("Season: claimed %d reward%s", got, got == 1 and "" or "s")
+				noteActivity(season.lastText)
+				notify("Season rewards", string.format("Claimed %d", got))
+			end
+			season.nextAt = os.clock() + 3
+			return
+		end
+		-- Spare Frostbytes into cash, keeping nothing back: the tiers count the
+		-- Frostbytes you earn, not the ones you hold.
+		local bytes = tonumber(s.Bytes) or 0
+		local Bal = STATE.load(ReplicatedStorage.Balancing.Core.Season)
+		local cashOffer
+		for _, offer in ipairs(type(Bal) == "table" and type(Bal.Market) == "table" and Bal.Market or {}) do
+			if offer.Kind == "Cash" and (not cashOffer or (tonumber(offer.Minutes) or 0) / offer.Price > (tonumber(cashOffer.Minutes) or 0) / cashOffer.Price) then
+				cashOffer = offer
+			end
+		end
+		if cashOffer and bytes >= cashOffer.Price and (season.buyAgain or 0) < os.clock() then
+			local ok, code, why = invoke("SeasonIntent", "Buy", cashOffer.Id)
+			if ok == true then
+				season.lastText = string.format("Season: swapped %d Frostbytes for %d minutes of cash", cashOffer.Price, tonumber(cashOffer.Minutes) or 0)
+				noteActivity(season.lastText)
+			else
+				season.buyAgain = os.clock() + 600
+				season.lastText = "Season shop: " .. tostring(why or code)
+			end
+			season.nextAt = os.clock() + 3
+			return
+		end
+		local missions = type(today.Missions) == "table" and today.Missions or {}
+		local need, gpus = 0, 0
+		local stuck
+		for _, mission in ipairs(missions) do
+			if type(mission) == "table" and mission.Done ~= true then
+				local left = math.max(0, (tonumber(mission.Need) or 0) - (tonumber(mission.Have) or 0))
+				if SHOP[mission.Id] then
+					need = math.max(need, left)
+					if mission.Id == "OrderGpu" then
+						gpus = math.max(gpus, left)
+					end
+				elseif not doneAnyway(mission.Id) then
+					-- The best-paying slot gets swapped first.
+					local rank = { Long = 3, Medium = 2, Easy = 1 }
+					if not stuck or (rank[mission.Slot] or 0) > (rank[stuck.Slot] or 0) then
+						stuck = mission
+					end
+				end
+			end
+		end
+		if stuck and today.Swap ~= true and not season.swapped[tostring(today.Day) .. stuck.Slot] then
+			season.swapped[tostring(today.Day) .. stuck.Slot] = true
+			local ok, code, why = invoke("SeasonIntent", "Swap", stuck.Slot)
+			season.lastText = ok == true and ("Season: swapped the " .. tostring(stuck.Id) .. " mission for a new one") or ("Season swap: " .. tostring(why or code))
+			noteActivity(season.lastText)
+			season.nextAt = os.clock() + 3
+			return
+		end
+		if need <= 0 then
+			local done = 0
+			for _, mission in ipairs(missions) do
+				done += mission.Done == true and 1 or 0
+			end
+			season.lastText = string.format("Season: %d Frostbytes · missions %d of %d done today", bytes, done, #missions)
+			return
+		end
+		-- Shop missions walk round your place, so wait for the builders.
+		local lot = myLot()
+		if not lot or rig.busy or build.busy or not rootPart() then
+			season.nextAt = os.clock() + 10
+			return
+		end
+		rig.busy, build.busy = true, true
+		season.lastText = string.format("Season: ordering %d cheap part%s for today's missions", math.min(need, 24), need == 1 and "" or "s")
+		local ok, done, why = pcall(shopRun, lot, math.min(need, 24), math.min(gpus, 24))
+		rig.busy, build.busy = false, false
+		if not ok or not done then
+			season.lastText = "Season missions: " .. tostring(ok and why or done)
+			season.nextAt = os.clock() + 120
+		else
+			noteActivity("Season: did the shop missions")
+			season.nextAt = os.clock() + 5
+		end
+	end
+end
+
+-- The Rocket Program ------------------------------------------------------------
+-- Out at the desert range you build a rocket from six sections, test it and fly
+-- it. Each section needs material lots from a supplier you sign, and some
+-- suppliers lie: shoddy, bait-and-switch or counterfeit lots put defects into
+-- the rocket. The hub runs the whole program:
+--  * Suppliers: meets each rep in your lounge, asks the three questions that
+--    tell honest firms from crooks best, weighs every clue (the answers, the
+--    paperwork, the price, the lead time) with the game's own odds, and signs
+--    the one most likely to be honest (a warranty breaks a tie).
+--  * Lots: orders the material for every section, checks each delivery for a
+--    visible flaw, has your engineers check it too, and sends a bad lot back
+--    (a warranty replaces it free).
+--  * Building: orders each section at a careful pace (half the mistakes),
+--    inspects every finished section twice and fixes what is found.
+--  * Testing and flying: engine test fire, three hand-built flight computers,
+--    roll out, static fire, launch, then repairs and bringing the booster back.
+STATE.rocket = { nextAt = 0, lastText = "", signed = 0, lots = 0, sentBack = 0, sections = 0, fixed = 0, fires = 0, launches = 0, computers = 0, looked = {}, checked = {}, inspected = {}, waitText = "" }
+do
+	local rocket = STATE.rocket
+	local PACE = "Careful"
+	local mods
+	local function load()
+		if mods then
+			return mods
+		end
+		local read = LocalPlayer.PlayerScripts:FindFirstChild("ProgramRead", true)
+		local m = {
+			Rocket = STATE.load(ReplicatedStorage.Shared.Core.Rocket),
+			Suppliers = STATE.load(ReplicatedStorage.Shared.Core.Suppliers),
+			Bal = STATE.load(ReplicatedStorage.Balancing.Core.Rocket),
+			SupBal = STATE.load(ReplicatedStorage.Balancing.Core.Suppliers),
+			Read = read and STATE.load(read, true) or nil,
+		}
+		if m.Rocket and m.Suppliers and m.Bal and m.SupBal and m.Read and type(m.Read.Snap) == "function" then
+			mods = m
+		end
+		return mods
+	end
+	local function myRange()
+		local ranges = Workspace:FindFirstChild("Desert") and Workspace.Desert:FindFirstChild("Ranges")
+		for _, range in ipairs(ranges and ranges:GetChildren() or {}) do
+			if range:GetAttribute("Owner") == LocalPlayer.UserId then
+				return range
+			end
+		end
+		return nil
+	end
+	local function ask(remote, ...)
+		local ok, code, why = invoke(remote, ...)
+		return ok == true, code, why
+	end
+	local function snap(m, d)
+		local ok, s = pcall(m.Read.Snap, LocalPlayer, d)
+		elevate()
+		if ok and type(s) == "table" and type(s.Vehicle) == "table" and type(s.Ctx) == "table" then
+			return s
+		end
+		return nil
+	end
+	local function sectionName(m, id)
+		for _, def in ipairs(m.Bal.Sections) do
+			if def.Id == id then
+				return string.lower(def.Name or id)
+			end
+		end
+		return id
+	end
+
+	-- Suppliers -------------------------------------------------------------
+	-- The odds of each kind of firm, before you've met them (the game deals
+	-- crooks a quarter of the time each).
+	local CLASSES = { "Good", "Fair", "Shoddy", "BaitSwitch", "Counterfeit" }
+	local PRIOR = { Good = 0.15, Fair = 0.2, Shoddy = 0.15, BaitSwitch = 0.25, Counterfeit = 0.25 }
+	-- Solid, thin or dodgy: the line a rep says is one of 4 manners x 5.
+	local function substanceOf(index)
+		index = tonumber(index)
+		if not index then
+			return nil
+		end
+		local k = (index - 1) % 5
+		return k <= 1 and 1 or (k == 2 and 2 or 3)
+	end
+	local function lateChance(m, class)
+		local late = m.SupBal.Draw and m.SupBal.Draw.Late
+		return type(late) == "table" and tonumber(late[class]) or ({ Good = 0.15, Fair = 0.3, Shoddy = 0.5 })[class] or 0.35
+	end
+	local function answerOdds(m, question, class, poise)
+		local talk = m.SupBal.Talk
+		local chance
+		if question == "Late" then
+			local late = lateChance(m, class)
+			local on, off = talk.Chance.Late.OnTime, talk.Chance.Late.Late
+			chance = { on[1] * (1 - late) + off[1] * late, on[2] * (1 - late) + off[2] * late, on[3] * (1 - late) + off[3] * late }
+		else
+			chance = talk.Chance[question] and talk.Chance[question][class]
+		end
+		if type(chance) ~= "table" then
+			return { 1 / 3, 1 / 3, 1 / 3 }
+		end
+		local solid, thin, dodge = chance[1], chance[2], chance[3]
+		if poise == "Polished" then
+			local p = tonumber(talk.Polished) or 0
+			solid, thin, dodge = solid + p * thin, thin * (1 - p) + p * dodge, dodge * (1 - p)
+		elseif poise == "Rough" then
+			local p = tonumber(talk.Rough) or 0
+			solid, thin, dodge = solid * (1 - p), thin * (1 - p) + p * solid, dodge + p * thin
+		end
+		return { solid, thin, dodge }
+	end
+	-- The questions whose answers differ most between honest firms and crooks.
+	local bestQuestions
+	local function questions(m)
+		if bestQuestions then
+			return bestQuestions
+		end
+		local scored = {}
+		for _, q in ipairs(m.SupBal.Talk.Order or {}) do
+			local honest, crook = { 0, 0, 0 }, { 0, 0, 0 }
+			for _, class in ipairs(CLASSES) do
+				local odds = answerOdds(m, q, class, "Plain")
+				local into = (class == "Good" or class == "Fair") and honest or crook
+				local share = (class == "Good" or class == "Fair") and 0.5 or 1 / 3
+				for i = 1, 3 do
+					into[i] += odds[i] * share
+				end
+			end
+			local gap = 0
+			for i = 1, 3 do
+				gap += math.abs(honest[i] - crook[i])
+			end
+			table.insert(scored, { q = q, gap = gap })
+		end
+		table.sort(scored, function(a, b)
+			return a.gap > b.gap
+		end)
+		bestQuestions = {}
+		for _, item in ipairs(scored) do
+			table.insert(bestQuestions, item.q)
+		end
+		return bestQuestions
+	end
+	local function priceOdds(m, class, factor)
+		local total = 0
+		for _, seg in ipairs(m.SupBal.Quote.Price[class] or {}) do
+			local w, lo, hi = seg[1], seg[2], seg[3]
+			if factor >= lo - 0.026 and factor <= hi + 0.026 then
+				total += w / (hi - lo + 0.05)
+			end
+		end
+		return math.max(total, 0.01)
+	end
+	-- How likely this firm is each kind, from everything you can see.
+	function rocket.score(m, bid)
+		local flags = m.SupBal.Paper and m.SupBal.Paper.Chance or m.SupBal.Flags or {}
+		local material = type(m.SupBal.Material) == "table" and m.SupBal.Material[bid.Material]
+		local matLead = type(material) == "table" and tonumber(material.Lead) or nil
+		local quote = m.SupBal.Quote
+		local factor = (tonumber(bid.Steps) or 20) * (tonumber(quote.Step) or 0.05)
+		local poises = m.SupBal.Draw and m.SupBal.Draw.Poise or { Plain = 0.3, Polished = 0.35, Rough = 0.35 }
+		local post, sum = {}, 0
+		for _, class in ipairs(CLASSES) do
+			local p = PRIOR[class]
+			local function flag(name, seen)
+				local chances = type(flags[name]) == "table" and flags[name] or nil
+				local q = chances and tonumber(chances[class])
+				if q then
+					p *= seen and q or (1 - q)
+				end
+			end
+			flag("NoWarranty", bid.Warranty == false)
+			flag("BadStamp", (tonumber(bid.Stamp) or 0) > 0)
+			flag("TodayOnly", bid.Today == true)
+			flag("SmallPrint", (tonumber(bid.Print) or 0) > 0)
+			flag("ThinCard", bid.Thin == true)
+			if matLead and quote.Lead and tonumber(quote.Lead.Flag) and tonumber(quote.Lead.ShortChance) then
+				local q = lateChance(m, class) * quote.Lead.ShortChance
+				p *= (tonumber(bid.Lead) or matLead) <= matLead * quote.Lead.Flag and q or (1 - q)
+			end
+			p *= priceOdds(m, class, factor)
+			local heard = 0
+			for poise, weight in pairs(poises) do
+				local chance = weight
+				for question, line in pairs(type(bid.Said) == "table" and bid.Said or {}) do
+					local substance = substanceOf(line)
+					if substance then
+						chance *= answerOdds(m, question, class, poise)[substance]
+					end
+				end
+				heard += chance
+			end
+			p *= heard
+			post[class] = p
+			sum += p
+		end
+		for _, class in ipairs(CLASSES) do
+			post[class] = sum > 0 and post[class] / sum or 0.2
+		end
+		local honest = post.Good + post.Fair * 0.85 + post.Shoddy * 0.3
+		-- Equal honesty: a warranty (bad lots replaced free), then the lower price.
+		local value = honest + (bid.Warranty == true and 0.05 or 0) - (factor - 1) * 0.1
+		return value, post, factor
+	end
+
+	local function repModel(company)
+		local world = Workspace:FindFirstChild("SupplierWorld")
+		for _, item in ipairs(world and world:GetDescendants() or {}) do
+			if item:IsA("Model") and item:GetAttribute("SupplierRep") ~= nil and (item:GetAttribute("Company") == company or item.Name == "Rep_" .. company) then
+				return item
+			end
+		end
+		return nil
+	end
+	-- Sits in on the reps seated in your lounge, questions each one, signs the best.
+	local function stepSuppliers(m, s, now)
+		local sup = s.Suppliers
+		local visit = type(sup.Visits) == "table" and sup.Visits[1]
+		if type(visit) ~= "table" or visit.Seated ~= true or (tonumber(visit.Here) or 0) <= 0 or visit.Here > now then
+			return false
+		end
+		if sup.Signed and sup.Signed[visit.Material] then
+			return false
+		end
+		local lot = myLot()
+		local lounge = lot and lot.Building:FindFirstChild("SupplierMeet", true)
+		local qs = questions(m)
+		local max = tonumber(m.SupBal.Talk.Per) or 3
+		for _, company in ipairs(visit.Bidders or {}) do
+			local bid = sup.Bids[company]
+			if type(bid) == "table" and running() then
+				local rep = repModel(company)
+				local stand = rep and rep:GetPivot().Position or (lounge and lounge:GetPivot().Position)
+				if stand then
+					walkNear(stand, 4)
+				end
+				if bid.Met ~= true then
+					rocket.lastText = "Meeting the " .. string.lower(tostring(visit.Material)) .. " rep from " .. company
+					local ok, code, why = ask("SupplierIntent", "Meet", company)
+					if not ok then
+						rocket.lastText = "Meet " .. company .. ": " .. tostring(why or code)
+						return true
+					end
+					task.wait(0.6)
+				end
+				local asked = 0
+				for _ in pairs(type(bid.Said) == "table" and bid.Said or {}) do
+					asked += 1
+				end
+				for _, q in ipairs(qs) do
+					if asked >= max or not running() then
+						break
+					end
+					if not (type(bid.Said) == "table" and bid.Said[q] ~= nil) then
+						local ok, reply, why = ask("SupplierIntent", "Ask", company, q)
+						if not ok and reply == "Busy" then
+							task.wait(1.3)
+							ok, reply, why = ask("SupplierIntent", "Ask", company, q)
+						end
+						if ok then
+							asked += 1
+							if type(reply) == "table" and reply.Left == 0 then
+								asked = max
+							end
+						elseif reply ~= "Busy" then
+							asked = max
+						end
+						task.wait(1.2)
+					end
+				end
+			end
+		end
+		-- Read the answers back and pick.
+		local fresh = data()
+		local s2 = fresh and snap(m, fresh) or s
+		local best, bestValue, bestPost
+		for _, company in ipairs(visit.Bidders or {}) do
+			local bid = s2.Suppliers.Bids[company]
+			if type(bid) == "table" then
+				local value, post = rocket.score(m, bid)
+				if not best or value > bestValue then
+					best, bestValue, bestPost = company, value, post
+				end
+			end
+		end
+		if not best then
+			return true
+		end
+		local ok, code, why = ask("SupplierIntent", "Sign", best)
+		if ok then
+			rocket.signed += 1
+			local crook = (bestPost.BaitSwitch or 0) + (bestPost.Counterfeit or 0)
+			rocket.lastText = string.format("Signed %s for %s (%d%% likely honest)", best, string.lower(tostring(visit.Material)), math.floor((1 - crook - (bestPost.Shoddy or 0)) * 100 + 0.5))
+			noteActivity(rocket.lastText)
+			notify("Supplier signed", best .. " · " .. tostring(visit.Material))
+		else
+			rocket.lastText = "Sign " .. best .. ": " .. tostring(why or code)
+		end
+		return true
+	end
+
+	-- Lots ----------------------------------------------------------------------
+	local function lotsFor(m, section)
+		local def = m.SupBal.Sections[section]
+		return type(def) == "table" and type(def.Lots) == "table" and def.Lots or {}
+	end
+	local function haveLot(sup, section, material)
+		for _, lot in ipairs(sup.Lots or {}) do
+			if lot.Section == section and lot.Material == material then
+				return lot
+			end
+		end
+		return nil
+	end
+	-- Returns true when it did something that needs a fresh look.
+	local function stepLots(m, s, cash)
+		local sup = s.Suppliers
+		-- Have the engineers look over every delivery (the game's default).
+		for material in pairs(type(m.SupBal.Material) == "table" and m.SupBal.Material or {}) do
+			if type(sup.Inspect) == "table" and sup.Inspect[material] == false then
+				ask("SupplierIntent", "Inspect", material, true)
+			end
+		end
+		-- Order the material for every section that isn't on the board yet.
+		for _, def in ipairs(m.Bal.Sections) do
+			if not s.Vehicle.Sections[def.Id] then
+				for _, need in ipairs(lotsFor(m, def.Id)) do
+					local signed = sup.Signed and sup.Signed[need.Material]
+					if signed and not haveLot(sup, def.Id, need.Material) then
+						local price = tonumber(need.Fair) or 0
+						if cash < price * 1.6 then
+							rocket.waitText = string.format("Saving $%s for the %s %s", shortNumber(price * 1.6), sectionName(m, def.Id), string.lower(need.Material))
+						else
+							local ok, reply, why = ask("SupplierIntent", "Order", def.Id, need.Material)
+							if ok then
+								rocket.lots += 1
+								rocket.lastText = string.format("Ordered %s for the %s from %s ($%s)", string.lower(need.Material), sectionName(m, def.Id), signed, shortNumber(type(reply) == "table" and reply.Paid or price))
+								noteActivity(rocket.lastText)
+								return true
+							end
+							rocket.lastText = "Lot order: " .. tostring(why or reply)
+						end
+					end
+				end
+			end
+		end
+		-- Deliveries: a visible flaw gets flagged and the lot sent back.
+		for _, lot in ipairs(sup.Lots or {}) do
+			local key = tostring(lot.N) .. "@" .. tostring(lot.At)
+			if lot.State == "Held" then
+				-- Flagged (by you or the engineers). A warranty swaps it free.
+				local paid = tonumber(lot.Paid) or 0
+				if lot.W == true or cash > paid * 4 then
+					local ok, reply, why = ask("SupplierIntent", "SendBack", lot.N)
+					if ok then
+						rocket.sentBack += 1
+						rocket.lastText = string.format("Sent the bad %s lot back to %s%s", string.lower(tostring(lot.Material)), tostring(lot.Company), lot.W == true and " (free replacement)" or "")
+						noteActivity(rocket.lastText)
+						notify("Bad lot sent back", tostring(lot.Company))
+					else
+						rocket.lastText = "Send back: " .. tostring(why or reply)
+					end
+				else
+					ask("SupplierIntent", "Keep", lot.N)
+				end
+				return true
+			elseif lot.State ~= "Coming" and lot.State ~= "Back" and lot.Known ~= true then
+				if not rocket.looked[key] then
+					rocket.looked[key] = true
+					local ok, reply = ask("SupplierIntent", "Look", lot.N)
+					local mark = ok and type(reply) == "table" and type(reply.Marks) == "table" and reply.Marks[1]
+					if mark then
+						local flagged = ask("SupplierIntent", "Flag", lot.N, mark)
+						if flagged then
+							rocket.lastText = string.format("Found a flaw in the %s lot from %s", string.lower(tostring(lot.Material)), tostring(lot.Company))
+							noteActivity(rocket.lastText)
+							return true
+						end
+					end
+				end
+				if lot.State == "Stock" and lot.Check ~= "Team" and lot.Check ~= "Both" and not rocket.checked[key] then
+					rocket.checked[key] = true
+					local ok = ask("SupplierIntent", "CheckLot", lot.N)
+					if ok then
+						rocket.lastText = string.format("Engineers are checking the %s lot", string.lower(tostring(lot.Material)))
+					end
+				end
+			end
+		end
+		return false
+	end
+
+	-- Flight computers -----------------------------------------------------------
+	-- A flight computer is a server node you put together yourself. The hub buys
+	-- a server chassis and the parts, builds it on your floor, carries it out to
+	-- the rocket and fits it.
+	local function complete(node, recipe)
+		local filled = {}
+		for _, part in ipairs(machineParts(caseTree(node) or { Case = {} })) do
+			filled[part.path] = part.id
+		end
+		for _, step in ipairs(recipe.steps) do
+			if filled[step.path] ~= step.id then
+				return false
+			end
+		end
+		return true
+	end
+	-- A loose server chassis: a finished one first when `done` is asked for.
+	local function looseNode(lot, recipe, done)
+		local any
+		for _, item in ipairs(lot.Objects:GetChildren()) do
+			local state = item:GetAttribute("State")
+			if item:GetAttribute("PartId") == "NodeN4" and item:GetAttribute("Rail") == nil and (state == "Loose" or state == "Held") then
+				if not recipe or complete(item, recipe) then
+					return item
+				end
+				any = any or item
+			end
+		end
+		return not done and any or nil
+	end
+	function rocket.readyComputers(lot)
+		local recipe = build.recipe(1)
+		local count = 0
+		for _, item in ipairs(recipe and lot and lot.Objects:GetChildren() or {}) do
+			if item:GetAttribute("PartId") == "NodeN4" and item:GetAttribute("Rail") == nil and item:GetAttribute("State") == "Loose" and complete(item, recipe) then
+				count += 1
+			end
+		end
+		return count
+	end
+	-- `range` nil: just build one and leave it on the floor for later.
+	local function buildFlightComputer(lot, range)
+		local recipe = build.recipe(1)
+		if not recipe then
+			return false, "No server recipe"
+		end
+		emptyHands(lot)
+		local wanted = { NodeN4 = 1 }
+		local node = range and looseNode(lot, recipe, true) or looseNode(lot, recipe, false)
+		if node and not range and complete(node, recipe) then
+			node = nil
+		end
+		local tree = node and caseTree(node)
+		local filled = {}
+		for _, part in ipairs(tree and machineParts(tree) or {}) do
+			filled[part.path] = part.id
+		end
+		if node then
+			wanted.NodeN4 = nil
+		end
+		for _, step in ipairs(recipe.steps) do
+			if filled[step.path] ~= step.id then
+				wanted[step.id] = (wanted[step.id] or 0) + 1
+			end
+		end
+		rocket.lastText = "Building a flight computer"
+		local bought, why = buyMissing(lot, wanted, rocket)
+		if not bought then
+			return false, why
+		end
+		local parts = table.clone(wanted)
+		parts.NodeN4 = nil
+		unpackParts(lot, parts, rocket)
+		if wanted.NodeN4 then
+			unpackParts(lot, { NodeN4 = 1 }, rocket)
+		end
+		if not (node and node.Parent) then
+			node = nil
+			for _, item in ipairs(lot.Objects:GetChildren()) do
+				local state = item:GetAttribute("State")
+				if not node and item:GetAttribute("PartId") == "NodeN4" and item:GetAttribute("Rail") == nil and (state == "Loose" or state == "Held") and not complete(item, recipe) then
+					node = item
+				end
+			end
+		end
+		if not node then
+			return false, "The server chassis didn't arrive"
+		end
+		if node:GetAttribute("State") == "Held" then
+			local down, downWhy = slideOut({ model = node })
+			if not down then
+				return false, downWhy
+			end
+		end
+		local order = { Motherboard = 1, Cpu = 2, Cooler = 3, Ram = 4, Gpu = 5, Psu = 6, Storage = 7, Fan = 8 }
+		local steps = table.clone(recipe.steps)
+		for index, step in ipairs(steps) do
+			step.rank = (order[partById[step.id] and partById[step.id].Kind or ""] or 9) * 100 + index
+		end
+		table.sort(steps, function(a, b)
+			return a.rank < b.rank
+		end)
+		local machine = { model = node }
+		for _, step in ipairs(steps) do
+			local have
+			for _, part in ipairs(machineParts(caseTree(node) or { Case = {} })) do
+				if part.path == step.path and part.id == step.id then
+					have = true
+				end
+			end
+			if not have then
+				rocket.lastText = "Flight computer: fitting the " .. partName(step.id)
+				local ok, err = installStep(lot, machine, step)
+				if not ok then
+					return false, err
+				end
+			end
+		end
+		if not range then
+			emptyHands(lot)
+			rocket.lastText = "Built a flight computer, ready for the rocket"
+			noteActivity(rocket.lastText)
+			return true
+		end
+		-- Carry it out to the rocket.
+		emptyHands(lot)
+		STATE.clearTop(lot, node)
+		walkNear(node, 4)
+		invoke("PartIntent", "Take", node:GetAttribute("Uid"))
+		STATE.settle(function()
+			return node:GetAttribute("State") == "Held"
+		end, 0.6)
+		if node:GetAttribute("State") ~= "Held" then
+			return false, "Couldn't pick the flight computer up"
+		end
+		local count = #(snap(load(), data()) or { Vehicle = { Computers = {} } }).Vehicle.Computers
+		local rail = range:FindFirstChild(string.format("FlightRail%d", math.min(count + 1, 3)), true) or range:FindFirstChild("FlightRail1", true)
+		local at = rail and (rail:IsA("Attachment") and rail.WorldPosition or rail:GetPivot().Position)
+		if not at then
+			return false, "Can't find the avionics ring"
+		end
+		rocket.lastText = "Fitting the flight computer"
+		local fitted, code, why
+		for _, gap in ipairs({ 6, 4, 8 }) do
+			walkNear(at, gap)
+			task.wait(0.4)
+			fitted, code, why = ask("RocketIntent", "Fit")
+			if fitted then
+				break
+			end
+		end
+		if not fitted then
+			return false, "Fit: " .. tostring(why or code)
+		end
+		rocket.computers += 1
+		noteActivity("Fitted a flight computer")
+		return true
+	end
+
+	-- Building, testing and flying ----------------------------------------------
+	local function queued(v, kind, section)
+		for _, item in ipairs(v.Queue or {}) do
+			if item.Kind == kind and (section == nil or item.Section == section or item.What == section) then
+				return true
+			end
+		end
+		return false
+	end
+	local function console(range, name)
+		local part = range:FindFirstChild(name, true)
+		return part and (part:IsA("BasePart") and part.Position or part:GetPivot().Position)
+	end
+	local function fireTest(range, test, consoleName)
+		local at = console(range, consoleName)
+		if not at then
+			return false, "Can't find the " .. consoleName
+		end
+		walkNear(at, 5)
+		task.wait(0.4)
+		local ok, code, why = ask("RocketIntent", "Fire", test)
+		return ok, why or code
+	end
+	-- Engineers: more of them build faster, better ones make fewer mistakes. Fills
+	-- the team (12 at most) with the best person on the board each time it
+	-- refreshes, and later swaps the weakest one for someone clearly better.
+	-- Only while your income pays their wages three times over.
+	local function engineerValue(staffBal, person)
+		local trait = staffBal.Traits and staffBal.Traits[person.Trait or "Plain"] or {}
+		local grade = staffBal.Grades and staffBal.Grades[person.Grade or "Junior"] or {}
+		local speed = tonumber(trait.Speed) or 1
+		local care = (tonumber(trait.Care) or 1) * (tonumber(grade.Care) or 1)
+		return speed / math.sqrt(math.max(care, 0.1))
+	end
+	local function stepEngineers(d, cash)
+		if os.clock() < (rocket.hireAt or 0) then
+			return false
+		end
+		rocket.hireAt = os.clock() + 45
+		local staffBal = STATE.load(ReplicatedStorage.Balancing.Core.Staff)
+		local Crew = STATE.load(ReplicatedStorage.Shared.Core.Crew)
+		local role = type(staffBal) == "table" and staffBal.Roles and staffBal.Roles.Engineer
+		if type(role) ~= "table" or type(Crew) ~= "table" or type(d.Staff) ~= "table" then
+			return false
+		end
+		local hired = {}
+		for _, person in pairs(type(d.Staff.Crew) == "table" and d.Staff.Crew or {}) do
+			if type(person) == "table" and person.Role == "Engineer" then
+				table.insert(hired, person)
+			end
+		end
+		local okBoard, board = pcall(function()
+			return Crew.Applicants(Crew.Read(d.Staff), nil, "Engineer")
+		end)
+		elevate()
+		if not okBoard or type(board) ~= "table" then
+			return false
+		end
+		local perMinute = tonumber(role.PerMinute) or 0
+		local income = tonumber(LocalPlayer:GetAttribute("IncomePerMin")) or 0
+		local wages = tonumber(LocalPlayer:GetAttribute("EngineersWage")) or 0
+		local best, bestValue
+		for _, person in ipairs(board) do
+			local grade = staffBal.Grades and staffBal.Grades[person.Grade or "Junior"] or {}
+			local trait = staffBal.Traits and staffBal.Traits[person.Trait or "Plain"] or {}
+			local wage = perMinute * (tonumber(grade.Wage) or 1) * (tonumber(trait.Wage) or 1)
+			local fee = tonumber(person.Fee) or 0
+			if person.Taken ~= true and cash >= fee * 5 and income >= (wages + wage) * 3 then
+				local value = engineerValue(staffBal, person)
+				if not best or value > bestValue then
+					best, bestValue = person, value
+				end
+			end
+		end
+		if not best then
+			return false
+		end
+		local function staffAsk(action, what)
+			local reply, code, text = invoke("StaffIntent", action, what)
+			if type(reply) == "table" then
+				return reply.Ok == true, tostring(reply.Text or reply.Code or "")
+			end
+			return reply == true, tostring(text or code or "")
+		end
+		if #hired >= (tonumber(role.Max) or 12) then
+			local worst, worstValue
+			for _, person in ipairs(hired) do
+				local value = engineerValue(staffBal, person)
+				if not worst or value < worstValue then
+					worst, worstValue = person, value
+				end
+			end
+			-- Only for someone clearly better, and never mid-build of a section.
+			if not worst or bestValue < worstValue * 1.25 then
+				return false
+			end
+			local gone = staffAsk("LetGo", worst.Id)
+			if not gone then
+				return false
+			end
+			task.wait(0.4)
+		end
+		local took, why = staffAsk("HireApplicant", best.Key)
+		if took then
+			rocket.lastText = string.format("Hired %s, a %s engineer", tostring(best.Name), string.lower(tostring(best.Grade or "junior")) .. (best.Trait and best.Trait ~= "Plain" and (" " .. string.lower(best.Trait)) or ""))
+			noteActivity(rocket.lastText)
+			rocket.hireAt = os.clock() + 2
+			return true
+		end
+		rocket.lastText = "Hiring an engineer: " .. tostring(why)
+		return false
+	end
+
+	-- Whether a section has been through this test (the game keeps a list).
+	local function wasFired(section, test)
+		for _, entry in ipairs(section and type(section.Fires) == "table" and section.Fires or {}) do
+			if entry == test or (type(entry) == "table" and (entry.Test == test or entry.Kind == test or entry.Id == test)) then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- One thing per call, in the order the game's own guide goes.
+	local function stepBuild(m, s, d, range, cash, now)
+		local v, ctx = s.Vehicle, table.clone(s.Ctx)
+		local R = m.Rocket
+		-- 1. New reports from the engineers: read them (they say what a test found).
+		for _, report in ipairs(v.Reports or {}) do
+			if type(report) == "table" and report.Read ~= true and report.N then
+				if ask("RocketIntent", "Read", report.N) then
+					return true
+				end
+			end
+		end
+		-- 2. A damaged stand, pad or landing deck: repair it.
+		for _, what in ipairs(m.Bal.RepairOrder or { "Stand", "Pad", "Landing" }) do
+			if v.Damaged and v.Damaged[what] and not queued(v, "Repair", what) then
+				local can = R.CanRepair(v, what, ctx)
+				if can then
+					local ok = ask("RocketIntent", "Repair", what)
+					if ok then
+						rocket.lastText = "Repairing the " .. string.lower(what)
+						noteActivity(rocket.lastText)
+						return true
+					end
+				end
+			end
+		end
+		-- 3. Defects that have been found: fix them.
+		for _, def in ipairs(m.Bal.Sections) do
+			if v.Sections[def.Id] and R.CanFixAll(v, def.Id, ctx) then
+				local ok, reply = ask("RocketIntent", "FixAll", def.Id)
+				if ok then
+					rocket.fixed += 1
+					rocket.lastText = "Fixing the defects found in the " .. sectionName(m, def.Id)
+					noteActivity(rocket.lastText)
+					return true
+				end
+			end
+		end
+		-- 4. Order every section its material is ready for.
+		for _, def in ipairs(m.Bal.Sections) do
+			if not v.Sections[def.Id] then
+				local okReady, ready = pcall(m.Suppliers.Ready, s.Suppliers, def.Id)
+				ctx.LotsReady = okReady and ready == true
+				local can = R.CanOrder(v, def.Id, PACE, ctx)
+				if can then
+					local ok, reply, why = ask("RocketIntent", "Order", def.Id, PACE)
+					if ok then
+						rocket.sections += 1
+						rocket.lastText = "Building the " .. sectionName(m, def.Id)
+						noteActivity(rocket.lastText)
+						return true
+					end
+					rocket.lastText = "Section order: " .. tostring(why or reply)
+				end
+			end
+		end
+		ctx.LotsReady = nil
+		-- 5. Inspect each finished section twice (each pass finds about half).
+		local serial = tostring(v.Rocket or 0)
+		for _, def in ipairs(m.Bal.Sections) do
+			local section = v.Sections[def.Id]
+			local key = serial .. def.Id .. tostring(section and section.Built or "")
+			if section and (tonumber(section.Done) or 0) > 0 and not queued(v, "Build", def.Id) and not queued(v, "Order", def.Id) and not queued(v, "Inspect", def.Id) and math.max(rocket.inspected[key] or 0, tonumber(section.Insp) or 0) < 2 then
+				local ok, reply = ask("RocketIntent", "Inspect", def.Id)
+				if ok then
+					rocket.inspected[key] = (rocket.inspected[key] or 0) + 1
+					rocket.lastText = "Inspecting the " .. sectionName(m, def.Id)
+					return true
+				elseif reply == "InQueue" then
+					rocket.inspected[key] = (rocket.inspected[key] or 0) + 1
+				end
+			end
+		end
+		-- While the engineers work: build the flight computers ahead.
+		do
+			local rated = tonumber(m.Bal.Computers.Rated) or 3
+			local lot = myLot()
+			local ready = lot and rocket.readyComputers(lot) or 0
+			if lot and #(v.Computers or {}) + ready < rated and (rocket.computerAgain or 0) < os.clock() and cash > 1e9 then
+				local ok, why = buildFlightComputer(lot, nil)
+				if not ok then
+					rocket.lastText = "Flight computer: " .. tostring(why)
+					rocket.computerAgain = os.clock() + 300
+					pcall(emptyHands, lot)
+				end
+				return true
+			end
+		end
+		if #(v.Queue or {}) > 0 then
+			rocket.waitText = string.format("Engineers working: %d job%s on the board", #v.Queue, #v.Queue == 1 and "" or "s")
+			return false
+		end
+		if not R.AllBuilt(v) then
+			return false
+		end
+		local bay = v.Sections.EngineBay
+		-- 6. Engine test fire on the stand, once per engine bay.
+		local engineKey = serial .. "EngineFire" .. tostring(bay and bay.Built or "")
+		if bay and not rocket.inspected[engineKey] and not wasFired(bay, "EngineFire") then
+			if bay.At == "Floor" and R.CanMove(v, "ToStand", ctx) then
+				if ask("RocketIntent", "Move", "ToStand") then
+					rocket.lastText = "Moving the engine bay to the test stand"
+					return true
+				end
+			elseif bay.At == "Stand" then
+				local can, code = R.CanFire(v, "EngineFire", ctx)
+				if can then
+					local ok, why = fireTest(range, "EngineFire", "TestConsole")
+					if ok then
+						rocket.inspected[engineKey] = true
+						rocket.fires += 1
+						rocket.lastText = "Engine test fire"
+						noteActivity(rocket.lastText)
+						return true
+					end
+					rocket.lastText = "Engine test: " .. tostring(why)
+				else
+					rocket.waitText = "Engine test: " .. tostring(code)
+				end
+				return false
+			end
+		end
+		if bay and bay.At == "Stand" and R.CanMove(v, "ToFloor", ctx) then
+			if ask("RocketIntent", "Move", "ToFloor") then
+				rocket.lastText = "Bringing the engine bay back in"
+				return true
+			end
+		end
+		-- 7. Three flight computers (fewer works, but the game warns it's risky).
+		local rated = tonumber(m.Bal.Computers.Rated) or 3
+		local onPad = false
+		for _, section in pairs(v.Sections) do
+			onPad = onPad or section.At == "Pad"
+		end
+		if not onPad and #(v.Computers or {}) < rated then
+			if (rocket.computerAgain or 0) > os.clock() then
+				return false
+			end
+			local lot = myLot()
+			if not lot then
+				return false
+			end
+			local ok, why = buildFlightComputer(lot, range)
+			if not ok then
+				rocket.lastText = "Flight computer: " .. tostring(why)
+				rocket.computerAgain = os.clock() + 120
+				pcall(emptyHands, lot)
+			end
+			return true
+		end
+		-- 8. Roll out, static fire, launch.
+		if not onPad and R.CanMove(v, "RollOut", ctx) then
+			if ask("RocketIntent", "Move", "RollOut") then
+				rocket.lastText = "Rolling the rocket out to the pad"
+				noteActivity(rocket.lastText)
+				return true
+			end
+		end
+		local staticKey = serial .. "StaticFire" .. tostring(bay and bay.Built or "")
+		if onPad and not rocket.inspected[staticKey] and not wasFired(v.Sections.BoosterTanks, "StaticFire") and not wasFired(bay, "StaticFire") then
+			local can, code = R.CanFire(v, "StaticFire", ctx)
+			if can then
+				local ok, why = fireTest(range, "StaticFire", "LaunchConsole")
+				if ok then
+					rocket.inspected[staticKey] = true
+					rocket.fires += 1
+					rocket.lastText = "Static fire on the pad"
+					noteActivity(rocket.lastText)
+					return true
+				end
+				rocket.lastText = "Static fire: " .. tostring(why)
+			else
+				rocket.waitText = "Static fire: " .. tostring(code)
+			end
+			return false
+		end
+		if onPad then
+			local at = console(range, "LaunchConsole")
+			if at then
+				walkNear(at, 5)
+				task.wait(0.4)
+			end
+			local ok, code, why = ask("FlightIntent", "Launch")
+			if ok then
+				rocket.launches += 1
+				rocket.lastText = "Launched!"
+				noteActivity("Rocket launched")
+				notify("Rocket launched", "")
+				return true
+			end
+			rocket.waitText = "Launch: " .. tostring(why or code)
+		end
+		return false
+	end
+	-- After a flight: bring the booster in from the landing pad and refurbish.
+	local function stepAfterFlight(m, s)
+		local v, ctx = s.Vehicle, s.Ctx
+		local okMove, canRecover = pcall(m.Rocket.CanMove, v, "Recover", table.clone(ctx))
+		if okMove and canRecover then
+			if ask("RocketIntent", "Move", "Recover") then
+				rocket.lastText = "Bringing the booster in from the landing pad"
+				noteActivity(rocket.lastText)
+				return true
+			end
+		end
+		return false
+	end
+
+	function rocket.step()
+		if STATE.autoRocket ~= true or os.clock() < rocket.nextAt then
+			return
+		end
+		rocket.nextAt = os.clock() + 6
+		local m = load()
+		if not m then
+			rocket.lastText = "Rocket: can't read the program's rules"
+			rocket.nextAt = os.clock() + 60
+			return
+		end
+		local d = data()
+		if not d or type(d.Rocket) ~= "table" then
+			rocket.lastText = "Rocket: build the rocket range in the desert first"
+			rocket.nextAt = os.clock() + 60
+			return
+		end
+		local s = snap(m, d)
+		local range = myRange()
+		if not s or not range or not (s.Has and s.Has.Assembly) then
+			rocket.lastText = "Rocket: build the rocket range (assembly building) first"
+			rocket.nextAt = os.clock() + 60
+			return
+		end
+		if rig.busy or build.busy or not rootPart() then
+			return
+		end
+		local now = Workspace:GetServerTimeNow()
+		local cash = tonumber(s.Cash) or tonumber(d.Economy and d.Economy.Cash) or 0
+		rocket.waitText = ""
+		rig.busy, build.busy = true, true
+		local ok, err = pcall(function()
+			if stepSuppliers(m, s, now) then
+				rocket.nextAt = os.clock() + 2
+				return
+			end
+			if stepLots(m, s, cash) then
+				rocket.nextAt = os.clock() + 1.5
+				return
+			end
+			if stepEngineers(d, cash) then
+				rocket.nextAt = os.clock() + 1.5
+				return
+			end
+			if s.Vehicle.Flight then
+				rocket.waitText = "The rocket is flying"
+				return
+			end
+			if stepAfterFlight(m, s) or stepBuild(m, s, d, range, cash, now) then
+				rocket.nextAt = os.clock() + 2
+			end
+		end)
+		rig.busy, build.busy = false, false
+		if not ok then
+			STATE.lastError = tostring(err)
+			rocket.lastText = "Rocket: " .. tostring(err)
+			pcall(emptyHands, myLot())
+			rocket.nextAt = os.clock() + 20
+		end
+	end
+	function rocket.summary()
+		local m = load()
+		local d = data()
+		local s = m and d and type(d.Rocket) == "table" and snap(m, d)
+		local rows = {}
+		if s then
+			local built, total = 0, #m.Bal.Sections
+			for _, def in ipairs(m.Bal.Sections) do
+				local section = s.Vehicle.Sections[def.Id]
+				built += section and (tonumber(section.Done) or 0) > 0 and 1 or 0
+			end
+			local signed = {}
+			for material, company in pairs(s.Suppliers.Signed or {}) do
+				table.insert(signed, string.format("%s: %s", string.lower(material), company))
+			end
+			table.sort(signed)
+			rows[#rows + 1] = string.format("Sections %d of %d · flight computers %d · jobs on the board %d", built, total, #(s.Vehicle.Computers or {}), #(s.Vehicle.Queue or {}))
+			rows[#rows + 1] = #signed > 0 and ("Suppliers: " .. table.concat(signed, " · ")) or "No suppliers signed yet"
+			local coming = 0
+			for _, lot in ipairs(s.Suppliers.Lots or {}) do
+				coming += (lot.State == "Coming" or lot.State == "Back") and 1 or 0
+			end
+			if coming > 0 then
+				rows[#rows + 1] = string.format("%d material lot%s on the way", coming, coming == 1 and "" or "s")
+			end
+		end
+		for _, row in ipairs({ rocket.lastText, rocket.waitText }) do
+			if row ~= "" then
+				rows[#rows + 1] = row
+			end
+		end
+		rows[#rows + 1] = string.format("Signed %d · lots %d (%d sent back) · sections %d · fixes %d · test fires %d · launches %d", rocket.signed, rocket.lots, rocket.sentBack, rocket.sections, rocket.fixed, rocket.fires, rocket.launches)
+		return table.concat(rows, "\n")
+	end
+end
+
+-- Season and rocket: both walk about, so they take turns with the builders.
+task.spawn(function()
+	elevate()
+	task.wait(8)
+	while running() do
+		local ok, err = pcall(STATE.season.step)
+		if not ok then
+			STATE.lastError = tostring(err)
+			rig.busy, build.busy = false, false
+		end
+		elevate()
+		ok, err = pcall(STATE.rocket.step)
+		if not ok then
+			STATE.lastError = tostring(err)
+			rig.busy, build.busy = false, false
+		end
+		elevate()
+		task.wait(2)
+	end
+end)
 
 -- Recommended settings = this hub's own defaults, saved before your settings
 -- load. Your sell/keep, walk speed and look settings are never part of it.
@@ -11822,7 +13057,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.57"
+STATE.version = "1.4.0"
 
 if running() then
 	elevate()
@@ -11846,7 +13081,7 @@ task.spawn(function()
 			end
 			elevate()
 		end
-		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoContracts == true or STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true or STATE.autoDecor == true
+		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoContracts == true or STATE.autoSeason == true or STATE.autoRocket == true or STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true or STATE.autoDecor == true
 		STATE.status = anyOn and "Running" or "Idle (turn features on)"
 		-- Never say "Running" while nothing can work.
 		if data() == nil then
