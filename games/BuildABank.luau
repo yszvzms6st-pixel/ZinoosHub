@@ -2155,12 +2155,6 @@ local function stepMarketing(force)
 	if cost > spendable() then
 		return 0
 	end
-	-- A campaign that costs more than a third of the till leaves the desks
-	-- unable to restock, even when the campaign itself pays back later.
-	if cost > cash() * 0.35 then
-		marketing.lastText ..= "\nWaiting until this costs less than a third of your cash"
-		return 0
-	end
 	-- Worth it when the extra profit pays the campaign back within an hour.
 	-- Cash that just sits in the till earns nothing, though: once a campaign
 	-- costs a tenth of the spare cash or less, a payback of up to 12 hours
@@ -2171,6 +2165,32 @@ local function stepMarketing(force)
 	local maxPayback = cost <= spendable() * 0.1 and 12 * 60 or (money.minutes >= 10 and 24 * 60) or 60
 	local level = tonumber(attr(kind == "brand" and "Brand" or "Marketing")) or 0
 	local multFn = kind == "brand" and Config.BrandMult or Config.MarketingMult
+	-- More visitors can't come in once the bank holds the most customers the
+	-- game allows, so reach then only pays as the key to the next brand level
+	-- (brand 30 needs reach 8). Judge the pair: both prices against the brand.
+	local customers = 0
+	local npcs = plotFolder("NPCs")
+	for _, npc in ipairs(npcs and npcs:GetChildren() or {}) do
+		if not npc:GetAttribute("StaffKind") then
+			customers += 1
+		end
+	end
+	-- 90% of the cap: the count dips for a moment as customers leave.
+	if kind == "reach" and customers >= (tonumber(Config.MAX_CUSTOMERS) or 60) * 0.9 and type(Config.BrandMult) == "function" and money.minutes > 0 then
+		local brand = tonumber(attr("Brand")) or 0
+		local okAfter, afterKind, brandCost = pcall(Config.NextCampaign, level + 1, brand)
+		local okNow, now = pcall(Config.BrandMult, brand)
+		local okNext, nextMult = pcall(Config.BrandMult, brand + 1)
+		now, nextMult = okNow and tonumber(now) or 0, okNext and tonumber(nextMult) or 0
+		local perMinute = (now > 0 and nextMult > now) and money.income / money.minutes * (nextMult / now - 1) or 0
+		local total = cost + (okAfter and afterKind == "brand" and tonumber(brandCost) or math.huge)
+		local payback = perMinute > 0 and total / perMinute or math.huge
+		if payback > maxPayback then
+			marketing.lastText ..= string.format("\nYour bank is full of customers, so reach only unlocks the next brand level ($%s). Together they'd take %s to pay back, so it waits", okAfter and afterKind == "brand" and shortNumber(brandCost) or "?", payback >= 48 * 60 and (math.floor(payback / 60) .. " hours") or payback >= 120 and (math.floor(payback / 60) .. " hours") or (math.floor(payback) .. " minutes"))
+			return 0
+		end
+		multFn = nil
+	end
 	if type(multFn) == "function" and money.minutes > 0 then
 		local okNow, now = pcall(multFn, level)
 		local okNext, nextMult = pcall(multFn, level + 1)
@@ -2184,6 +2204,12 @@ local function stepMarketing(force)
 				return 0
 			end
 		end
+	end
+	-- A campaign that costs more than a third of the till leaves the desks
+	-- unable to restock, even when the campaign itself pays back later.
+	if cost > cash() * 0.35 then
+		marketing.lastText ..= "\nWaiting until this costs less than a third of your cash"
+		return 0
 	end
 	local ad = nil
 	if kind == "brand" and type(Config.Ads) == "table" then
@@ -4397,7 +4423,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.6"
+STATE.version = "1.6.7"
 
 if running() then
 	elevate()
