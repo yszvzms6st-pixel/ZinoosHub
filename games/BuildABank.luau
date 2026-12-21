@@ -451,6 +451,11 @@ local function stations()
 				name = tostring(def.name or id),
 				supply = station.supply,
 				staff = station.staff,
+				-- Safe deposit boxes are rented out: nothing to stock, but levels still pay.
+				rental = station.rental == true and not (type(Config.StationProducts) == "function" and (function()
+					local ok, list = pcall(Config.StationProducts, id)
+					return ok and type(list) == "table" and #list > 0
+				end)()),
 				cap = cap,
 				stock = stock,
 				stockBy = stockBy,
@@ -605,17 +610,19 @@ local function supplyPlan()
 	for _, st in ipairs(stations()) do
 		local key = tostring(st.supply or st.id)
 		local group = groups[key]
-		if not group then
-			local product, anyCarry = pickProduct(st.id)
-			local mix, shares = productMix(st.id, true)
-			group = { key = key, name = st.name, stationId = st.id, cap = 0, stock = 0, desks = 0, empty = 0, product = product, mix = mix, shares = shares, anyCarry = anyCarry, products = productsFor(st.id) }
-			groups[key] = group
-		end
-		group.cap += st.cap
-		group.stock += st.stock
-		group.desks += 1
-		if st.stock <= 0 then
-			group.empty += 1
+		if not st.rental then
+			if not group then
+				local product, anyCarry = pickProduct(st.id)
+				local mix, shares = productMix(st.id, true)
+				group = { key = key, name = st.name, stationId = st.id, cap = 0, stock = 0, desks = 0, empty = 0, product = product, mix = mix, shares = shares, anyCarry = anyCarry, products = productsFor(st.id) }
+				groups[key] = group
+			end
+			group.cap += st.cap
+			group.stock += st.stock
+			group.desks += 1
+			if st.stock <= 0 then
+				group.empty += 1
+			end
 		end
 	end
 	local inv = inventory()
@@ -1509,7 +1516,7 @@ local function stepUpgrades(force)
 	local list = {}
 	for _, st in ipairs(stations()) do
 		local cost = upgradeCost(st)
-		if cost and stockable[tostring(st.supply or st.id)] then
+		if cost and (st.rental or stockable[tostring(st.supply or st.id)]) then
 			st.cost = cost
 			table.insert(list, st)
 		end
@@ -3718,7 +3725,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.4"
+STATE.version = "1.2.5"
 
 if running() then
 	elevate()
