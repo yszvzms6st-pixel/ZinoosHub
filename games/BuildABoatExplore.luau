@@ -402,6 +402,313 @@ local function wrapAngle(angle)
 	return (angle + math.pi) % (2 * math.pi) - math.pi
 end
 
+-- Open water wide enough for the boat (its middle and both sides).
+local function wideWater(x, z, sideX, sideZ)
+	return isWater(x, z) and isWater(x + sideX * 5, z + sideZ * 5) and isWater(x - sideX * 5, z - sideZ * 5)
+end
+
+-- The straight line from one point to another is open water the whole way,
+-- checked every 10 studs and as wide as the boat.
+local function pathClear(x1, z1, x2, z2)
+	local dx, dz = x2 - x1, z2 - z1
+	local length = math.sqrt(dx * dx + dz * dz)
+	if length < 1 then
+		return true
+	end
+	local sideX, sideZ = -dz / length, dx / length
+	local steps = math.max(2, math.floor(length / 10))
+	for step = 1, steps do
+		local f = step / steps
+		if not wideWater(x1 + dx * f, z1 + dz * f, sideX, sideZ) then
+			return false
+		end
+	end
+	return true
+end
+
+-- How far the boat could go in a direction before reaching land.
+local function clearDistance(x, z, dirX, dirZ, maxDist)
+	local sideX, sideZ = -dirZ, dirX
+	local d = 6
+	while d <= maxDist do
+		if not wideWater(x + dirX * d, z + dirZ * d, sideX, sideZ) then
+			return d - 6
+		end
+		d += 6
+	end
+	return maxDist
+end
+
+-- Water still carries on past a point (a bay that ends just after it is a
+-- trap): some open water near the same line further north.
+local function waterContinues(x, z, farther)
+	for dx = -40, 40, 10 do
+		if isWater(x + dx, z - farther) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Places the boat got stuck this session: routes past them score worse.
+sail.traps = {}
+local function nearTrap(x1, z1, x2, z2)
+	for _, trap in ipairs(sail.traps) do
+		for f = 0, 1, 0.25 do
+			local px, pz = x1 + (x2 - x1) * f, z1 + (z2 - z1) * f
+			if (px - trap.X) ^ 2 + (pz - trap.Z) ^ 2 < 30 * 30 then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- After backing off a bank: the direction with the most open water, leaning
+-- towards going on down the river.
+local function escapeHeading(pos)
+	local best, bestScore = 0, -1
+	for i = -18, 18 do
+		local h = i * 0.175
+		local clear = clearDistance(pos.X, pos.Z, -math.sin(h), -math.cos(h), 150)
+		local score = clear * (0.55 + 0.45 * math.cos(h))
+		if score > bestScore then
+			best, bestScore = h, score
+		end
+	end
+	return best, bestScore
+end
+
+-- Route planner: a map of the river ahead in 8-stud cells (water or land,
+-- remembered for the whole session since the river never changes), then the
+-- cheapest route north that keeps well away from the banks. Auto Sail follows
+-- that route instead of reacting to what is right in front of the boat.
+local CELL = 8
+local PLAN_HALF = 26 -- cells either side of the boat
+local PLAN_AHEAD = 52 -- cells ahead (about 400 studs)
+local planner = { cache = {}, path = nil, at = 0, casts = 0 }
+sail.planner = planner
+
+local function cellWater(cx, cz, budget)
+	local col = planner.cache[cx]
+	if not col then
+		col = {}
+		planner.cache[cx] = col
+	end
+	local v = col[cz]
+	if v ~= nil then
+		return v
+	end
+	if planner.casts >= budget then
+		return 2
+	end
+	planner.casts += 1
+	local hit = Workspace:Raycast(Vector3.new(cx * CELL, 220, cz * CELL), Vector3.new(0, -440, 0), waterParams)
+	if not hit then
+		return 2 -- not loaded yet: try again next plan
+	end
+	v = (hit.Instance == Workspace.Terrain and hit.Material == Enum.Material.Water) and 1 or 0
+	col[cz] = v
+	return v
+end
+
+local function planRoute(pos)
+	local bx, bz = math.floor(pos.X / CELL + 0.5), math.floor(pos.Z / CELL + 0.5)
+	local W, H = PLAN_HALF * 2 + 1, PLAN_AHEAD + 4
+	local x0, z0 = bx - PLAN_HALF, bz - PLAN_AHEAD
+	local N = W * H
+	planner.casts = 0
+	-- 0 land, 1 water, 2 unknown. Rows nearest the boat are read first, so a
+	-- raycast budget only ever leaves the far end unknown.
+	local grid = table.create(N, 2)
+	for j = H - 1, 0, -1 do
+		local cz = z0 + j
+		for i = 0, W - 1 do
+			grid[j * W + i + 1] = cellWater(x0 + i, cz, 900)
+		end
+	end
+	-- Distance to the nearest land, in cells (capped at 4).
+	local dist = table.create(N, 4)
+	local queue, head = {}, 1
+	for n = 1, N do
+		if grid[n] == 0 then
+			dist[n] = 0
+			queue[#queue + 1] = n
+		end
+	end
+	while head <= #queue do
+		local n = queue[head]
+		head += 1
+		local d = dist[n] + 1
+		if d < 4 then
+			local i, j = (n - 1) % W, (n - 1) // W
+			for dj = -1, 1 do
+				for di = -1, 1 do
+					local ni, nj = i + di, j + dj
+					if ni >= 0 and ni < W and nj >= 0 and nj < H then
+						local m = nj * W + ni + 1
+						if dist[m] > d then
+							dist[m] = d
+							queue[#queue + 1] = m
+						end
+					end
+				end
+			end
+		end
+	end
+	local function enterCost(n)
+		if grid[n] == 0 then
+			return nil
+		end
+		local d = dist[n]
+		local pen = d <= 1 and 14 or d == 2 and 4 or d == 3 and 1 or 0
+		if grid[n] == 2 then
+			pen += 1
+		end
+		return 1 + pen
+	end
+	-- A* from the boat's cell to any cell of the top row.
+	local si, sj = bx - x0, bz - z0
+	local start = sj * W + si + 1
+	local g = { [start] = 0 }
+	local from = {}
+	local heap = { { start, sj } }
+	local closed = {}
+	local goal, bestNode, bestJ = nil, start, sj
+	local pops = 0
+	while #heap > 0 and pops < 6000 do
+		-- pop the smallest f
+		local top = heap[1]
+		local last = table.remove(heap)
+		if #heap > 0 then
+			heap[1] = last
+			local k = 1
+			while true do
+				local l, r, m = k * 2, k * 2 + 1, k
+				if l <= #heap and heap[l][2] < heap[m][2] then
+					m = l
+				end
+				if r <= #heap and heap[r][2] < heap[m][2] then
+					m = r
+				end
+				if m == k then
+					break
+				end
+				heap[k], heap[m] = heap[m], heap[k]
+				k = m
+			end
+		end
+		local n = top[1]
+		if not closed[n] then
+			closed[n] = true
+			pops += 1
+			local i, j = (n - 1) % W, (n - 1) // W
+			if j < bestJ then
+				bestNode, bestJ = n, j
+			end
+			if j == 0 then
+				goal = n
+				break
+			end
+			for dj = -1, 1 do
+				for di = -1, 1 do
+					if di ~= 0 or dj ~= 0 then
+						local ni, nj = i + di, j + dj
+						if ni >= 0 and ni < W and nj >= 0 and nj < H then
+							local m = nj * W + ni + 1
+							local c = not closed[m] and enterCost(m)
+							if c then
+								local step = (di ~= 0 and dj ~= 0) and 1.414 or 1
+								local cost = g[n] + c * step
+								if not g[m] or cost < g[m] then
+									g[m] = cost
+									from[m] = n
+									heap[#heap + 1] = { m, cost + nj }
+									local k = #heap
+									while k > 1 do
+										local parent = k // 2
+										if heap[parent][2] <= heap[k][2] then
+											break
+										end
+										heap[parent], heap[k] = heap[k], heap[parent]
+										k = parent
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	local node = goal or bestNode
+	local path = {}
+	while node do
+		local i, j = (node - 1) % W, (node - 1) // W
+		table.insert(path, 1, Vector3.new((x0 + i) * CELL, 0, (z0 + j) * CELL))
+		node = from[node]
+	end
+	planner.grid, planner.dist, planner.W, planner.H, planner.x0, planner.z0 = grid, dist, W, H, x0, z0
+	planner.reached = goal ~= nil
+	return path
+end
+
+-- Open water with room for the boat (two cells from any bank) on the map
+-- the last plan made.
+local function roomyCell(x, z)
+	local W = planner.W
+	if not W then
+		return true
+	end
+	local i, j = math.floor(x / CELL + 0.5) - planner.x0, math.floor(z / CELL + 0.5) - planner.z0
+	if i < 0 or i >= W or j < 0 or j >= planner.H then
+		return true
+	end
+	return planner.dist[j * W + i + 1] >= 2
+end
+
+-- Follow the route: aim at a point some way along it, as far as the boat
+-- can see over open water, so it sails smooth lines instead of zig-zags.
+local function pursuitPoint(pos, path, look)
+	local closest, closestD = 1, math.huge
+	for k, p in ipairs(path) do
+		local d = (p.X - pos.X) ^ 2 + (p.Z - pos.Z) ^ 2
+		if d < closestD then
+			closest, closestD = k, d
+		end
+	end
+	local target = path[#path]
+	local walked = 0
+	for k = closest, #path - 1 do
+		walked += (path[k + 1] - path[k]).Magnitude
+		if walked >= look then
+			target = path[k + 1]
+			break
+		end
+	end
+	-- Pull the aim point back along the route until the straight line to it
+	-- stays clear of the banks.
+	local index = table.find(path, target) or #path
+	while index > closest + 1 do
+		local p = path[index]
+		local clear = true
+		local dx, dz = p.X - pos.X, p.Z - pos.Z
+		local steps = math.max(2, math.floor(math.sqrt(dx * dx + dz * dz) / 4))
+		for step = 1, steps do
+			local f = step / steps
+			if not roomyCell(pos.X + dx * f, pos.Z + dz * f) then
+				clear = false
+				break
+			end
+		end
+		if clear then
+			return p
+		end
+		index -= 1
+	end
+	return path[math.min(#path, closest + 1)]
+end
+
 local lastScan = 0
 local function steer(current)
 	local state = current.state
@@ -415,6 +722,10 @@ local function steer(current)
 	if LocalPlayer.Character then
 		filter[#filter + 1] = LocalPlayer.Character
 	end
+	-- Fuel cans float and respawn: never map them as land.
+	if Workspace:FindFirstChild("FuelCans") then
+		filter[#filter + 1] = Workspace.FuelCans
+	end
 	waterParams.FilterDescendantsInstances = filter
 
 	-- Facing heading h, the boat moves along (-sin h, 0, -cos h).
@@ -427,13 +738,24 @@ local function steer(current)
 		and (Vector3.new(pos.X, 0, pos.Z) - Vector3.new(runway.Position.X, 0, runway.Position.Z)).Magnitude < 260
 	if onRunway then
 		sail.targetX = runway.Position.X
+		sail.path = nil
 		lastScan = os.clock()
 	elseif os.clock() - lastScan > 0.12 then
 		lastScan = os.clock()
+		if os.clock() - planner.at > 0.3 then
+			planner.at = os.clock()
+			local started = os.clock()
+			local ok, path = pcall(planRoute, pos)
+			planner.ms = (os.clock() - started) * 1000
+			planner.err = not ok and tostring(path) or nil
+			sail.path = ok and #path >= 2 and path or nil
+		end
 		local headX = pos.X - math.sin(heading) * ahead
 		local aheadZ = pos.Z - ahead
 		local runs = waterRuns(aheadZ, pos.X, 520, 16)
-		local best, bestScore = nil, math.huge
+		-- Cheapest first: each run's base score, then the (slower) water checks
+		-- only for runs that could still win.
+		local options = {}
 		for _, run in ipairs(runs) do
 			local width = run[2] - run[1]
 			if width >= 24 then
@@ -441,19 +763,36 @@ local function steer(current)
 				-- banks, so it holds a straight line through wide water.
 				local margin = math.min(width * 0.35, 60)
 				local aimX = math.clamp(headX, run[1] + margin, run[2] - margin)
-				local score = math.abs(aimX - headX) - width * 0.05
-				-- The straight line there has to be open water too (islands,
-				-- rocks, the corner of a bend).
-				for step = 1, 6 do
-					local f = step / 7
-					if not isWater(pos.X + (aimX - pos.X) * f, pos.Z + (aheadZ - pos.Z) * f) then
-						score += 400
-						break
-					end
-				end
-				if score < bestScore then
-					best, bestScore = aimX, score
-				end
+				options[#options + 1] = { x = aimX, score = math.abs(aimX - headX) - width * 0.05 }
+			end
+		end
+		table.sort(options, function(a, b)
+			return a.score < b.score
+		end)
+		local best, bestScore = nil, math.huge
+		for _, option in ipairs(options) do
+			if option.score >= bestScore then
+				break
+			end
+			local aimX, score = option.x, option.score
+			-- The straight line there has to be open water too (islands,
+			-- rocks, the tip of a spit, the corner of a bend), as wide as the
+			-- boat.
+			if not pathClear(pos.X, pos.Z, aimX, aheadZ) then
+				score += 400
+			end
+			-- And the water has to carry on past it: a bay that ends just
+			-- beyond is a dead end the boat can't turn out of.
+			if score < bestScore and not waterContinues(aimX, aheadZ, 60) then
+				score += 300
+			elseif score < bestScore and not waterContinues(aimX, aheadZ, 120) then
+				score += 120
+			end
+			if score < bestScore and #sail.traps > 0 and nearTrap(pos.X, pos.Z, aimX, aheadZ) then
+				score += 250
+			end
+			if score < bestScore then
+				best, bestScore = aimX, score
 			end
 		end
 		if best then
@@ -492,31 +831,82 @@ local function steer(current)
 		end
 	end
 	local want = sail.targetX and -math.atan2(sail.targetX - pos.X, ahead) or 0
+	if not onRunway and sail.path then
+		local aim = pursuitPoint(pos, sail.path, math.clamp(math.abs(speed) * 0.6, 32, 96))
+		local dx, dzNorth = aim.X - pos.X, pos.Z - aim.Z
+		if dx * dx + dzNorth * dzNorth > 16 then
+			want = -math.atan2(dx, dzNorth)
+		end
+		sail.aim = aim
+	end
 	local can = sail.canPart
 	if can and can.Parent and can.LocalTransparencyModifier < 1 and pos.Z - can.Position.Z > 4 then
-		want = -math.atan2(can.Position.X - pos.X, pos.Z - can.Position.Z)
-	end
-	local err = wrapAngle(want - heading)
-
-	-- Stuck on a bank with fuel left: back off for a moment, turning away.
-	local gas = tonumber(state.gas) or 0
-	if math.abs(speed) < 4 and gas > 0 and state.onWater == true then
-		sail.stuckSince = sail.stuckSince or os.clock()
-		if os.clock() - sail.stuckSince > 2.5 then
-			sail.backUntil = os.clock() + 1.4
-			sail.stuckSince = nil
+		-- Only when the way to it keeps clear of the banks too.
+		local dx, dz = can.Position.X - pos.X, can.Position.Z - pos.Z
+		local roomy = true
+		for step = 1, 8 do
+			if not roomyCell(pos.X + dx * step / 8, pos.Z + dz * step / 8) then
+				roomy = false
+				break
+			end
 		end
-	else
-		sail.stuckSince = nil
+		if roomy then
+			want = -math.atan2(dx, -dz)
+		else
+			sail.canPart = nil
+		end
 	end
-	if os.clock() < sail.backUntil then
+
+	-- Stuck against a bank with fuel left: the boat barely moves for 2.5 s.
+	-- Back straight off, then drive out towards the most open water.
+	local now = os.clock()
+	local gas = tonumber(state.gas) or 0
+	local track = sail.track
+	if not track or #track == 0 or now - track[#track].t >= 0.5 then
+		track = track or {}
+		track[#track + 1] = { t = now, x = pos.X, z = pos.Z }
+		while #track > 7 do
+			table.remove(track, 1)
+		end
+		sail.track = track
+	end
+	local escaping = now < (sail.backUntil or 0) or now < (sail.escapeUntil or 0)
+	if not escaping and gas > 0 and state.onWater == true and #track >= 6 and now - (sail.launchAt or 0) > 4 then
+		local first = track[1]
+		local moved = math.sqrt((pos.X - first.x) ^ 2 + (pos.Z - first.z) ^ 2)
+		if moved < 8 and now - first.t >= 2.5 then
+			sail.backUntil = now + 1.6
+			sail.escapeHeading = nil
+			sail.track = {}
+			sail.stuckTimes = sail.stuckTimes or {}
+			table.insert(sail.stuckTimes, now)
+			while #sail.stuckTimes > 0 and now - sail.stuckTimes[1] > 45 do
+				table.remove(sail.stuckTimes, 1)
+			end
+			table.insert(sail.traps, Vector3.new(pos.X, 0, pos.Z))
+			while #sail.traps > 40 do
+				table.remove(sail.traps, 1)
+			end
+			sail.unstuck = (sail.unstuck or 0) + 1
+			noteActivity("Boat got stuck at " .. shortNumber(math.floor(tonumber(state.best) or 0)) .. " studs, backing out")
+		end
+	end
+	if now < (sail.backUntil or 0) then
 		holdKey(Enum.KeyCode.LeftShift, false)
 		holdKey(Enum.KeyCode.W, false)
+		holdKey(Enum.KeyCode.A, false)
+		holdKey(Enum.KeyCode.D, false)
 		holdKey(Enum.KeyCode.S, true)
-		holdKey(Enum.KeyCode.A, err < 0)
-		holdKey(Enum.KeyCode.D, err > 0)
 		return
 	end
+	if sail.backUntil and sail.backUntil > 0 and not sail.escapeHeading and now - sail.backUntil < 1 then
+		sail.escapeHeading = escapeHeading(pos)
+		sail.escapeUntil = now + 2.5
+	end
+	if now < (sail.escapeUntil or 0) and sail.escapeHeading and not sail.path then
+		want = sail.escapeHeading
+	end
+	local err = wrapAngle(want - heading)
 	holdKey(Enum.KeyCode.S, false)
 	holdKey(Enum.KeyCode.W, true)
 	-- Turbo burns nitro (only some engines have it): used on the straights.
@@ -573,6 +963,9 @@ local function stepSail()
 			sail.tripStartCoins = sail.tripStartCoins or coins()
 			sail.launchAt = os.clock()
 			sail.dryAt, sail.dryStartBest, sail.samples = nil, nil, {}
+			sail.progressAt, sail.progressBest, sail.stuckTimes, sail.track = nil, nil, {}, {}
+			sail.launchTries = 0
+			sail.backUntil, sail.escapeUntil, sail.escapeHeading = 0, 0, nil
 		end
 		local state = current.state
 		local best = math.floor(tonumber(state.best) or 0)
@@ -646,6 +1039,30 @@ local function stepSail()
 			end
 		else
 			sail.groundSince = nil
+		end
+		-- Fuel left but the trip stopped getting anywhere (boxed in a bay, or
+		-- backing out didn't work): cash what it has and start fresh instead of
+		-- burning the rest of the fuel against a bank.
+		if (tonumber(state.gas) or 0) > 0 and os.clock() - (sail.launchAt or 0) > 8 then
+			if not sail.progressAt or best > (sail.progressBest or 0) + 25 then
+				sail.progressAt, sail.progressBest = os.clock(), best
+			end
+			local boxedIn = sail.stuckTimes and #sail.stuckTimes >= 3
+			if os.clock() - sail.progressAt > 15 or boxedIn then
+				releaseKeys()
+				if not sail.homeAt or os.clock() - sail.homeAt > 4 then
+					sail.homeAt = os.clock()
+					sail.stuckTimes = {}
+					sail.rescues = (sail.rescues or 0) + 1
+					noteActivity("Boat was boxed in at " .. shortNumber(best) .. " studs, cashed the trip")
+					hudAction("Return")
+				end
+				sail.lastText = "Boxed in at " .. shortNumber(best) .. " studs, cashing the trip and going again"
+				STATE.detail = sail.lastText
+				return
+			end
+		else
+			sail.progressAt, sail.progressBest = nil, nil
 		end
 		steer(current)
 		sail.lastText = string.format("Sailing: %s studs this trip  ·  %s studs/s  ·  fuel %s",
@@ -727,10 +1144,32 @@ local function stepSail()
 		sail.streamSince, sail.streamAsked = nil, nil
 	end
 	if sail.phase ~= "launching" or phaseFor() > 8 then
+		if sail.phase == "launching" then
+			sail.launchTries = (sail.launchTries or 0) + 1
+		else
+			sail.launchTries = 0
+		end
+		-- Launches keep failing: usually you've walked or fallen away from
+		-- your pad. Go back to it and stand up, then try again.
+		if sail.launchTries >= 2 then
+			local base = myBase()
+			local pad = base and base:FindFirstChild("Pad")
+			local _, root, hum = character()
+			if pad and pad:IsA("BasePart") and root then
+				if hum and hum.SeatPart then
+					hum.Sit = false
+				end
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 6, 0))
+			end
+			if sail.launchTries == 2 then
+				noteActivity("Launch didn't start, went back to your pad")
+			end
+		end
 		setPhase("launching")
 		sail.tripStartCoins = coins()
 		hudAction("Launch")
-		sail.lastText = "Launching"
+		sail.lastText = sail.launchTries > 0 and ("Launching (try " .. (sail.launchTries + 1) .. ")") or "Launching"
 	end
 end
 STATE.stepSail = stepSail
@@ -1387,7 +1826,16 @@ function upgrade.step()
 		return false
 	end
 	if upgrade.busy then
-		return true
+		-- Never hold the boat at home for long: a server call that never
+		-- answers would otherwise stop sailing for good.
+		if os.clock() - (upgrade.busySince or os.clock()) < 90 then
+			return true
+		end
+		upgrade.busy = false
+		upgrade.runId = (upgrade.runId or 0) + 1
+		upgrade.lastText = "Upgrade took too long, sailing on and trying later"
+		upgrade.nextTry = os.clock() + 300
+		return false
 	end
 	if os.clock() < upgrade.nextTry then
 		return false
@@ -1398,8 +1846,14 @@ function upgrade.step()
 		end
 	end
 	upgrade.busy = true
+	upgrade.busySince = os.clock()
+	upgrade.runId = (upgrade.runId or 0) + 1
+	local runId = upgrade.runId
 	task.spawn(function()
 		local ok, err = pcall(runUpgrade)
+		if upgrade.runId ~= runId then
+			return
+		end
 		if not ok then
 			upgrade.lastText = "Upgrade hit a problem: " .. tostring(err)
 			upgrade.nextTry = os.clock() + 60
@@ -3001,7 +3455,11 @@ local function installHub()
 			lines[#lines + 1] = tostring(item)
 		end
 		setInfo(activityInfo, table.concat(lines, "\n"))
-		setInfo(sailInfo, STATE.autoSail and (sail.lastText ~= "" and sail.lastText or "Starting") or "Turn on Auto Sail to start")
+		local unstuck = ""
+		if (sail.unstuck or 0) > 0 or (sail.rescues or 0) > 0 then
+			unstuck = string.format("\nGot unstuck %d times  ·  Cashed %d boxed-in trips", sail.unstuck or 0, sail.rescues or 0)
+		end
+		setInfo(sailInfo, STATE.autoSail and ((sail.lastText ~= "" and sail.lastText or "Starting") .. unstuck) or "Turn on Auto Sail to start")
 		setInfo(afkInfo, STATE.autoAfkDock and (afk.lastText ~= "" and afk.lastText or "Checking...") or "Turn on Auto AFK Dock to rest at the dock")
 		local orders = 0
 		for _, order in ipairs(jsonAttr("Orders")) do
@@ -3124,7 +3582,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.1.0"
+STATE.version = "1.2.0"
 
 if running() then
 	elevate()
