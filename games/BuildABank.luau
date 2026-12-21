@@ -716,12 +716,11 @@ local function stepRestock(force)
 						qty = math.max(qty, minQty)
 					end
 					local maxQty = math.min(25, tonumber(Config.ORDER_MAX) or 100)
-					-- One gold bar is $250K. Buying a pile of metal, or a stack
-					-- of silver, empties the till before those sales come back.
-					if product == "gold" or product == "platinum_bar" then
-						maxQty = 1
-					elseif price >= 10000 then
-						maxQty = math.min(maxQty, 2)
+					-- Expensive stock (gold, deeds, diamonds) is ordered by what
+					-- 30% of the spare cash buys. One bar at a time left the gold
+					-- counter, the bank's best desk, almost empty all day.
+					if price >= 10000 then
+						maxQty = math.max(1, math.min(maxQty, math.floor(spendable() * 0.3 / price)))
 					end
 					qty = math.clamp(qty, minQty, maxQty)
 					local budget = spendable()
@@ -1704,10 +1703,42 @@ local function rank(npc)
 	return (tonumber(npc:GetAttribute("StaffLevel")) or 0) * 1e6 + (tonumber(npc:GetAttribute("Jobs")) or 0)
 end
 
+-- Desks like the Gold Bullion Counter, the Private Lounge and the Mortgage
+-- Office need their own worker. With one Wealth Advisor short, the lounge sat
+-- full of stock and sold almost nothing. Hire one when a desk has nobody.
+local hireJob = { lastAt = -1e9 }
+local function hireForDesks()
+	if os.clock() - hireJob.lastAt < 60 or not Config or type(Config.Employees) ~= "table" then
+		return 0
+	end
+	local need = {}
+	for _, st in ipairs(stations()) do
+		if type(st.staff) == "string" and st.staff ~= "teller" then
+			need[st.staff] = (need[st.staff] or 0) + 1
+		end
+	end
+	for kind, count in pairs(need) do
+		local def = Config.Employees[kind]
+		local have = tonumber(attr("Emp_" .. kind)) or 0
+		local cost = type(def) == "table" and (tonumber(def.hire) or 0) or math.huge
+		if have < count and have < (tonumber(def and def.max) or 30) and cost <= spendable() then
+			hireJob.lastAt = os.clock()
+			local ok = invoke("Hire", kind, math.random(1, 1000000))
+			task.wait(0.5)
+			if ok or (tonumber(attr("Emp_" .. kind)) or 0) > have then
+				noteActivity("Hired a " .. tostring(def.name or kind) .. " so every desk has someone to run it")
+				return 1
+			end
+		end
+	end
+	return 0
+end
+
 local function stepStaff(force)
 	if not force and (STATE.smartStaff ~= true or os.clock() < staffing.nextTry) then
 		return 0
 	end
+	pcall(hireForDesks)
 	staffing.nextTry = os.clock() + 30
 	local changed = 0
 	local kinds = staffByKind()
@@ -3725,7 +3756,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.5"
+STATE.version = "1.3.0"
 
 if running() then
 	elevate()
