@@ -723,8 +723,18 @@ local function stepRestock(force)
 						emptyCap += tonumber(st.cap) or 0
 					end
 				end
+				-- Desks that sell only this one thing (ATMs: cash) can't use what
+				-- sits in other desks' drawers, and teller windows grab most of
+				-- each cash delivery first. Count only what is on the way plus
+				-- their own stock, and keep twice their size coming.
+				local single = #group.products == 1
+				if single then
+					target = group.cap * 2
+					have = reserve + group.stock
+				end
 				local short = (reserve <= 0 and (have < target * 0.6 or missing > 0 or (product == "cash" and atmEmpty)))
 					or (emptyCap > 0 and reserve < emptyCap)
+					or (single and have < target)
 				if share >= 0.02 and short and not recent then
 					local supply = Config.Supplies[product]
 					local price = tonumber(supply and supply.buy) or 0
@@ -1822,7 +1832,9 @@ function STATE.stepServices(force)
 						end
 					end
 				else
-					for gx = 17, 28 do
+					-- Columns 17-19 are the strip behind the hall's inside wall:
+					-- customers can't reach a desk there.
+					for gx = 20, 28 do
 						for gz = 22, 34 do
 							table.insert(spots, { gx, gz })
 						end
@@ -2434,14 +2446,41 @@ local thieves = { busy = false, skip = setmetatable({}, { __mode = "k" }) }
 -- AI Camera or a Security Chief, a Tunnel Crew a Seismic Sensor or K-9.
 local SPOT_YOURSELF = { snatch = true, pickpocket = true }
 
+-- The arrest itself is the "Tackle" prompt on the thief: standing next to one
+-- did nothing, so the guards got there first.
+local function tacklePrompt(npc)
+	local prompt = npc:FindFirstChild("Tackle", true)
+	if prompt and prompt:IsA("ProximityPrompt") then
+		return prompt
+	end
+end
+local function pressTackle(prompt)
+	if not prompt or not prompt.Enabled then
+		return false
+	end
+	if type(fireproximityprompt) == "function" then
+		local ok = pcall(fireproximityprompt, prompt)
+		if ok then
+			return true
+		end
+	end
+	local ok = pcall(function()
+		prompt:InputHoldBegin()
+		task.wait((tonumber(prompt.HoldDuration) or 0) + 0.05)
+		prompt:InputHoldEnd()
+	end)
+	return ok
+end
+
 local function thiefList(all)
 	local list = {}
 	local npcs = plotFolder("NPCs")
 	for _, npc in ipairs(npcs and npcs:GetChildren() or {}) do
 		local kind = npc:GetAttribute("Thief")
-		if kind and npc:FindFirstChild("HumanoidRootPart") then
+		if kind and npc:FindFirstChild("HumanoidRootPart") and not npc:HasTag("Arrested") then
 			local hum = npc:FindFirstChildOfClass("Humanoid")
-			local catchable = npc:FindFirstChild("Spotted") ~= nil or SPOT_YOURSELF[kind] == true
+			local prompt = tacklePrompt(npc)
+			local catchable = npc:FindFirstChild("Spotted") ~= nil or SPOT_YOURSELF[kind] == true or (prompt ~= nil and prompt.Enabled)
 			if (not hum or hum.Health > 0) and (all or (catchable and os.clock() >= (thieves.skip[npc] or 0))) then
 				table.insert(list, npc)
 			end
@@ -2471,17 +2510,18 @@ local function stepThieves()
 		end
 		STATE.status = "Catching a thief"
 		local started = os.clock()
-		while running() and thief.Parent and thief:GetAttribute("Thief") and os.clock() - started < 15 do
+		while running() and thief.Parent and thief:GetAttribute("Thief") and not thief:HasTag("Arrested") and os.clock() - started < 15 do
 			local target = thief:FindFirstChild("HumanoidRootPart")
 			local _, me = character()
 			if not target or not me then
 				break
 			end
 			me.AssemblyLinearVelocity = Vector3.zero
-			me.CFrame = target.CFrame * CFrame.new(0, 0, 1.5)
-			task.wait(0.1)
+			me.CFrame = target.CFrame * CFrame.new(0, 0, 2.5)
+			pressTackle(tacklePrompt(thief))
+			task.wait(0.15)
 		end
-		if not thief.Parent or not thief:GetAttribute("Thief") then
+		if not thief.Parent or not thief:GetAttribute("Thief") or thief:HasTag("Arrested") then
 			stats.thieves += 1
 			noteActivity("Caught a thief")
 		else
@@ -4344,7 +4384,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.1"
+STATE.version = "1.6.2"
 
 if running() then
 	elevate()
