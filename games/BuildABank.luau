@@ -309,6 +309,37 @@ local function plotFolder(name)
 	return plot and plot:FindFirstChild(name)
 end
 
+-- The game hides pieces you are not looking at by moving them out of Items.
+-- They still count: a culled safe or vault floor is still in the bank.
+local function plotModels()
+	local now = os.clock()
+	if STATE._models and now - (STATE._modelsAt or 0) < 1.5 then
+		return STATE._models
+	end
+	local list = {}
+	local items = plotFolder("Items")
+	if items then
+		for _, model in ipairs(items:GetChildren()) do
+			table.insert(list, model)
+		end
+	end
+	if typeof(getnilinstances) == "function" then
+		local ok, nils = pcall(getnilinstances)
+		if ok and type(nils) == "table" then
+			for _, inst in ipairs(nils) do
+				if typeof(inst) == "Instance" and inst.Name == "SightCull" then
+					for _, model in ipairs(inst:GetChildren()) do
+						table.insert(list, model)
+					end
+				end
+			end
+		end
+	end
+	STATE._models = list
+	STATE._modelsAt = now
+	return list
+end
+
 local function commaList(value)
 	local list = {}
 	for item in string.gmatch(tostring(value or ""), "[^,]+") do
@@ -376,12 +407,22 @@ local function stations()
 	if not items or not Config or type(Config.Items) ~= "table" then
 		return list
 	end
-	for _, model in ipairs(items:GetChildren()) do
+	for _, model in ipairs(plotModels()) do
 		local id = model:GetAttribute("ItemId")
 		local def = id and Config.Items[id]
 		local station = type(def) == "table" and def.station
 		if type(station) == "table" then
 			local stock = tonumber(model:GetAttribute("Stock")) or 0
+			local stockBy = {}
+			local rawStock = model:GetAttribute("StockBy")
+			if type(rawStock) == "string" and rawStock ~= "" then
+				local okStock, decoded = pcall(HttpService.JSONDecode, HttpService, rawStock)
+				if okStock and type(decoded) == "table" then
+					stockBy = decoded
+				end
+			elseif type(rawStock) == "table" then
+				stockBy = rawStock
+			end
 			local mk = tonumber(model:GetAttribute("Mk")) or 1
 			local cap = tonumber(station.cap) or 0
 			if type(Config.StationStats) == "function" then
@@ -398,6 +439,7 @@ local function stations()
 				staff = station.staff,
 				cap = cap,
 				stock = stock,
+				stockBy = stockBy,
 				mk = mk,
 				uid = model:GetAttribute("Uid"),
 			})
@@ -477,32 +519,36 @@ local function bestForTier(stationId, tier, carryOnly)
 	return best
 end
 
--- Share of each product from the customer mix. A richer tier that wants the
--- same product adds its weight onto that product.
+-- Every product a current customer can buy, not just the one with the best
+-- margin. Otherwise tellers never stock cash or cashier's checks, and those
+-- customers leave wishing the bank sold them.
 local function productMix(stationId, carryOnly)
 	local appeal = tonumber(attr("Appeal")) or 0
-	local weights = nil
+	local maxTier = 1
 	if Config and type(Config.TierWeights) == "function" then
-		local ok, result = pcall(Config.TierWeights, appeal)
-		if ok and type(result) == "table" then
-			weights = result
+		local ok, weights = pcall(Config.TierWeights, appeal)
+		if ok and type(weights) == "table" then
+			for tier, weight in ipairs(weights) do
+				if (tonumber(weight) or 0) > 0 then
+					maxTier = tier
+				end
+			end
 		end
+	else
+		maxTier = bestTier()
 	end
 	local shares = {}
 	local order = {}
-	local tiers = weights and #weights or bestTier()
-	for tier = 1, tiers do
-		local weight = weights and (tonumber(weights[tier]) or 0) or (tier == bestTier() and 1 or 0)
-		if weight > 0 then
-			local product = bestForTier(stationId, tier, carryOnly)
-			if product then
-				if not shares[product] then
-					shares[product] = 0
-					table.insert(order, product)
-				end
-				shares[product] += weight
-			end
+	for _, product in ipairs(productsFor(stationId)) do
+		local supply = Config.Supplies and Config.Supplies[product]
+		local minTier = type(supply) == "table" and (tonumber(supply.minTier) or 1) or 1
+		if type(supply) == "table" and minTier <= maxTier and (not carryOnly or canCarry(product)) then
+			table.insert(order, product)
 		end
+	end
+	local share = #order > 0 and (1 / #order) or 0
+	for _, product in ipairs(order) do
+		shares[product] = share
 	end
 	return order, shares
 end
@@ -574,10 +620,23 @@ local function stepRestock(force)
 	readStatement()
 	local ordered = 0
 	local notes = {}
+	local deskList = stations()
+	-- An empty gold counter is what rich customers complain about. Keep the
+	-- price of one bar aside before the cheap desks spend the till.
+	local goldReserve = 0
+	local goldSupply = Config.Supplies and Config.Supplies.gold
+	if type(goldSupply) == "table" and held(inventory(), { "gold" }) <= 0 then
+		for _, st in ipairs(deskList) do
+			if st.id == "bullion" then
+				goldReserve = tonumber(goldSupply.buy) or 0
+				break
+			end
+		end
+	end
 	for key, group in pairs(supplyPlan()) do
 		if not group.product then
-			if group.empty > 0 then
-				table.insert(notes, group.name .. ": " .. (group.anyCarry and "no product your customers buy yet" or "needs a vehicle that can carry it (Garage)"))
+			if group.empty > 0 and group.anyCarry then
+				table.insert(notes, group.name .. ": no product your customers buy yet")
 			end
 		else
 			-- Each product the customer mix wants is ordered on its own, up to
@@ -586,15 +645,63 @@ local function stepRestock(force)
 			for _, product in ipairs(group.mix or { group.product }) do
 				local share = group.shares and group.shares[product] or 1
 				local target = group.cap * 1.5 * share
+				-- Cash leaves the desks fast, and ATMs only take cash. Keep a
+				-- bigger pile of it than the even split would order.
+				if product == "cash" then
+					target = math.max(target, group.cap * 0.8)
+				end
 				local have = held(inventory(), { product })
-				local recent = os.clock() - (restock.lastOrder[product] or -1e9) < 240
-				if share >= 0.02 and have < target * 0.6 and not recent then
+				-- A full bank can still leave one window empty. Count desks that
+				-- sell this product and have none of it, and what is left in the
+				-- vault or on the dock for the runners to carry over.
+				local reserve = 0
+				local invNow = inventory()
+				for _, place in ipairs({ "vault", "dock", "pending" }) do
+					local bucket = type(invNow[place]) == "table" and invNow[place] or {}
+					reserve += tonumber(bucket[product]) or 0
+				end
+				local missing = 0
+				local atmEmpty = false
+				for _, st in ipairs(deskList) do
+					local sells = false
+					for _, sold in ipairs(productsFor(st.id)) do
+						if sold == product then
+							sells = true
+							break
+						end
+					end
+					if sells then
+						local onDesk = tonumber(st.stockBy and st.stockBy[product]) or 0
+						if onDesk <= 0 then
+							missing += 1
+						end
+						if st.id == "atm" and (tonumber(st.stock) or 0) <= 0 then
+							atmEmpty = true
+						end
+					end
+				end
+				local waitFor = (have <= 0 or missing > 0) and 40 or 120
+				local recent = os.clock() - (restock.lastOrder[product] or -1e9) < waitFor
+				-- Don't pile on another order while runners still have this product
+				-- waiting on the dock or in the vault.
+				local short = reserve <= 0 and (have < target * 0.6 or missing > 0 or (product == "cash" and atmEmpty))
+				if share >= 0.02 and short and not recent then
 					local supply = Config.Supplies[product]
 					local price = tonumber(supply and supply.buy) or 0
-					local qty = math.clamp(math.floor(target - have), 5, math.min(100, tonumber(Config.ORDER_MAX) or 100))
-					local afford = price > 0 and math.floor(spendable() / price) or qty
+					-- Gold bars and the like cost too much to insist on five at once.
+					local minQty = price >= 1000 and 1 or 5
+					local qty = math.floor(target - have)
+					if missing > 0 then
+						qty = math.max(qty, minQty)
+					end
+					qty = math.clamp(qty, minQty, math.min(25, tonumber(Config.ORDER_MAX) or 100))
+					local budget = spendable()
+					if product ~= "gold" and goldReserve > 0 then
+						budget -= goldReserve
+					end
+					local afford = price > 0 and math.floor(math.max(budget, 0) / price) or qty
 					qty = math.min(qty, afford)
-					if qty >= 5 then
+					if qty >= minQty then
 						local ok, err = invoke("OrderTruck", product, qty)
 						if ok then
 							restock.lastOrder[product] = os.clock()
@@ -605,7 +712,7 @@ local function stepRestock(force)
 						elseif type(err) == "string" then
 							table.insert(notes, group.name .. ": " .. err)
 						end
-					elseif price > 0 and afford < 5 then
+					elseif price > 0 and afford < minQty then
 						table.insert(notes, group.name .. ": waiting for cash")
 					end
 				end
@@ -902,6 +1009,10 @@ function STATE.stepDecor(force)
 		{ "aquarium", 27, 30 },
 		{ "bank_clock", 27, 18 }, { "coin_sculpture", 19, 18 },
 		{ "floor_lamp", 19, 34 },
+		-- One of each, so appeal can reach the jewelry lounge and the gold counter.
+		{ "statue", 21, 27 },
+		{ "chandelier_atrium", 20, 32 },
+		{ "grand_chandelier", 26, 32 },
 	}
 	local placed = 0
 	for _, piece in ipairs(layout) do
@@ -911,7 +1022,7 @@ function STATE.stepDecor(force)
 		local id, gx, gz = piece[1], piece[2], piece[3]
 		local cost = type(Config.ItemCost) == "function" and tonumber(Config.ItemCost(id)) or 0
 		local have = false
-		for _, model in ipairs(items:GetChildren()) do
+		for _, model in ipairs(plotModels()) do
 			if model:GetAttribute("ItemId") == id and model:GetAttribute("Gx") == gx and model:GetAttribute("Gz") == gz then
 				have = true
 				break
@@ -1232,6 +1343,116 @@ function STATE.stepDesks(force)
 						stats.spent += cost
 						noteActivity("Placed a teller window")
 						return 1
+					end
+				end
+			end
+		end
+	end
+	return 0
+end
+
+-- Customers wish for services the bank does not offer. Place one desk for each
+-- service their appeal has unlocked, and hire the worker that desk needs.
+local serviceJob = { nextTry = 0 }
+
+function STATE.stepServices(force)
+	if not force and (STATE.autoGrow ~= true or os.clock() < serviceJob.nextTry) then
+		return 0
+	end
+	serviceJob.nextTry = os.clock() + 6
+	local plot = myPlot()
+	local items = plot and plot:FindFirstChild("Items")
+	local Grid = gameModule(Shared, "Grid")
+	if not items or not Grid or not Config or type(Config.Services) ~= "table" then
+		return 0
+	end
+	local appeal = tonumber(attr("Appeal")) or 0
+	local models = plotModels()
+	local have = {}
+	for _, model in ipairs(models) do
+		local id = model:GetAttribute("ItemId")
+		if id then
+			have[id] = (have[id] or 0) + 1
+		end
+	end
+	-- A safe on the vault door traps the runners inside, and withdrawals stop.
+	local doorGx, doorGz
+	for _, model in ipairs(models) do
+		if model:GetAttribute("ItemId") == "vault_door" then
+			doorGx = tonumber(model:GetAttribute("Gx"))
+			doorGz = tonumber(model:GetAttribute("Gz"))
+		end
+	end
+	if doorGx and doorGz then
+		for _, model in ipairs(models) do
+			if model:GetAttribute("ItemId") == "safe_deposit" and tonumber(model:GetAttribute("Gz")) == doorGz then
+				invoke("RemoveItem", attr("BuildSeat"), model:GetAttribute("Uid"))
+				noteActivity("Took a safe off the vault door so runners can get out")
+				return 1
+			end
+		end
+	end
+	-- A gold counter and a jewelry lounge both need a wealth advisor.
+	local advisors = tonumber(attr("Emp_advisor")) or 0
+	if (have.bullion or have.lounge) and advisors < 2 and spendable() > 5000 then
+		invoke("Hire", "advisor", math.random(1, 1000000))
+	end
+	local wanted = {
+		{ service = "accounts", desk = "accounts_desk" },
+		{ service = "loans", desk = "loan_desk" },
+		{ service = "fx", desk = "exchange" },
+		{ service = "invest", desk = "invest_desk" },
+		{ service = "crypto", desk = "crypto_kiosk" },
+		{ service = "safe", desk = "safe_deposit" },
+		{ service = "banking", desk = "atm" },
+		{ service = "luxury", desk = "lounge" },
+		{ service = "gold", desk = "bullion" },
+	}
+	for _, entry in ipairs(wanted) do
+		local svc = Config.Services[entry.service]
+		local needAppeal = type(svc) == "table" and (tonumber(svc.appeal) or 0) or 0
+		local already = have[entry.desk] or 0
+		local goal = entry.desk == "atm" and 2 or 1
+		if appeal >= needAppeal and already < goal then
+			local cost = type(Config.ItemCost) == "function" and tonumber(Config.ItemCost(entry.desk)) or nil
+			if cost and cost <= spendable() then
+				local spots = {}
+				if entry.desk == "safe_deposit" then
+					for _, model in ipairs(models) do
+						if model:GetAttribute("ItemId") == "floor_steel" then
+							local steelGz = tonumber(model:GetAttribute("Gz"))
+							-- The door row has to stay clear or the vault traps the runners.
+							if not doorGz or (steelGz and steelGz > doorGz) then
+								table.insert(spots, { model:GetAttribute("Gx"), model:GetAttribute("Gz") })
+							end
+						end
+					end
+				else
+					for gx = 17, 28 do
+						for gz = 22, 34 do
+							table.insert(spots, { gx, gz })
+						end
+					end
+				end
+				for _, spot in ipairs(spots) do
+					local gx, gz = spot[1], spot[2]
+					if type(gx) == "number" and type(gz) == "number" then
+						for rot = 0, 3 do
+							local okFree, free = pcall(Grid.isFree, items, entry.desk, gx, gz, rot, true, 0, nil)
+							if okFree and free then
+								local target = nil
+								pcall(function()
+									target = Grid.buildTarget(items, entry.desk, gx, gz, rot, 0)
+								end)
+								local before = #plotModels()
+								invoke("PlaceItem", attr("BuildSeat"), entry.desk, gx, gz, rot, nil, 0, nil, target)
+								task.wait(0.15)
+								if #plotModels() > before then
+									noteActivity("Placed a " .. entry.desk .. " so customers can get that service")
+									return 1
+								end
+							end
+						end
 					end
 				end
 			end
@@ -3466,7 +3687,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.1"
+STATE.version = "1.2.3"
 
 if running() then
 	elevate()
@@ -3497,6 +3718,7 @@ task.spawn(function()
 		pcall(STATE.stepVehicles)
 		pcall(STATE.stepGrow)
 		pcall(STATE.stepDesks)
+		pcall(STATE.stepServices)
 		pcall(STATE.stepDecor)
 		pcall(stepStaff)
 		pcall(stepUpgrades)
