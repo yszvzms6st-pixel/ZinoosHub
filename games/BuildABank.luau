@@ -48,6 +48,7 @@ local STATE = {
 	autoGrow = true,
 	autoUpgrade = true,
 	autoMarketing = true,
+	autoPE = true,
 	keepCash = "Auto",
 	smartStaff = true,
 	catchThieves = true,
@@ -118,6 +119,7 @@ local FLAG_KEYS = {
 	AutoGrow = "autoGrow",
 	AutoUpgrade = "autoUpgrade",
 	AutoMarketing = "autoMarketing",
+	AutoPE = "autoPE",
 	SmartStaff = "smartStaff",
 	CatchThieves = "catchThieves",
 	AutoClaim = "autoClaim",
@@ -1812,6 +1814,137 @@ function STATE.stepServices(force)
 		end
 	end
 	return 0
+end
+
+-- Private Equity: buy whole companies and hold them. Buying is free, selling
+-- costs 2%. While you own one it can boom (x5-10 for Main Street, x2-3 for Blue
+-- Chip) or go bust (lost), and by the game's own numbers a boom is three times
+-- as likely as a bust. So: fill every slot with the best company you can
+-- afford, never at the top of its range, and sell after a boom to free the slot.
+local peJob = { nextTry = 0, busy = false, text = "Checking..." }
+local function peSpot(items, Grid)
+	for gz = 22, 43 do
+		for gx = 17, 28 do
+			for rot = 0, 3 do
+				local okFree, free = pcall(Grid.isFree, items, "pe_office", gx, gz, rot, true, 0, nil)
+				if okFree and free then
+					return gx, gz, rot
+				end
+			end
+		end
+	end
+end
+local function runPE()
+	local PE = Config.PE
+	local stage = tonumber(attr("PEStage")) or 0
+	if stage == 0 then
+		local cost = type(Config.ItemCost) == "function" and tonumber(Config.ItemCost("pe_office")) or 20000
+		if spendable() < cost * 10 then
+			peJob.text = "Places the Private Equity Office once you have $" .. shortNumber(cost * 10) .. " spare"
+			return
+		end
+		local plot = myPlot()
+		local items = plot and plot:FindFirstChild("Items")
+		local Grid = gameModule(Shared, "Grid")
+		local gx, gz, rot = nil, nil, nil
+		if items and Grid then
+			gx, gz, rot = peSpot(items, Grid)
+		end
+		if not gx then
+			peJob.text = "No room for the Private Equity Office (6x4) in your hall yet"
+			peJob.nextTry = os.clock() + 300
+			return
+		end
+		local target = nil
+		pcall(function()
+			target = Grid.buildTarget(items, "pe_office", gx, gz, rot, 0)
+		end)
+		local ok, err = invoke("PlaceItem", attr("BuildSeat"), "pe_office", gx, gz, rot, nil, 0, nil, target)
+		if ok then
+			stats.spent += cost
+			noteActivity("Placed a Private Equity Office")
+		else
+			peJob.text = "Private Equity Office: " .. tostring(err or "couldn't place it")
+			peJob.nextTry = os.clock() + 300
+		end
+		return
+	end
+	-- More office pieces = more companies at once and bigger ones.
+	local nextStage = PE.stages and PE.stages[stage + 1]
+	if nextStage and tonumber(nextStage.cost) and nextStage.cost <= spendable() * 0.25 then
+		local ok = invoke("PE", "upgrade", stage + 1)
+		if ok then
+			stats.spent += nextStage.cost
+			noteActivity("Added the " .. tostring(nextStage.name) .. " (Private Equity)")
+			return
+		end
+	end
+	local okState, st = pcall(function()
+		return Remotes.PE:InvokeServer("state")
+	end)
+	if not okState or type(st) ~= "table" then
+		return
+	end
+	local fee = tonumber(st.fee) or 0.02
+	local owned = {}
+	local worth, paid = 0, 0
+	for _, company in ipairs(type(st.own) == "table" and st.own or {}) do
+		owned[company.id] = true
+		local price, cost = tonumber(company.price) or 0, tonumber(company.paid) or 0
+		worth += price
+		paid += cost
+		-- Take a boom (or any big jump) and free the slot for the next one.
+		if (company.boom or price * (1 - fee) >= cost * 1.5) and price > 0 then
+			local ok = invoke("PE", "sell", company.id)
+			if ok then
+				stats.earned = (stats.earned or 0) + price * (1 - fee) - cost
+				noteActivity(string.format("Sold %s for $%s (paid $%s)", tostring(company.name), shortNumber(price * (1 - fee)), shortNumber(cost)))
+				return
+			end
+		end
+	end
+	local used, cap = tonumber(st.used) or 0, tonumber(st.cap) or 0
+	local lines = { string.format("Companies %d/%d, worth $%s (paid $%s)", used, cap, shortNumber(worth), shortNumber(paid)) }
+	if used < cap then
+		local best = nil
+		for _, company in ipairs(type(st.market) == "table" and st.market or {}) do
+			local price, mid, hi = tonumber(company.price) or 0, tonumber(company.mid) or 0, tonumber(company.hi) or 0
+			if not company.locked and not company.owned and not owned[company.id] and price > 0
+				and price <= spendable() * 0.3 and (mid <= 0 or price <= mid * 1.1) and (hi <= 0 or price < hi * 0.8) then
+				if not best or (tonumber(company.tier) or 0) > (tonumber(best.tier) or 0) then
+					best = company
+				end
+			end
+		end
+		if best then
+			local ok = invoke("PE", "buy", best.id)
+			if ok then
+				stats.spent += tonumber(best.price) or 0
+				noteActivity(string.format("Bought %s for $%s (Private Equity)", tostring(best.name), shortNumber(best.price)))
+			end
+		else
+			table.insert(lines, "Waiting for a company at a fair price")
+		end
+	end
+	peJob.text = table.concat(lines, "\n")
+end
+function STATE.stepPE(force)
+	if not force and (STATE.autoPE ~= true or os.clock() < peJob.nextTry) then
+		return 0
+	end
+	if peJob.busy or type(Config.PE) ~= "table" or not Remotes:FindFirstChild("PE") then
+		return 0
+	end
+	peJob.nextTry = os.clock() + 30
+	peJob.busy = true
+	task.spawn(function()
+		pcall(runPE)
+		peJob.busy = false
+	end)
+	return 1
+end
+STATE.peText = function()
+	return peJob.text
 end
 
 -- Parking: each space brings its own stream of customers' cars, and a space
@@ -3707,7 +3840,7 @@ local function installHub()
 	end)
 	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
 
-	local supplyInfo, upgradeInfo, marketInfo
+	local supplyInfo, upgradeInfo, marketInfo, peInfo
 	do
 		local supplyBox = section(bankTab, "Supplies", "package")
 		toggle(supplyBox, "Auto Restock", "autoRestock", "Orders stock for every kind of desk before it runs out, split across the products each customer tier buys, as long as a vehicle can carry them. A Delivery Driver brings it in")
@@ -3729,6 +3862,10 @@ local function installHub()
 		local marketBox = section(bankTab, "Marketing", "megaphone")
 		toggle(marketBox, "Auto Marketing", "autoMarketing", "Runs the next ad campaign once it pays itself back within an hour: reach campaigns bring more visitors, brand campaigns add profit to every sale")
 		marketInfo = info(marketBox, "Next", "Checking...")
+
+		local peBox = section(bankTab, "Private Equity", "briefcase")
+		toggle(peBox, "Auto Private Equity", "autoPE", "Places a Private Equity Office, adds its pieces for more slots, buys the best company you can afford (never at the top of its price), and sells after a boom")
+		peInfo = info(peBox, "Portfolio", "Checking...")
 
 		local cashBox = section(bankTab, "Spending", "wallet")
 		choice(cashBox, "Keep Cash", "The hub never spends below this. Auto = five minutes of wages, so your staff always get paid", KEEP_OPTIONS, function()
@@ -4049,6 +4186,7 @@ local function installHub()
 		end
 		setInfo(supplyInfo, #desks > 0 and table.concat(desks, "\n") or "No desks yet")
 		setInfo(upgradeInfo, upgrades.lastText ~= "" and upgrades.lastText or "Turn on Auto Upgrade Desks to see the next one")
+		setInfo(peInfo, STATE.autoPE and STATE.peText() or "Turn on Auto Private Equity to grow a portfolio")
 		setInfo(marketInfo, (marketing.lastText ~= "" and marketing.lastText or "Turn on Auto Marketing to see the next campaign") .. "\nKeeping $" .. shortNumber(STATE.keepCashNow()) .. " cash")
 		local perKind = {}
 		for kind, entry in pairs(STATE.staffByKind()) do
@@ -4167,7 +4305,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.5.1"
+STATE.version = "1.6.0"
 
 if running() then
 	elevate()
@@ -4202,12 +4340,13 @@ task.spawn(function()
 		pcall(STATE.stepServices)
 		pcall(STATE.stepParking)
 		pcall(STATE.stepBranch)
+		pcall(STATE.stepPE)
 		pcall(STATE.stepDecor)
 		pcall(stepStaff)
 		pcall(stepUpgrades)
 		pcall(stepMarketing)
 		if not thieves.busy then
-			local on = STATE.autoRestock or STATE.autoVehicles or STATE.autoDecor or STATE.autoGrow or STATE.autoUpgrade or STATE.autoMarketing or STATE.smartStaff or STATE.catchThieves or STATE.autoClaim
+			local on = STATE.autoRestock or STATE.autoVehicles or STATE.autoDecor or STATE.autoGrow or STATE.autoUpgrade or STATE.autoMarketing or STATE.autoPE or STATE.smartStaff or STATE.catchThieves or STATE.autoClaim
 			STATE.status = on and "Running your bank" or "Turn on a feature to start"
 		end
 		elevate()
