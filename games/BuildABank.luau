@@ -1833,9 +1833,12 @@ function STATE.stepServices(force)
 					end
 				else
 					-- Columns 17-19 are the strip behind the hall's inside wall:
-					-- customers can't reach a desk there.
+					-- customers can't reach a desk there. The hall runs back to its
+					-- back wall: it used to stop at row 34, so once the hall grew,
+					-- a busy desk never got its second copy.
+					local lastRow = math.max(34, (hallBack(items) or 35) - 1)
 					for gx = 20, 28 do
-						for gz = 22, 34 do
+						for gz = 22, lastRow do
 							table.insert(spots, { gx, gz })
 						end
 					end
@@ -4387,7 +4390,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.3"
+STATE.version = "1.6.4"
 
 if running() then
 	elevate()
