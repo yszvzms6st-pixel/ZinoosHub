@@ -403,8 +403,11 @@ local function keepCash()
 	local floor = math.max(1000, (money.wagesPerMin or 0) * 5, KEEP_VALUES[STATE.keepCash] or 0)
 	-- Auto used to keep only five minutes of wages, about $20K. One campaign
 	-- could then spend the whole till and leave nothing to restock gold.
+	-- It grows with the bank: about ten minutes of profit, up to $200K. A flat
+	-- $200K meant a new bank never spent anything at all.
 	if STATE.keepCash == "Auto" then
-		floor = math.max(floor, 200000)
+		local perHour = math.max(tonumber(money.netPerHour) or 0, 0)
+		floor = math.max(floor, math.min(200000, perHour / 6))
 	end
 	return floor
 end
@@ -1235,6 +1238,10 @@ function STATE.stepDecor(force)
 		return 0
 	end
 	decorJob.nextTry = os.clock() + 2
+	-- Desks first: decor only once the bank has a few desks earning.
+	if #stations() < 3 then
+		return 0
+	end
 	local plot = myPlot()
 	local items = plot and plot:FindFirstChild("Items")
 	local Grid = gameModule(Shared, "Grid")
@@ -1446,6 +1453,12 @@ function STATE.stepGrow(force)
 		return 0
 	end
 	growJob.nextTry = os.clock() + 3
+	-- A new bank needs desks before a bigger room: walls, floors and roofs are
+	-- paid for piece by piece and used to eat the whole till.
+	if spendable() < 50000 then
+		growJob.lastText = "Grows the hall once you have $50K to spare"
+		return 0
+	end
 	local plot = myPlot()
 	local items = plot and plot:FindFirstChild("Items")
 	local Grid = gameModule(Shared, "Grid")
@@ -2084,11 +2097,34 @@ local function hireForDesks()
 		return 0
 	end
 	local need = {}
+	local stocked = 0
 	for _, st in ipairs(stations()) do
-		if type(st.staff) == "string" and st.staff ~= "teller" then
+		if type(st.staff) == "string" then
 			need[st.staff] = (need[st.staff] or 0) + 1
 		end
+		if not st.rental then
+			stocked += 1
+		end
 	end
+	-- A new bank starts with nobody: no tellers for its windows, no driver to
+	-- fetch orders from the suppliers, no runner to carry stock to the desks.
+	local trucks = 0
+	for _, id in ipairs(ownedVehicles()) do
+		local def = Fleet and Fleet.Vehicles and Fleet.Vehicles[id]
+		if type(def) == "table" and (tonumber(def.crates) or 0) > 0 then
+			trucks += 1
+		elseif id == "mobile_branch" then
+			trucks += 1
+			need.teller = (need.teller or 0) + 1
+		end
+	end
+	if trucks > 0 then
+		need.delivery_driver = math.min(trucks, 4)
+	end
+	if stocked > 0 then
+		need.vault_runner = math.max(1, math.ceil(stocked / 3))
+	end
+	local hired = 0
 	for kind, count in pairs(need) do
 		local def = Config.Employees[kind]
 		local have = tonumber(attr("Emp_" .. kind)) or 0
@@ -2099,11 +2135,14 @@ local function hireForDesks()
 			task.wait(0.5)
 			if ok or (tonumber(attr("Emp_" .. kind)) or 0) > have then
 				noteActivity("Hired a " .. tostring(def.name or kind) .. " so every desk has someone to run it")
-				return 1
+				hired += 1
+				if hired >= 3 then
+					break
+				end
 			end
 		end
 	end
-	return 0
+	return hired
 end
 
 local function stepStaff(force)
@@ -4128,7 +4167,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.5.0"
+STATE.version = "1.5.1"
 
 if running() then
 	elevate()
