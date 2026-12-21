@@ -2154,8 +2154,11 @@ local function stepMarketing(force)
 		marketing.lastText ..= "\nWaiting until this costs less than a third of your cash"
 		return 0
 	end
-	-- Only worth it when the extra profit pays the campaign back within an
-	-- hour. A campaign that takes days to pay back just burns your cash.
+	-- Worth it when the extra profit pays the campaign back within an hour.
+	-- Cash that just sits in the till earns nothing, though: once a campaign
+	-- costs a tenth of the spare cash or less, a payback of up to 12 hours
+	-- still beats leaving the money idle.
+	local maxPayback = cost <= spendable() * 0.1 and 12 * 60 or 60
 	local level = tonumber(attr(kind == "brand" and "Brand" or "Marketing")) or 0
 	local multFn = kind == "brand" and Config.BrandMult or Config.MarketingMult
 	if type(multFn) == "function" and money.minutes > 0 then
@@ -2166,8 +2169,8 @@ local function stepMarketing(force)
 			local perMinute = money.income / money.minutes * (nextMult / now - 1)
 			-- income is already profit, so the payback uses what the bank keeps.
 			local payback = perMinute > 0 and cost / perMinute or math.huge
-			if payback > 60 then
-				marketing.lastText ..= string.format("\nWaiting: it would take %s to pay back. Buys it once it pays back within an hour", payback >= 120 * 60 and "days" or payback >= 120 and (math.floor(payback / 60) .. " hours") or (math.floor(payback) .. " minutes"))
+			if payback > maxPayback then
+				marketing.lastText ..= string.format("\nWaiting: it would take %s to pay back. Buys it once it pays back within an hour, or within 12 hours once it costs a tenth of your spare cash", payback >= 48 * 60 and "days" or payback >= 120 and (math.floor(payback / 60) .. " hours") or (math.floor(payback) .. " minutes"))
 				return 0
 			end
 		end
@@ -4384,7 +4387,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.2"
+STATE.version = "1.6.3"
 
 if running() then
 	elevate()
