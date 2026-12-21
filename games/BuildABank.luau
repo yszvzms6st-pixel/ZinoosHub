@@ -713,7 +713,18 @@ local function stepRestock(force)
 				local recent = os.clock() - (restock.lastOrder[product] or -1e9) < waitFor
 				-- Don't pile on another order while runners still have this product
 				-- waiting on the dock or in the vault.
-				local short = reserve <= 0 and (have < target * 0.6 or missing > 0 or (product == "cash" and atmEmpty))
+				-- Empty desks that sell only this (ATMs and cash) need a full
+				-- desk's worth on the way. A few crates already coming used to
+				-- block every new order while the ATMs sat empty.
+				local emptyCap = 0
+				for _, st in ipairs(deskList) do
+					local list = productsFor(st.id)
+					if #list == 1 and list[1] == product and (tonumber(st.stockBy and st.stockBy[product]) or tonumber(st.stock) or 0) <= 0 then
+						emptyCap += tonumber(st.cap) or 0
+					end
+				end
+				local short = (reserve <= 0 and (have < target * 0.6 or missing > 0 or (product == "cash" and atmEmpty)))
+					or (emptyCap > 0 and reserve < emptyCap)
 				if share >= 0.02 and short and not recent then
 					local supply = Config.Supplies[product]
 					local price = tonumber(supply and supply.buy) or 0
@@ -721,7 +732,7 @@ local function stepRestock(force)
 					local minQty = price >= 1000 and 1 or 5
 					local qty = math.floor(target - have)
 					if missing > 0 then
-						qty = math.max(qty, minQty)
+						qty = math.max(qty, minQty, emptyCap - reserve)
 					end
 					-- Richer customers (high appeal) buy up to 6 things a visit. 25 at a
 					-- time left most teller windows and the ATMs empty.
@@ -878,7 +889,35 @@ function STATE.stepBranch(force)
 	if type(def) ~= "table" then
 		return 0
 	end
+	-- It earns about $27K an hour and takes one of only four drivers. With a
+	-- truck for every driver, that driver brings in far more by hauling stock
+	-- (an idle box truck left the ATMs empty), so the van stays parked.
+	local trucks = 0
+	for _, id in ipairs(ownedVehicles()) do
+		if crates(id) > 0 then
+			trucks += 1
+		end
+	end
+	local driverDef = Config.Employees and Config.Employees.delivery_driver
+	local maxDrivers = tonumber(type(driverDef) == "table" and driverDef.max) or 4
 	local owned = table.find(ownedVehicles(), "mobile_branch") ~= nil
+	if trucks >= maxDrivers then
+		local npcs = plotFolder("NPCs")
+		local freed = 0
+		for _, npc in ipairs(npcs and npcs:GetChildren() or {}) do
+			local kind = npc:GetAttribute("StaffKind")
+			if npc:GetAttribute("BranchCrew") and kind and npc:GetAttribute("StaffId") then
+				if invoke("AssignBranchCrew", kind, npc:GetAttribute("StaffId"), false) then
+					freed += 1
+				end
+			end
+		end
+		if freed > 0 then
+			noteActivity("Parked the Mobile Branch: its driver hauls stock in a truck instead")
+		end
+		branchJob.lastText = owned and "Mobile Branch parked: every driver is on a truck (that earns more)" or "Mobile Branch: skipped, every driver is on a truck"
+		return 0
+	end
 	if not owned then
 		local cost = tonumber(def.cost) or math.huge
 		if cost > spendable() * 0.15 then
@@ -4305,7 +4344,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.0"
+STATE.version = "1.6.1"
 
 if running() then
 	elevate()
