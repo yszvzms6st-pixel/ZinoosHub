@@ -48,6 +48,7 @@ local STATE = {
 	rideCurrent = false,
 	autoClaim = true,
 	autoCrates = true,
+	autoUpgrade = false,
 	autoAfkDock = false,
 	walkSpeed = false,
 	speed = 32,
@@ -115,6 +116,7 @@ local FLAG_KEYS = {
 	RideCurrent = "rideCurrent",
 	AutoClaim = "autoClaim",
 	AutoCrates = "autoCrates",
+	AutoUpgrade = "autoUpgrade",
 	AutoAfkDock = "autoAfkDock",
 	WalkSpeed = "walkSpeed",
 	AntiAfk = "antiAfk",
@@ -457,8 +459,43 @@ local function steer(current)
 		if best then
 			sail.targetX = best
 		end
+		-- Fuel cans float on the river, each worth half a starter tank. Steer
+		-- through one when it's close ahead and the way there is open water.
+		local capacity = type(current.stats) == "table" and tonumber(current.stats.gas) or 0
+		local gasNow = tonumber(state.gas) or 0
+		if sail.canPart and sail.canPart.LocalTransparencyModifier >= 1 then
+			sail.cans = (sail.cans or 0) + 1
+			noteActivity("Grabbed a fuel can on the river")
+		end
+		sail.canPart = nil
+		local cans = Workspace:FindFirstChild("FuelCans")
+		if cans and capacity > 0 and gasNow > 0 and gasNow < capacity - 1 then
+			local nearest = nil
+			for _, can in ipairs(cans:GetChildren()) do
+				local part = can:IsA("Model") and can.PrimaryPart or nil
+				if part and part.LocalTransparencyModifier < 1 then
+					local dx, dz = part.Position.X - pos.X, pos.Z - part.Position.Z
+					if dz > 12 and dz < 180 and math.abs(dx) < dz * 0.7 and (not nearest or dz < nearest) then
+						local open = isWater(part.Position.X, part.Position.Z)
+						for step = 1, 4 do
+							local f = step / 5
+							if open and not isWater(pos.X + dx * f, pos.Z - dz * f) then
+								open = false
+							end
+						end
+						if open then
+							sail.canPart, nearest = part, dz
+						end
+					end
+				end
+			end
+		end
 	end
 	local want = sail.targetX and -math.atan2(sail.targetX - pos.X, ahead) or 0
+	local can = sail.canPart
+	if can and can.Parent and can.LocalTransparencyModifier < 1 and pos.Z - can.Position.Z > 4 then
+		want = -math.atan2(can.Position.X - pos.X, pos.Z - can.Position.Z)
+	end
 	local err = wrapAngle(want - heading)
 
 	-- Stuck on a bank with fuel left: back off for a moment, turning away.
@@ -563,7 +600,7 @@ local function stepSail()
 			local freshRate = sail.dryStartBest / math.max(10, (sail.dryAt - (sail.launchAt or sail.dryAt)) + 12)
 			local driftRate = #samples >= 2 and (samples[#samples].best - samples[1].best) / math.max(1, samples[#samples].t - samples[1].t) or 0
 			sail.driftRate = driftRate
-			local slowDrift = STATE.rideCurrent ~= true and now - sail.dryAt > 12 and driftRate < freshRate
+			local slowDrift = STATE.rideCurrent ~= true and now - sail.dryAt > 5 and #samples >= 4 and driftRate < freshRate
 			if slowDrift or now - sail.drySince > 8 then
 				releaseKeys()
 				if not sail.homeAt or os.clock() - sail.homeAt > 4 then
@@ -576,6 +613,23 @@ local function stepSail()
 			end
 		else
 			sail.drySince, sail.dryBest = nil, nil
+		end
+		-- A launch that stalls on the runway: go again straight away instead of
+		-- waiting for the game to call the trip off.
+		if state.onWater ~= true and best < 80 and math.abs(tonumber(state.speed) or 0) < 3 and os.clock() - (sail.launchAt or 0) > 1.5 then
+			sail.stallSince = sail.stallSince or os.clock()
+			if os.clock() - sail.stallSince > 1 then
+				releaseKeys()
+				if not sail.homeAt or os.clock() - sail.homeAt > 4 then
+					sail.homeAt = os.clock()
+					hudAction("Return")
+				end
+				sail.lastText = "Launch stalled on the runway, trying again"
+				STATE.detail = sail.lastText
+				return
+			end
+		else
+			sail.stallSince = nil
 		end
 		-- Beached (engines don't push on land): end the trip and go again.
 		if state.onWater ~= true and math.abs(tonumber(state.speed) or 0) < 2 then
@@ -638,6 +692,39 @@ local function stepSail()
 			hum.Jump = true
 		end
 		return
+	end
+	-- Boat upgrades are built at the pad, between trips.
+	local upgrader = STATE.upgrade
+	if sail.phase ~= "launching" and upgrader and upgrader.step() then
+		sail.lastText = "Upgrading your boat: " .. tostring(upgrader.lastText or "")
+		return
+	end
+	-- The map streams in around you. Back from a long trip, your runway and
+	-- launch ramp may not be loaded yet, and a launch then stalls on the
+	-- runway. Ask for the area around your base and wait until the ramp is in.
+	if sail.phase ~= "launching" then
+		local base = myBase()
+		local ready = base and base:FindFirstChild("Runway") and base:FindFirstChild("LaunchRamp")
+		if not ready then
+			sail.streamSince = sail.streamSince or os.clock()
+			if not sail.streamAsked or os.clock() - sail.streamAsked > 3 then
+				sail.streamAsked = os.clock()
+				local pad = base and base:FindFirstChild("Pad")
+				local at = pad and pad:IsA("BasePart") and (pad.Position + Vector3.new(0, 0, -100)) or nil
+				if at then
+					task.spawn(function()
+						pcall(function()
+							LocalPlayer:RequestStreamAroundAsync(at, 5)
+						end)
+					end)
+				end
+			end
+			if os.clock() - sail.streamSince < 6 then
+				sail.lastText = "Waiting for your runway to load"
+				return
+			end
+		end
+		sail.streamSince, sail.streamAsked = nil, nil
 	end
 	if sail.phase ~= "launching" or phaseFor() > 8 then
 		setPhase("launching")
@@ -785,6 +872,542 @@ local function stepCrates()
 	end
 end
 STATE.stepCrates = stepCrates
+
+-- Boat upgrades. Coins come from distance and distance comes from fuel. When
+-- the boat is home and you can afford one, this buys the fuel tank that adds
+-- the most coins a minute and builds it onto your boat in a free spot. It
+-- stops once more weight would slow the boat more than the extra fuel pays.
+local PlaneStats = gameModule(Shared, "PlaneStats")
+local BuildRules = gameModule(Shared, "BuildRules")
+local upgrade = { busy = false, nextTry = 0, lastText = "", built = 0, refused = {} }
+STATE.upgrade = upgrade
+local TRIP_OVERHEAD = 15 -- seconds each trip loses launching and going home
+
+local function boatRecords()
+	local base = myBase()
+	local build = base and base:FindFirstChild("Build")
+	local records = {}
+	for _, item in ipairs(build and build:GetChildren() or {}) do
+		local id = item:GetAttribute("ItemId")
+		if type(id) == "string" then
+			records[#records + 1] = {
+				id = id,
+				x = tonumber(item:GetAttribute("X")) or 0,
+				y = tonumber(item:GetAttribute("Y")) or 0,
+				z = tonumber(item:GetAttribute("Z")) or 0,
+				rot = tonumber(item:GetAttribute("Rot")) or 0,
+				line = tonumber(item:GetAttribute("Line")),
+				sailing = item:GetAttribute("Sailing") == true,
+			}
+		end
+	end
+	return records
+end
+
+-- Rough coins a second for a build: how far it gets under power, paid the way
+-- the game pays a trip (longer trips earn more per stud), over the time the
+-- trip takes. Only used to compare builds, so the rough parts cancel out.
+local function tripWorth(studs)
+	if Config and type(Config.TripWorth) == "function" then
+		local ok, value = pcall(Config.TripWorth, studs)
+		if ok and type(value) == "number" then
+			return value
+		end
+	end
+	return studs
+end
+local function tripValue(records)
+	if not PlaneStats then
+		return nil
+	end
+	local ok, stats = pcall(PlaneStats.compute, records)
+	if not ok or type(stats) ~= "table" then
+		return nil
+	end
+	local accel, waterK = tonumber(stats.thrustAccel) or 0, tonumber(stats.waterK) or 0
+	local gas, burn = tonumber(stats.gas) or 0, math.max(tonumber(stats.burn) or 1, 0.01)
+	if accel <= 0 or waterK <= 0 or gas <= 0 then
+		return 0, stats, 0
+	end
+	local speed = math.sqrt(accel / waterK)
+	local seconds = gas / burn
+	local studs = speed * seconds
+	return tripWorth(studs) / (seconds + TRIP_OVERHEAD), stats, studs
+end
+upgrade.tripValue = tripValue
+upgrade.boatRecords = boatRecords
+
+local function ownedCount(id)
+	for _, entry in ipairs(jsonAttr("Hotbar")) do
+		if type(entry) == "table" and entry.id == id then
+			return tonumber(entry.count) or 0
+		end
+	end
+	return 0
+end
+
+-- Fuel tanks sold for coins that sit anywhere on the hull (no motors: those
+-- come by delivery, and no Robux packs or chest-only parts).
+local function tankChoices()
+	local list = {}
+	for id, item in pairs(Config and type(Config.Items) == "table" and Config.Items or {}) do
+		if type(item) == "table" and item.category == "Fuel" and item.kind == "Body" and (tonumber(item.price) or 0) > 0
+			and not item.pack and not item.chest and not item.delivery and not item.limited
+			and (upgrade.refused[id] or 0) < os.clock() then
+			local onSale = true
+			if type(Config.OnSale) == "function" then
+				local ok, value = pcall(Config.OnSale, id)
+				onSale = not ok or value ~= false
+			end
+			if onSale then
+				list[#list + 1] = { id = id, item = item, price = tonumber(item.price) }
+			end
+		end
+	end
+	return list
+end
+
+-- The free spot that keeps the boat most level: every spot on a half-stud
+-- grid around the boat, dropped to the lowest height where it doesn't overlap
+-- anything and still touches the boat.
+local function findSpot(records, id)
+	if not BuildRules then
+		return nil
+	end
+	local best, bestScore = nil, math.huge
+	for x = -7, 7, 0.5 do
+		for z = -7, 7, 0.5 do
+			for y = 0, 10, 0.1 do
+				local record = { id = id, x = x, y = BuildRules.round(y), z = z, rot = 0 }
+				local ok, problem = pcall(BuildRules.check, records, record)
+				if not ok or problem == "high" or problem == "full" or problem == "unknown" then
+					break
+				end
+				if problem == nil then
+					local joinsOk, joins = pcall(BuildRules.joins, records, record)
+					if joinsOk and joins then
+						local test = table.clone(records)
+						test[#test + 1] = record
+						local _, stats = tripValue(test)
+						local tilt = stats and (math.abs(tonumber(stats.tiltRoll) or 0) + math.abs(tonumber(stats.tiltPitch) or 0)) or 1
+						local score = tilt * 10 + record.y * 0.3 + (math.abs(x) + math.abs(z)) * 0.05
+						if score < bestScore then
+							best, bestScore = record, score
+						end
+					end
+					break
+				end
+			end
+		end
+		task.wait()
+		if not running() then
+			return nil
+		end
+	end
+	return best
+end
+
+
+local function deliveryStock()
+	local raw = Workspace:GetAttribute("DeliveryStock")
+	local ok, decoded = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	return ok and type(decoded) == "table" and decoded or {}
+end
+
+local function pendingOrders()
+	local count = 0
+	for _, order in ipairs(jsonAttr("Orders")) do
+		if type(order) == "table" then
+			count += 1
+		end
+	end
+	return count
+end
+
+local function isBackMotor(item)
+	return type(item) == "table" and item.category == "Motors" and item.kind == "Back" and item.delivery == true
+		and (tonumber(item.thrust) or 0) > 0 and not item.paddle and not item.pack and not item.chest and (tonumber(item.price) or 0) > 0
+end
+
+-- Motors go on the back of a hull piece. A spot behind each hull piece's back
+-- face, and the mirrored pair that keeps the boat straightest.
+local function motorSpots(records, id, count)
+	if not BuildRules then
+		return nil
+	end
+	local okProbe, probe = pcall(BuildRules.box, { id = id, x = 0, y = 0, z = 0, rot = 0 })
+	if not okProbe or type(probe) ~= "table" then
+		return nil
+	end
+	local size = probe.max - probe.min
+	local spots = {}
+	for _, record in ipairs(records) do
+		local item = Config.Items[record.id]
+		if type(item) == "table" and item.kind == "Body" then
+			local okBox, box = pcall(BuildRules.box, record)
+			if okBox and type(box) == "table" then
+				local spot = {
+					id = id,
+					x = BuildRules.round((box.min.X + box.max.X) / 2),
+					y = BuildRules.round(box.min.Y + size.Y / 2),
+					z = BuildRules.round(box.max.Z + size.Z / 2),
+					rot = 0,
+				}
+				local okCheck, problem = pcall(BuildRules.check, records, spot)
+				if okCheck and problem == nil then
+					spots[#spots + 1] = spot
+				end
+			end
+		end
+	end
+	local best, bestScore = nil, math.huge
+	local function consider(set)
+		local test = table.clone(records)
+		for _, spot in ipairs(set) do
+			test[#test + 1] = spot
+		end
+		local _, stats = tripValue(test)
+		if stats then
+			local score = math.abs(tonumber(stats.thrustYaw) or 0) * 5 + math.abs(tonumber(stats.tiltRoll) or 0) + math.abs(tonumber(stats.tiltPitch) or 0)
+			if score < bestScore then
+				best, bestScore = set, score
+			end
+		end
+	end
+	for _, a in ipairs(spots) do
+		if count == 1 then
+			if math.abs(a.x) < 0.01 then
+				consider({ a })
+			end
+		elseif a.x > 0.01 then
+			for _, b in ipairs(spots) do
+				if math.abs(a.x + b.x) < 0.01 and math.abs(a.z - b.z) < 0.01 and math.abs(a.y - b.y) < 0.01 then
+					local okPair, problem = pcall(BuildRules.check, { a }, b)
+					if okPair and problem == nil then
+						consider({ a, b })
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- Ordered parts wait on your dock as crates: open them and pick them up.
+local function pickUpDeliveries()
+	local base = myBase()
+	local folder = base and base:FindFirstChild("Deliveries")
+	if not folder or typeof(fireproximityprompt) ~= "function" then
+		return 0
+	end
+	local picked, back = 0, nil
+	for _ = 1, 16 do
+		local prompt = nil
+		for _, item in ipairs(folder:GetDescendants()) do
+			if item:IsA("ProximityPrompt") and item.Enabled then
+				prompt = item
+				break
+			end
+		end
+		local _, root, hum = character()
+		if not prompt or not root then
+			break
+		end
+		if hum.SeatPart then
+			hum.Sit = false
+			hum.Jump = true
+			task.wait(0.4)
+		end
+		back = back or root.CFrame
+		local spot = prompt.Parent
+		local at = spot:IsA("BasePart") and spot.Position or spot:IsA("Attachment") and spot.WorldPosition or spot:IsA("Model") and spot:GetPivot().Position or nil
+		if not at then
+			break
+		end
+		root.CFrame = CFrame.new(at + Vector3.new(0, 4, 0))
+		task.wait(0.35)
+		pcall(fireproximityprompt, prompt)
+		picked += 1
+		task.wait(0.8)
+	end
+	if back then
+		local _, root = character()
+		if root then
+			root.CFrame = back
+		end
+	end
+	if picked > 0 then
+		crates.opened += picked
+		noteActivity("Picked up your delivered parts")
+	end
+	return picked
+end
+
+local function placeAll(spots, name)
+	local placed = 0
+	for _, spot in ipairs(spots) do
+		for _ = 1, 5 do
+			local result = invoke("BuildPlace", spot.id, spot.x, spot.y, spot.z, spot.rot)
+			if type(result) == "table" and result.ok then
+				placed += 1
+				break
+			end
+			local reason = type(result) == "table" and tostring(result.reason or "") or "busy"
+			if reason == "farFromPad" then
+				local base = myBase()
+				local pad = base and base:FindFirstChild("Pad")
+				local _, root = character()
+				if pad and pad:IsA("BasePart") and root then
+					root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 6, pad.Size.Z / 2 - 6))
+				end
+			elseif reason ~= "sailing" and reason ~= "busy" then
+				upgrade.lastText = "Couldn't build the " .. name .. ": " .. reason .. " (it's in your hotbar)"
+				upgrade.refused[spot.id] = os.clock() + 600
+				return placed
+			end
+			task.wait(1)
+		end
+		task.wait(0.3)
+	end
+	return placed
+end
+
+-- Motors you own but haven't built: put them on as a mirrored pair (or one in
+-- the middle).
+local function buildOwnedMotors()
+	for _, entry in ipairs(jsonAttr("Hotbar")) do
+		local item = type(entry) == "table" and Config.Items[entry.id] or nil
+		local count = type(entry) == "table" and tonumber(entry.count) or 0
+		if count > 0 and isBackMotor(item) and (upgrade.refused[entry.id] or 0) < os.clock() then
+			local records = boatRecords()
+			local spots = count >= 2 and motorSpots(records, entry.id, 2) or motorSpots(records, entry.id, 1)
+			if spots then
+				local name = tostring(item.name or entry.id)
+				upgrade.lastText = "Building your " .. name .. (#spots > 1 and "s" or "")
+				local placed = placeAll(spots, name)
+				if placed > 0 then
+					upgrade.built += placed
+					local _, _, studs = tripValue(boatRecords())
+					upgrade.lastText = "Built " .. placed .. " " .. name .. (placed > 1 and "s" or "") .. " onto your boat" .. (studs and studs > 0 and (": about " .. shortNumber(math.floor(studs)) .. " studs a trip under power") or "")
+					noteActivity("Built " .. placed .. " " .. name .. (placed > 1 and "s" or "") .. " onto your boat")
+				end
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- What to buy next: the tank that adds the most coins a second, if it adds
+-- at least 5% and the boat still floats well.
+local function planUpgrade()
+	local records = boatRecords()
+	if #records == 0 then
+		return nil, "Build a boat first"
+	end
+	local nowValue = tripValue(records)
+	if not nowValue then
+		return nil, "Couldn't read your boat"
+	end
+	local have = coins()
+	local best, bestGain, cheapest = nil, 0, nil
+	for _, choice in ipairs(tankChoices()) do
+		local test = table.clone(records)
+		test[#test + 1] = { id = choice.id, x = 0, y = 20, z = 0, rot = 0 }
+		local value, stats = tripValue(test)
+		local floats = stats and (tonumber(stats.float) or 0) >= (tonumber(stats.mass) or 0) * 1.2
+		local gain = value and value - nowValue or 0
+		if floats and gain > nowValue * 0.05 then
+			if not cheapest or choice.price < cheapest.price then
+				cheapest = choice
+			end
+			if (choice.price <= have or ownedCount(choice.id) > 0) and gain > bestGain then
+				best, bestGain = choice, gain
+			end
+		end
+	end
+	-- Motors: a mirrored pair behind the hull (one each side keeps it
+	-- straight). They come by delivery, so only one order at a time.
+	local stock = deliveryStock()
+	local motorBest, motorGain, motorCheapest = nil, 0, nil
+	if pendingOrders() == 0 then
+		for id, item in pairs(Config.Items) do
+			if isBackMotor(item) and (tonumber(stock[id]) or 0) >= 2 and (upgrade.refused[id] or 0) < os.clock() then
+				local spots = motorSpots(records, id, 2)
+				if spots then
+					local test = table.clone(records)
+					for _, spot in ipairs(spots) do
+						test[#test + 1] = spot
+					end
+					local value, stats = tripValue(test)
+					local floats = stats and (tonumber(stats.float) or 0) >= (tonumber(stats.mass) or 0) * 1.2
+					local gain = value and value - nowValue or 0
+					local price = tonumber(item.price) * 2
+					if floats and gain > nowValue * 0.05 then
+						if not motorCheapest or price < motorCheapest.price then
+							motorCheapest = { id = id, item = item, price = price }
+						end
+						if price <= have and gain > motorGain then
+							motorBest, motorGain = { id = id, item = item, price = price, motor = true }, gain
+						end
+					end
+				end
+			end
+		end
+	end
+	if motorBest and motorGain >= bestGain then
+		return motorBest
+	end
+	if best then
+		return best
+	end
+	if pendingOrders() > 0 then
+		return nil, "Waiting for your delivery"
+	end
+	local saving = cheapest
+	if motorCheapest and (not saving or motorCheapest.price < saving.price) then
+		saving = motorCheapest
+	end
+	if saving then
+		return nil, "Saving for " .. (saving == motorCheapest and "2 " or "a ") .. tostring(saving.item.name or saving.id) .. (saving == motorCheapest and "s" or "") .. " (" .. shortNumber(saving.price) .. " coins)"
+	end
+	return nil, "Your boat has everything that pays off right now"
+end
+upgrade.plan = planUpgrade
+
+local function runUpgrade()
+	-- First anything that came by delivery: pick it up and build it on.
+	if pickUpDeliveries() > 0 then
+		task.wait(0.8)
+	end
+	if buildOwnedMotors() then
+		upgrade.nextTry = os.clock() + 3
+		return
+	end
+	local choice, why, name
+	-- Parts from far biomes are locked until you've sailed there: the shop
+	-- says so when asked, and the next best part is tried instead.
+	for _ = 1, 4 do
+		choice, why = planUpgrade()
+		if not choice then
+			upgrade.lastText = why or ""
+			upgrade.nextTry = os.clock() + 30
+			return
+		end
+		name = tostring(choice.item.name or choice.id)
+		if choice.motor then
+			upgrade.lastText = "Ordering 2 " .. name .. "s"
+			local result = invoke("Order", choice.id, 2)
+			if type(result) == "table" and result.ok then
+				upgrade.lastText = "Ordered 2 " .. name .. "s: they come by boat in about " .. tostring(math.floor(tonumber(result.due) or 15)) .. "s, then get built on between trips"
+				noteActivity("Ordered 2 " .. name .. "s (" .. shortNumber(choice.price) .. " coins)")
+				upgrade.nextTry = os.clock() + 10
+				return
+			end
+			local reason = type(result) == "table" and tostring(result.reason or "") or "busy"
+			upgrade.refused[choice.id] = os.clock() + (reason == "locked" and 1800 or 120)
+			choice = nil
+		elseif ownedCount(choice.id) > 0 then
+			break
+		else
+			upgrade.lastText = "Buying a " .. name
+			local result = invoke("Buy", choice.id, 1)
+			if type(result) == "table" and result.ok then
+				task.wait(0.6)
+				break
+			end
+			local reason = type(result) == "table" and tostring(result.reason or "") or "busy"
+			if reason == "locked" or reason == "pack" or reason == "chest" or reason == "product" or reason == "limitedOver" then
+				upgrade.refused[choice.id] = os.clock() + 1800
+				choice = nil
+			else
+				upgrade.lastText = "Couldn't buy a " .. name .. (reason ~= "" and (": " .. reason) or "")
+				upgrade.nextTry = os.clock() + 20
+				return
+			end
+		end
+	end
+	if not choice then
+		upgrade.nextTry = os.clock() + 30
+		return
+	end
+	upgrade.lastText = "Finding a spot for the " .. name
+	local spot = findSpot(boatRecords(), choice.id)
+	if not running() then
+		return
+	end
+	if not spot then
+		upgrade.lastText = "No free spot for the " .. name .. " on your boat (it's in your hotbar)"
+		upgrade.refused[choice.id] = os.clock() + 600
+		upgrade.nextTry = os.clock() + 30
+		return
+	end
+	local placed = false
+	for _ = 1, 5 do
+		local result = invoke("BuildPlace", choice.id, spot.x, spot.y, spot.z, spot.rot)
+		if type(result) == "table" and result.ok then
+			placed = true
+			break
+		end
+		local reason = type(result) == "table" and tostring(result.reason or "") or "busy"
+		if reason == "farFromPad" then
+			-- Building only works standing at your own pad.
+			local base = myBase()
+			local pad = base and base:FindFirstChild("Pad")
+			local _, root = character()
+			if pad and pad:IsA("BasePart") and root then
+				root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 6, pad.Size.Z / 2 - 6))
+			end
+		elseif reason ~= "sailing" and reason ~= "busy" then
+			upgrade.lastText = "Couldn't build the " .. name .. ": " .. reason .. " (it's in your hotbar)"
+			upgrade.refused[choice.id] = os.clock() + 600
+			upgrade.nextTry = os.clock() + 20
+			return
+		end
+		task.wait(1)
+	end
+	if placed then
+		upgrade.built += 1
+		local _, _, studs = tripValue(boatRecords())
+		upgrade.lastText = "Built a " .. name .. " onto your boat" .. (studs and studs > 0 and (": about " .. shortNumber(math.floor(studs)) .. " studs a trip under power") or "")
+		noteActivity("Built a " .. name .. " onto your boat (" .. shortNumber(choice.price) .. " coins)")
+		upgrade.nextTry = os.clock() + 5
+	else
+		upgrade.lastText = "Couldn't build the " .. name .. " yet, trying again soon (it's in your hotbar)"
+		upgrade.nextTry = os.clock() + 20
+	end
+end
+
+-- Called by Auto Sail while the boat is home. True while it's working, so
+-- the launch waits for it.
+function upgrade.step()
+	if STATE.autoUpgrade ~= true then
+		return false
+	end
+	if upgrade.busy then
+		return true
+	end
+	if os.clock() < upgrade.nextTry then
+		return false
+	end
+	for _, record in ipairs(boatRecords()) do
+		if record.sailing then
+			return false
+		end
+	end
+	upgrade.busy = true
+	task.spawn(function()
+		local ok, err = pcall(runUpgrade)
+		if not ok then
+			upgrade.lastText = "Upgrade hit a problem: " .. tostring(err)
+			upgrade.nextTry = os.clock() + 60
+		end
+		upgrade.busy = false
+	end)
+	return true
+end
 
 -- Player helpers.
 local walkSpeedsBefore = setmetatable({}, { __mode = "k" })
@@ -2102,7 +2725,7 @@ local function installHub()
 	end)
 	local activityInfo = card(homeTab, "Activity", "Waiting for the next thing the hub does.", "list")
 
-	local sailInfo, afkInfo, crateInfo
+	local sailInfo, afkInfo, crateInfo, upgradeInfo
 	do
 		local sailBox = section(sailTab, "Auto Sail", "sailboat")
 		toggle(sailBox, "Auto Sail", "autoSail", "Launches your boat and steers it down the river for you: it looks at the water ahead and keeps to the middle of the open channel, away from the banks and rocks. Backs off if it gets stuck. When the trip ends (out of fuel or broken) it takes the boat home and goes again. Coins come from how far you get")
@@ -2112,7 +2735,7 @@ local function installHub()
 			hudAction("Return")
 		end)
 		sailInfo = info(sailBox, "Trip", "Checking...")
-		info(sailBox, "Tip", "Distance is everything. More fuel (bigger tanks, more engines) and a lighter, tougher boat go further. Fuel cans on the river top you up")
+		info(sailBox, "Tip", "Distance is everything, and long trips pay extra per stud. More fuel and more motors go further: turn on Auto Upgrade Boat in Boat Upgrades to have the hub build them on for you. Auto Sail also steers through fuel cans on the river")
 
 		local afkBox = section(sailTab, "AFK Dock", "anchor")
 		toggle(afkBox, "Auto AFK Dock", "autoAfkDock", "Sits you in your boat at your AFK dock, where the game pays coins every minute. Only while Auto Sail is off: sailing earns much more")
@@ -2121,6 +2744,10 @@ local function installHub()
 		local crateBox = section(sailTab, "Deliveries", "package")
 		toggle(crateBox, "Auto Open Deliveries", "autoCrates", "Parts you ordered arrive as crates on your deck. This opens them and picks the parts up into your hotbar, so you can build with them")
 		crateInfo = info(crateBox, "Deliveries", "Checking...")
+
+		local upgradeBox = section(sailTab, "Boat Upgrades", "fuel")
+		toggle(upgradeBox, "Auto Upgrade Boat", "autoUpgrade", "Spends coins. Between trips, adds whatever earns the most coins a minute: a fuel tank (built in a free spot that keeps the boat level) or a pair of motors (ordered, picked up off your dock and built behind the hull, one each side so it sails straight). Stops by itself once more parts would slow the boat more than they pay")
+		upgradeInfo = info(upgradeBox, "Upgrades", "Checking...")
 	end
 
 	do
@@ -2382,6 +3009,21 @@ local function installHub()
 				orders += 1
 			end
 		end
+		do
+			local studs = nil
+			if STATE.upgrade and STATE.upgrade.tripValue then
+				local _, _, value = STATE.upgrade.tripValue(STATE.upgrade.boatRecords())
+				studs = value
+			end
+			local line = studs and studs > 0 and ("Your boat now: about " .. shortNumber(math.floor(studs)) .. " studs a trip under power") or "Your boat now: no motor or fuel"
+			local text = STATE.upgrade and STATE.upgrade.lastText or ""
+			if STATE.autoUpgrade ~= true then
+				text = "Turn on Auto Upgrade Boat to add fuel tanks and motors between trips"
+			elseif text == "" then
+				text = "Waits for the boat to come home"
+			end
+			setInfo(upgradeInfo, line .. "\n" .. text .. ((sail.cans or 0) > 0 and ("\nFuel cans grabbed: " .. sail.cans) or ""))
+		end
 		setInfo(crateInfo, orders > 0 and (orders .. " order" .. (orders == 1 and "" or "s") .. " on the way or waiting on your deck") or "No orders waiting")
 	end
 
@@ -2482,7 +3124,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.0.0"
+STATE.version = "1.1.0"
 
 if running() then
 	elevate()
