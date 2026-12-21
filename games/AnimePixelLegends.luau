@@ -898,9 +898,10 @@ local function noteSummons(results)
 	summon.lastText = table.concat(parts, ", ")
 end
 
--- Banner pick. Every banner has the same odds and they share one pity counter,
--- so the only difference is WHICH Mythics are featured (half of all Mythic
--- pulls). Auto rolls where the featured Mythics are strongest when trained.
+-- Banner pick. Every banner has the same odds, so the difference is WHICH
+-- Mythics are featured (half of all Mythic pulls). Each limited banner keeps
+-- its own pity counter (Standard's does not count there). Auto rolls where
+-- the featured Mythics are strongest when trained, per gem spent.
 local BANNER_OPTIONS = { "Auto", "Standard", "Limited Banner" }
 local bannerPick = { at = -math.huge, id = nil, text = "" }
 local function featuredNow()
@@ -1002,6 +1003,12 @@ local function mythicPlan(d)
 		if banner.themed then
 			value *= tonumber(Defs.MythicShare) or 0.5
 		end
+		-- A dearer banner (THE QUEEN'S HOUNDS is 10x) builds its own pity at
+		-- its own price, so its Mythic has to be worth that many times more.
+		local price = (tonumber(banner.rollCost) or 0) / (tonumber(Defs.RollCost) or 100)
+		if price > 1 then
+			value /= price
+		end
 		if value > 0 and (not plan or value > plan.gain * 1.02) then
 			plan = { bannerId = banner.id, banner = banner, gain = value }
 		end
@@ -1010,29 +1017,35 @@ local function mythicPlan(d)
 	return plan
 end
 
+-- The Mythic pity of the banner being pulled: Standard's, or the limited
+-- banner's own counter.
+function bannerPick.pityNow(d, bannerId)
+	local banner = bannerId and type(Defs.BannerById) == "table" and Defs.BannerById[bannerId] or nil
+	local ok, pity
+	if banner then
+		ok, pity = pcall(Defs.PityOf, d, bannerId)
+	else
+		ok, pity = pcall(Defs.PityOf, d)
+	end
+	local max = banner and tonumber(banner.pity) or tonumber(Defs.StandardPity) or 5000
+	return ok and tonumber(pity) or 0, max
+end
 -- How far the Mythic pity is after one more pull of this size.
-function bannerPick.pityAfter(d, count, mode)
-	local okPity, pity = pcall(Defs.PityOf, d)
+function bannerPick.pityAfter(d, count, mode, bannerId)
+	local pity = bannerPick.pityNow(d, bannerId)
 	local perPull = 1
 	if mode ~= "free" and STATE.chosenTier then
 		local tier = STATE.chosenTier()
 		perPull = tier and tonumber(tier.pity) or 1
 	end
-	return (okPity and tonumber(pity) or 0) + count * perPull
+	return pity + count * perPull
 end
-function bannerPick.pityDue(d, count)
-	return bannerPick.pityAfter(d, count) >= (tonumber(Defs.StandardPity) or 5000)
-end
--- A banner that costs more per pull has the same odds and the same pity, so
--- Auto builds the pity on Standard and only does the pity pull there.
+-- A banner that costs more per pull (same odds, its own pity at its price).
 function bannerPick.costsMore(id)
 	local banner = id and type(Defs.BannerById) == "table" and Defs.BannerById[id]
 	return banner ~= nil and banner ~= false and (tonumber(banner.rollCost) or 0) > (tonumber(Defs.RollCost) or 100)
 end
 function bannerPick.now(d)
-	if bannerPick.mode == "Auto" and bannerPick.costsMore(bannerPick.id) and not bannerPick.pityDue(d, 10) then
-		return nil
-	end
 	return bannerPick.id
 end
 
@@ -1068,9 +1081,8 @@ local function chooseBanner(d)
 				table.insert(names, heroName(key, d))
 			end
 			bannerPick.text = string.format("%s (featured %s) · best Mythics for your team", tostring(plan.banner.name), table.concat(names, ", "))
-			if bannerPick.costsMore(plan.bannerId) then
-				bannerPick.text = string.format("Standard while the pity builds, then %s for the pity Mythic (%s)", tostring(plan.banner.name), table.concat(names, ", "))
-			end
+			local _, max = bannerPick.pityNow(d, plan.bannerId)
+			bannerPick.text ..= string.format(" · its own pity %s/%s", shortNumber((bannerPick.pityNow(d, plan.bannerId))), shortNumber(max))
 		end
 		return bannerPick.now(d)
 	end
@@ -1081,6 +1093,10 @@ local function chooseBanner(d)
 	for _, banner in ipairs(live) do
 		local keys = type(banner.featured) == "table" and banner.featured or {}
 		local score = featuredScore(d, keys)
+		local price = (tonumber(banner.rollCost) or 0) / (tonumber(Defs.RollCost) or 100)
+		if price > 1 then
+			score /= price
+		end
 		if score > bestScore * 1.02 then
 			local names = {}
 			for _, key in ipairs(keys) do
@@ -1093,7 +1109,7 @@ local function chooseBanner(d)
 	bannerPick.id = bestId
 	bannerPick.text = bestName .. " · strongest Mythics right now"
 	if bannerPick.costsMore(bestId) then
-		bannerPick.text = "Standard while the pity builds, then " .. bestName .. " for the pity Mythic"
+		bannerPick.text ..= string.format(" · %dx the price of Standard", math.floor((tonumber(Defs.BannerById[bestId].rollCost) or 0) / (tonumber(Defs.RollCost) or 100) + 0.5))
 	end
 	return bannerPick.now(d)
 end
@@ -1131,7 +1147,8 @@ local function pityHold(d, count, mode)
 	if not target then
 		return nil
 	end
-	if bannerPick.pityAfter(d, count, mode) < (tonumber(Defs.StandardPity) or 5000) then
+	local _, max = bannerPick.pityNow(d, nil)
+	if bannerPick.pityAfter(d, count, mode, nil) < max then
 		return nil
 	end
 	if featuredNow() == target then
@@ -1156,15 +1173,20 @@ local function stepSummon()
 	if not d then
 		return
 	end
-	-- An x50 that would cross 5000 was blocking every summon, including the
-	-- ones that are still short of the pity pull. Pull up to one short of it.
-	-- The pull that claims the Mythic waits until the right hero is featured.
-	local function stayShort(want, pullMode)
-		local cap = (tonumber(Defs.StandardPity) or 5000) - 1
-		if bannerPick.pityAfter(d, want, pullMode) <= cap then
+	-- Only while Auto is saving the Standard pity Mythic for one hero: pull up
+	-- to one short of the pity, and the pull that claims it waits until that
+	-- hero is featured. Anything else pulls the size picked (x50 was being cut
+	-- to x10 and x1 with nothing to save for, worst on Diamond luck).
+	local function stayShort(want, pullMode, bannerId)
+		if bannerId ~= nil or (STATE.summonBanner or "Auto") ~= "Auto" or not bannerPick.target then
 			return want
 		end
-		if bannerPick.target and featuredNow() == bannerPick.target then
+		local have, max = bannerPick.pityNow(d, nil)
+		local cap = max - 1
+		if bannerPick.pityAfter(d, want, pullMode, nil) <= cap then
+			return want
+		end
+		if featuredNow() == bannerPick.target then
 			return want
 		end
 		local per = 1
@@ -1172,12 +1194,10 @@ local function stepSummon()
 			local tier = STATE.chosenTier()
 			per = math.max(1, tonumber(tier and tier.pity) or 1)
 		end
-		local okPity, pity = pcall(Defs.PityOf, d)
-		local have = okPity and tonumber(pity) or 0
 		local room = math.floor((cap - have) / per)
-		if room >= 50 then
+		if room >= 50 and want >= 50 then
 			return 50
-		elseif room >= 10 then
+		elseif room >= 10 and want >= 10 then
 			return 10
 		elseif room >= 1 then
 			return 1
@@ -1185,17 +1205,17 @@ local function stepSummon()
 		return 0
 	end
 	local count, mode
-	if STATE.autoFreeSummon == true and freeReadyIn(d) <= 0 and stayShort(10, "free") >= 10 then
+	if STATE.autoFreeSummon == true and freeReadyIn(d) <= 0 and stayShort(10, "free", nil) >= 10 then
 		count, mode = 10, "free"
 	elseif STATE.autoSummon == true then
 		count = SUMMON_COUNTS[STATE.summonCount] or 10
 		local bannerId = chooseBanner(d)
-		-- Close to the pity on a dearer banner: x10 at a time, so only the last
-		-- few pulls are paid at its price.
-		if count > 10 and bannerPick.mode == "Auto" and bannerPick.costsMore(bannerPick.id) and bannerPick.pityDue(d, count) then
-			count = 10
+		local want = count
+		count = stayShort(count, nil, bannerId)
+		summon.shortText = nil
+		if count > 0 and count < want and bannerPick.target then
+			summon.shortText = string.format("x%d for now: an x%d would hit the Mythic pity while %s is featured, not %s (Auto saves it for them)", count, want, heroName(featuredNow() or "", d), heroName(bannerPick.target, d))
 		end
-		count = stayShort(count, nil)
 		if count > 0 then
 			local keep = (KEEP_VALUES[STATE.keepGems] or 0) + wantsGemsForAwaken(d)
 			local gems = tonumber(d.gems) or 0
@@ -7011,7 +7031,7 @@ local function installHub()
 			STATE.summonBanner = option
 			bannerPick.at = -math.huge
 		end)
-		choice(summonBox, "Summon Size", "x50 needs enough gems for 50 pulls", SUMMON_OPTIONS, function()
+		choice(summonBox, "Summon Size", "x50 needs enough gems for 50 pulls. With Banner on Auto it goes smaller just before the Mythic pity, so the Mythic lands on the hero it saves for", SUMMON_OPTIONS, function()
 			return STATE.summonCount
 		end, function(option)
 			STATE.summonCount = option
@@ -7704,9 +7724,9 @@ local function installHub()
 
 		local freeIn = freeReadyIn(d)
 		local freeText = freeIn <= 0 and "Free x10 ready" or ("Free x10 in " .. string.format("%d:%02d:%02d", freeIn // 3600, freeIn % 3600 // 60, freeIn % 60))
-		local okPity, pity = pcall(Defs.PityOf, d)
-		local pityMax = tonumber(Defs.StandardPity) or 5000
 		local okBanner, showBanner = pcall(chooseBanner, d)
+		local okPity, pity, pityMax = pcall(bannerPick.pityNow, d, okBanner and showBanner or nil)
+		pityMax = okPity and pityMax or 5000
 		setInfo(summonInfo, string.format(
 			"%s gems  ·  x10 costs %s  ·  keeping %s\n%s  ·  Total summons %s\nMythic pity %s/%s (a Mythic is guaranteed at %s)\nBanner: %s\n%s",
 			shortNumber(d.gems or 0),
@@ -7718,7 +7738,7 @@ local function installHub()
 			shortNumber(pityMax),
 			shortNumber(pityMax),
 			bannerPick.text ~= "" and bannerPick.text or "Standard",
-			(summon.holdText and (summon.holdText .. string.char(10)) or "") .. (STATE.autoSummon == true and summon.waitText and (summon.waitText .. string.char(10)) or "") .. (summon.lastText ~= "" and ("Last: " .. summon.lastText) or "No summons this session yet")
+			(summon.holdText and (summon.holdText .. string.char(10)) or "") .. (STATE.autoSummon == true and summon.shortText and (summon.shortText .. string.char(10)) or "") .. (STATE.autoSummon == true and summon.waitText and (summon.waitText .. string.char(10)) or "") .. (summon.lastText ~= "" and ("Last: " .. summon.lastText) or "No summons this session yet")
 		))
 		do
 			local function wait(untilClock)
@@ -9035,7 +9055,7 @@ do
 		return px.text ~= "" and px.text or "Christmas quests: checking..."
 	end
 end
-STATE.version = "1.25.1"
+STATE.version = "1.25.2"
 
 if running() then
 	elevate()
