@@ -365,24 +365,32 @@ local function readStatement(force)
 		return money
 	end
 	local minutes = math.max(tonumber(result.minutes) or 0, 0.5)
-	local income, wages, other = 0, 0, 0
+	-- The game's net is sales minus stock cost, plus bounties, minus wages
+	-- and theft. Stock orders, building, and campaigns are cash spent, not
+	-- part of that net. Counting them as losses made a profitable bank look
+	-- like it was losing money.
+	local sales, cogs, otherIn, wages, theft = 0, 0, 0, 0, 0
 	for key, value in pairs(result.rows) do
 		value = tonumber(value) or 0
 		local kind = string.match(tostring(key), "^(%a+)") or ""
-		if POSITIVE[kind] then
-			income += value
+		if kind == "sale" then
+			sales += value
+		elseif kind == "cogs" then
+			cogs += value
+		elseif kind == "in" then
+			otherIn += value
 		elseif tostring(key) == "run:wages" then
 			wages += value
-		else
-			other += value
+		elseif kind == "run" then
+			theft += value
 		end
 	end
 	money.minutes = minutes
-	money.income = income
+	money.income = sales - cogs + otherIn
 	money.wages = wages
-	money.other = other
+	money.other = theft
 	money.wagesPerMin = wages / minutes
-	money.netPerHour = (income - wages - other) / minutes * 60
+	money.netPerHour = (sales - cogs + otherIn - wages - theft) / minutes * 60
 	return money
 end
 STATE.readStatement = readStatement
@@ -392,7 +400,13 @@ STATE.readStatement = readStatement
 local KEEP_OPTIONS = { "Auto", "$10K", "$100K", "$1M", "$10M", "$100M", "$1B" }
 local KEEP_VALUES = { ["$10K"] = 1e4, ["$100K"] = 1e5, ["$1M"] = 1e6, ["$10M"] = 1e7, ["$100M"] = 1e8, ["$1B"] = 1e9 }
 local function keepCash()
-	return math.max(1000, (money.wagesPerMin or 0) * 5, KEEP_VALUES[STATE.keepCash] or 0)
+	local floor = math.max(1000, (money.wagesPerMin or 0) * 5, KEEP_VALUES[STATE.keepCash] or 0)
+	-- Auto used to keep only five minutes of wages, about $20K. One campaign
+	-- could then spend the whole till and leave nothing to restock gold.
+	if STATE.keepCash == "Auto" then
+		floor = math.max(floor, 200000)
+	end
+	return floor
 end
 local function spendable()
 	return cash() - keepCash()
@@ -694,7 +708,15 @@ local function stepRestock(force)
 					if missing > 0 then
 						qty = math.max(qty, minQty)
 					end
-					qty = math.clamp(qty, minQty, math.min(25, tonumber(Config.ORDER_MAX) or 100))
+					local maxQty = math.min(25, tonumber(Config.ORDER_MAX) or 100)
+					-- One gold bar is $250K. Buying a pile of metal, or a stack
+					-- of silver, empties the till before those sales come back.
+					if product == "gold" or product == "platinum_bar" then
+						maxQty = 1
+					elseif price >= 10000 then
+						maxQty = math.min(maxQty, 2)
+					end
+					qty = math.clamp(qty, minQty, maxQty)
 					local budget = spendable()
 					if product ~= "gold" and goldReserve > 0 then
 						budget -= goldReserve
@@ -1552,6 +1574,12 @@ local function stepMarketing(force)
 	if cost > spendable() then
 		return 0
 	end
+	-- A campaign that costs more than a third of the till leaves the desks
+	-- unable to restock, even when the campaign itself pays back later.
+	if cost > cash() * 0.35 then
+		marketing.lastText ..= "\nWaiting until this costs less than a third of your cash"
+		return 0
+	end
 	-- Only worth it when the extra profit pays the campaign back within an
 	-- hour. A campaign that takes days to pay back just burns your cash.
 	local level = tonumber(attr(kind == "brand" and "Brand" or "Marketing")) or 0
@@ -1562,6 +1590,7 @@ local function stepMarketing(force)
 		now, nextMult = okNow and tonumber(now) or 0, okNext and tonumber(nextMult) or 0
 		if now > 0 and nextMult > now then
 			local perMinute = money.income / money.minutes * (nextMult / now - 1)
+			-- income is already profit, so the payback uses what the bank keeps.
 			local payback = perMinute > 0 and cost / perMinute or math.huge
 			if payback > 60 then
 				marketing.lastText ..= string.format("\nWaiting: it would take %s to pay back. Buys it once it pays back within an hour", payback >= 120 * 60 and "days" or payback >= 120 and (math.floor(payback / 60) .. " hours") or (math.floor(payback) .. " minutes"))
@@ -1631,7 +1660,9 @@ local function staffByKind()
 			local status = string.lower(tostring(npc:GetAttribute("Status") or ""))
 			if npc:GetAttribute("OnLeave") == true or string.find(status, "on leave", 1, true) then
 				table.insert(entry.leave, npc)
-			elseif string.find(status, "break", 1, true) or string.find(status, "staff room", 1, true) then
+			elseif string.find(status, "break", 1, true) or string.find(status, "staff room", 1, true)
+				or string.find(status, "waiting for a free desk", 1, true)
+				or string.find(status, "waiting for a mess", 1, true) then
 				table.insert(entry.idle, npc)
 			else
 				table.insert(entry.busy, npc)
@@ -3687,7 +3718,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.2.3"
+STATE.version = "1.2.4"
 
 if running() then
 	elevate()
