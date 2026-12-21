@@ -718,7 +718,9 @@ local function stepRestock(force)
 					if missing > 0 then
 						qty = math.max(qty, minQty)
 					end
-					local maxQty = math.min(25, tonumber(Config.ORDER_MAX) or 100)
+					-- Richer customers (high appeal) buy up to 6 things a visit. 25 at a
+					-- time left most teller windows and the ATMs empty.
+					local maxQty = math.min(300, tonumber(Config.ORDER_MAX) or 100)
 					-- Expensive stock (gold, deeds, diamonds) is ordered by what
 					-- 30% of the spare cash buys. One bar at a time left the gold
 					-- counter, the bank's best desk, almost empty all day.
@@ -1098,6 +1100,136 @@ local function blockedCells(plot)
 	return blocked
 end
 
+-- After the fixed layout: every new kind of decoration adds its full appeal
+-- (the same kind again adds 15% less each time), so this adds kinds you don't
+-- have yet, best appeal per dollar first: wall decor on the side walls, lights
+-- on the ceiling, and one-tile showpieces against the side walls. Appeal 1500
+-- brings in every Billionaire customer; past that it still brings more
+-- customers, so it keeps going while it is cheap, up to 3000.
+local extraDecor = { busy = false, learned = {}, failed = {}, nextTry = 0, text = "" }
+STATE.extraDecor = extraDecor
+local function decorPlace(items, Grid, id, gx, gz, rot)
+	local target = nil
+	pcall(function()
+		target = Grid.buildTarget(items, id, gx, gz, rot, 0)
+	end)
+	local ok, err = invoke("PlaceItem", attr("BuildSeat"), id, gx, gz, rot, nil, 0, nil, target)
+	return ok == true, err
+end
+local function runExtraDecor(items, Grid, cells, budget)
+	local appeal = tonumber(attr("Appeal")) or 0
+	if appeal >= 3000 then
+		extraDecor.text = "Appeal " .. appeal .. ": decorated"
+		return
+	end
+	local minGx, maxGx = math.huge, -math.huge
+	for _, cell in ipairs(cells) do
+		minGx = math.min(minGx, cell.gx)
+		maxGx = math.max(maxGx, cell.gx)
+	end
+	if minGx == math.huge then
+		return
+	end
+	local clientCount = {}
+	for _, model in ipairs(items:GetChildren()) do
+		local id = model:GetAttribute("ItemId")
+		local def = id and Config.Items[id]
+		if type(def) == "table" then
+			local group = def.decayAs or id
+			clientCount[group] = (clientCount[group] or 0) + 1
+		end
+	end
+	local list = {}
+	for id, item in pairs(Config.Items) do
+		local base = tonumber(item.appeal) or 0
+		local w, d = tonumber(item.w) or 1, tonumber(item.d) or 1
+		local kind = nil
+		if item.layer == "mount" and w == 1 and d == 1 then
+			kind = "mount"
+		elseif item.layer == "ceiling" and item.sub == "Lighting" and w <= 2 and d <= 2 then
+			kind = "ceiling"
+		elseif item.layer == "object" and not item.station and ((w == 1 and d == 1 and (item.sub == "Showpieces" or item.sub == "Furniture"))
+			or (item.sub == "Showpieces" and w <= 2 and d <= 2)) then
+			-- The server refuses a piece that blocks the way to a desk.
+			kind = "floor"
+		end
+		if kind and base > 0 and not itemLocked(id, item) then
+			local cost = type(Config.ItemCost) == "function" and tonumber(Config.ItemCost(id)) or tonumber(item.cost)
+			local group = item.decayAs or id
+			local have = math.max(clientCount[group] or 0, extraDecor.learned[group] or 0)
+			local gain = base * (0.85 ^ have)
+			if cost and cost > 0 and cost <= budget and gain / cost >= 0.002 then
+				table.insert(list, { id = id, kind = kind, group = group, have = have, gain = gain, cost = cost, w = w })
+			end
+		end
+	end
+	-- Biggest appeal first (all of these are cheap for what they add), so the
+	-- bank gets there in a few pieces instead of hundreds of tiny ones.
+	table.sort(list, function(a, b)
+		return a.gain > b.gain
+	end)
+	-- Try the best pieces first; one with no room left is skipped for the next.
+	local tries = 0
+	for index = 1, #list do
+		local pick = list[index]
+		local spots = {}
+		for _, cell in ipairs(cells) do
+			if pick.kind == "ceiling" then
+				table.insert(spots, { cell.gx, cell.gz, 0 })
+			elseif cell.gx == minGx then
+				table.insert(spots, { cell.gx, cell.gz, pick.kind == "mount" and 3 or 0 })
+			elseif cell.gx == maxGx then
+				table.insert(spots, { cell.gx - (pick.kind == "floor" and pick.w > 1 and 1 or 0), cell.gz, pick.kind == "mount" and 1 or 0 })
+			end
+		end
+		if tries >= 4 then
+			break
+		end
+		for _, spot in ipairs(spots) do
+			local key = pick.kind .. ":" .. pick.w .. ":" .. spot[1] .. "," .. spot[2]
+			if not extraDecor.failed[key] then
+				local okFree, free = pcall(Grid.isFree, items, pick.id, spot[1], spot[2], spot[3], nil, 0, nil)
+				if okFree and free then
+					tries += 1
+					local before = tonumber(attr("Appeal")) or 0
+					local ok, err = decorPlace(items, Grid, pick.id, spot[1], spot[2], spot[3])
+					task.wait(1.6) -- the server says "Slow down" to quick placements
+					if ok then
+						local after = tonumber(attr("Appeal")) or before
+						-- The appeal it really added says how many of its kind you already had.
+						local got = after - before
+						local had = pick.have
+						if got <= 0.5 then
+							had = pick.have + 3
+						elseif got < pick.gain * 0.9 then
+							had = math.max(pick.have + 1, math.floor(math.log(got / (pick.gain / 0.85 ^ pick.have)) / math.log(0.85) + 0.5))
+						end
+						extraDecor.learned[pick.group] = had + 1
+						extraDecor.failed[key] = true
+						stats.spent += pick.cost
+						noteActivity("Decorated: " .. tostring(Config.Items[pick.id].name or pick.id) .. " (+" .. math.floor(got) .. " appeal)")
+						extraDecor.text = "Appeal " .. after
+						return
+					end
+					if type(err) == "string" and err:lower():find("slow down") then
+						task.wait(3)
+					else
+						extraDecor.failed[key] = pick.id .. ": " .. tostring(err)
+					end
+					if tries >= 4 then
+						break
+					end
+				end
+			end
+		end
+	end
+	-- Pieces get moved and desks come and go: look at every spot again later.
+	if tries == 0 then
+		extraDecor.failed = {}
+		extraDecor.nextTry = os.clock() + 120
+	end
+end
+
 function STATE.stepDecor(force)
 	if not force and (STATE.autoDecor ~= true or os.clock() < decorJob.nextTry) then
 		return 0
@@ -1203,6 +1335,15 @@ function STATE.stepDecor(force)
 				end
 			end
 		end
+	end
+	if placed == 0 and not extraDecor.busy and os.clock() >= extraDecor.nextTry then
+		extraDecor.busy = true
+		extraDecor.nextTry = os.clock() + 4
+		local budgetNow = math.min(budget, spendable() * 0.3)
+		task.spawn(function()
+			pcall(runExtraDecor, items, Grid, cells, budgetNow)
+			extraDecor.busy = false
+		end)
 	end
 	return placed
 end
@@ -1316,9 +1457,10 @@ function STATE.stepGrow(force)
 		growJob.lastText = "Could not find the back wall"
 		return 0
 	end
-	-- Stop once the hall is deep enough for a lot more desks. Land past that
-	-- can wait until this room is earning.
-	if back >= 35 then
+	-- Stop once the hall is deep enough for a lot more desks (it was 35;
+	-- now one more row of land). Land past that can wait.
+	local maxBack = 44
+	if back >= maxBack then
 		-- Keep the side walls closed even after the hall stops growing.
 		local repaired = 0
 		for gz = 26, back - 1 do
@@ -1332,7 +1474,7 @@ function STATE.stepGrow(force)
 		growJob.lastText = repaired > 0 and "Closed a gap in the hall wall" or "Teller hall is expanded"
 		return repaired
 	end
-	local target = math.min(35, back + 6)
+	local target = math.min(maxBack, back + 6)
 	local placed = 0
 	local function need(gx, gz)
 		local owned, cx, cz = chunkOwned(gx, gz)
@@ -3531,7 +3673,7 @@ local function installHub()
 		local supplyBox = section(bankTab, "Supplies", "package")
 		toggle(supplyBox, "Auto Restock", "autoRestock", "Orders stock for every kind of desk before it runs out, split across the products each customer tier buys, as long as a vehicle can carry them. A Delivery Driver brings it in")
 		toggle(supplyBox, "Auto Vehicles", "autoVehicles", "Buys the cheapest vehicle that can carry a product your customers want and nothing you own can bring, up to a quarter of the cash the hub is allowed to spend, then gives it a driver. Also buys the Mobile Branch when you have plenty spare, and keeps a driver and a teller on it")
-		toggle(supplyBox, "Auto Decorate", "autoDecor", "Keeps the bank laid out: a rope queue at each teller row, a lounge with sofas and rugs, plants on the side walls, and chandeliers. It only fills a spot that is empty")
+		toggle(supplyBox, "Auto Decorate", "autoDecor", "Keeps the bank laid out: a rope queue at each teller row, a lounge with sofas and rugs, plants on the side walls, and chandeliers. It only fills a spot that is empty. Then adds new kinds of decor (wall art, lights, small showpieces) to raise appeal: 1500 brings in every Billionaire customer, and it stops at 3000")
 		toggle(supplyBox, "Auto Grow", "autoGrow", "Extends the teller hall onto land you own, buys the next touching plot when the hall reaches the edge, and adds teller windows so the extra room earns. Adds parking spaces too (up to 4): each one brings its own stream of customers")
 		button(supplyBox, "Restock Now", "Checks every desk and orders what's missing", "truck", function()
 			task.spawn(function()
@@ -3986,7 +4128,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.0"
+STATE.version = "1.5.0"
 
 if running() then
 	elevate()
