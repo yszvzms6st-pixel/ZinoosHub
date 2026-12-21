@@ -608,7 +608,10 @@ end
 local function supplyPlan()
 	local groups = {}
 	for _, st in ipairs(stations()) do
-		local key = tostring(st.supply or st.id)
+		-- Desks share a group only when they sell the same things. The Trading
+		-- Terminal and the Investment Desk both use "securities", and the
+		-- terminal's stocks were never ordered.
+		local key = tostring(st.supply or st.id) .. ":" .. table.concat(productsFor(st.id), ",")
 		local group = groups[key]
 		if not st.rental then
 			if not group then
@@ -786,29 +789,147 @@ local function wantedUncarried()
 	return wanted
 end
 
-local function assignIdleDriver(vehicleId)
-	local kinds = STATE.staffByKind()
-	local drivers = kinds.delivery_driver
-	if not drivers then
-		return false
-	end
-	-- A driver already on a van stays there. Bring one back from leave for the new vehicle.
-	local driver = drivers.leave[1]
-	if driver then
-		if STATE.setLeave("delivery_driver", driver, false) then
-			task.wait(0.4)
-		else
-			driver = nil
+local function crates(vehicleId)
+	local def = Fleet and Fleet.Vehicles and Fleet.Vehicles[vehicleId]
+	return type(def) == "table" and tonumber(def.crates) or 0
+end
+
+-- The trucks worth driving: the ones that carry the most, one per driver.
+-- Drivers left over used to be moved from truck to truck every 25 seconds,
+-- which dropped deliveries halfway and pulled the Mobile Branch driver off.
+local function wantedTrucks(driverCount)
+	local list = {}
+	for _, id in ipairs(ownedVehicles()) do
+		if crates(id) > 0 then
+			table.insert(list, id)
 		end
 	end
-	if not driver then
-		driver = drivers.idle[1] or drivers.busy[1]
+	table.sort(list, function(a, b)
+		return crates(a) > crates(b)
+	end)
+	local wanted = {}
+	for index = 1, math.min(driverCount, #list) do
+		wanted[list[index]] = true
 	end
-	if not driver then
+	return wanted
+end
+
+local function driverPool()
+	local all = {}
+	local npcs = plotFolder("NPCs")
+	for _, npc in ipairs(npcs and npcs:GetChildren() or {}) do
+		if npc:GetAttribute("StaffKind") == "delivery_driver" and npc:GetAttribute("StaffId") then
+			table.insert(all, npc)
+		end
+	end
+	return all
+end
+
+local function assignIdleDriver(vehicleId)
+	local all = driverPool()
+	local haulers = 0
+	for _, npc in ipairs(all) do
+		if not npc:GetAttribute("BranchCrew") then
+			haulers += 1
+		end
+	end
+	local wanted = wantedTrucks(haulers)
+	if not wanted[vehicleId] then
 		return false
 	end
-	local ok = invoke("AssignDriverVehicle", driver:GetAttribute("StaffId"), vehicleId)
+	-- Only a driver on leave, with no truck, or on a truck nobody needs.
+	local pick
+	for _, npc in ipairs(all) do
+		local current = tostring(npc:GetAttribute("Vehicle") or "")
+		if not npc:GetAttribute("BranchCrew") and (current == "" or not wanted[current] or npc:GetAttribute("OnLeave") == true) then
+			pick = npc
+			break
+		end
+	end
+	if not pick then
+		return false
+	end
+	if pick:GetAttribute("OnLeave") == true then
+		STATE.setLeave("delivery_driver", pick, false)
+		task.wait(0.4)
+	end
+	local ok = invoke("AssignDriverVehicle", pick:GetAttribute("StaffId"), vehicleId)
 	return ok == true
+end
+
+-- Mobile Branch: a van that sets up on a busy street and earns on its own.
+-- It needs one Delivery Driver and one Teller, and only earns while both ride
+-- it (a teller pulled off for leave or a desk left it earning nothing).
+-- It can't be sold back, so it is only bought from plenty of spare cash.
+local branchJob = { nextTry = 0, lastText = "" }
+function STATE.stepBranch(force)
+	if not force and (STATE.autoVehicles ~= true or os.clock() < branchJob.nextTry) then
+		return 0
+	end
+	branchJob.nextTry = os.clock() + 15
+	local def = Fleet and Fleet.Vehicles and Fleet.Vehicles.mobile_branch
+	if type(def) ~= "table" then
+		return 0
+	end
+	local owned = table.find(ownedVehicles(), "mobile_branch") ~= nil
+	if not owned then
+		local cost = tonumber(def.cost) or math.huge
+		if cost > spendable() * 0.15 then
+			branchJob.lastText = "Mobile Branch: buys it at $" .. shortNumber(cost / 0.15) .. " spare cash"
+			return 0
+		end
+		local ok = invoke("BuyVehicle", "mobile_branch")
+		task.wait(0.6)
+		if not (ok or table.find(ownedVehicles(), "mobile_branch")) then
+			return 0
+		end
+		stats.spent += cost
+		noteActivity("Bought a Mobile Branch ($" .. shortNumber(cost) .. ")")
+	end
+	local npcs = plotFolder("NPCs")
+	local crew, driverOk = {}, false
+	for _, npc in ipairs(npcs and npcs:GetChildren() or {}) do
+		local kind = npc:GetAttribute("StaffKind")
+		if npc:GetAttribute("BranchCrew") and kind then
+			crew[kind] = npc
+		end
+	end
+	-- A crew driver who lost the van (it can be handed to a truck) gets it back.
+	local driver = crew.delivery_driver
+	if driver and tostring(driver:GetAttribute("Vehicle") or "") ~= "mobile_branch" then
+		invoke("AssignBranchCrew", "delivery_driver", driver:GetAttribute("StaffId"), true)
+	end
+	for _, kind in ipairs({ "delivery_driver", "teller" }) do
+		if not crew[kind] then
+			-- Take the worker doing the least: on leave first, then idle, and
+			-- for drivers the one on the smallest truck.
+			local best, bestScore
+			for _, npc in ipairs(npcs and npcs:GetChildren() or {}) do
+				if npc:GetAttribute("StaffKind") == kind and npc:GetAttribute("StaffId") then
+					local status = string.lower(tostring(npc:GetAttribute("Status") or ""))
+					local score = npc:GetAttribute("OnLeave") == true and 0 or (status:find("break") or status:find("waiting")) and 1e3 or 1e6
+					if kind == "delivery_driver" then
+						score += crates(tostring(npc:GetAttribute("Vehicle") or ""))
+					end
+					if not bestScore or score < bestScore then
+						best, bestScore = npc, score
+					end
+				end
+			end
+			if best then
+				if best:GetAttribute("OnLeave") == true then
+					STATE.setLeave(kind, best, false)
+					task.wait(0.4)
+				end
+				local ok = invoke("AssignBranchCrew", kind, best:GetAttribute("StaffId"), true)
+				if ok then
+					noteActivity("Put a " .. (kind == "teller" and "Teller" or "Delivery Driver") .. " on the Mobile Branch")
+				end
+			end
+		end
+	end
+	branchJob.lastText = "Mobile Branch is out earning"
+	return 1
 end
 
 function STATE.stepVehicles(force)
@@ -821,7 +942,7 @@ function STATE.stepVehicles(force)
 		assigned[id] = true
 	end
 	for _, id in ipairs(ownedVehicles()) do
-		if not assigned[id] then
+		if not assigned[id] and id ~= "mobile_branch" then
 			assignIdleDriver(id)
 		end
 	end
@@ -1383,6 +1504,51 @@ end
 -- service their appeal has unlocked, and hire the worker that desk needs.
 local serviceJob = { nextTry = 0 }
 
+-- How busy each kind of desk is: stock sold per second against the most it
+-- can serve. A desk that sells flat out has customers waiting in line.
+local busyJob = { last = {}, sold = {}, since = os.clock(), extra = {}, text = "" }
+function STATE.trackBusy()
+	local now = os.clock()
+	local seenTypes, mkOf = {}, {}
+	for _, st in ipairs(stations()) do
+		local key = st.uid
+		if key then
+			local before = busyJob.last[key]
+			if before and st.stock < before then
+				busyJob.sold[st.id] = (busyJob.sold[st.id] or 0) + (before - st.stock)
+			end
+			busyJob.last[key] = st.stock
+			seenTypes[st.id] = (seenTypes[st.id] or 0) + 1
+			mkOf[st.id] = st.mk
+			if st.stock <= 0 then
+				busyJob.emptySeen = busyJob.emptySeen or {}
+				busyJob.emptySeen[st.id] = true
+			end
+		end
+	end
+	local window = now - busyJob.since
+	if window < 180 then
+		return
+	end
+	local lines = {}
+	for id, count in pairs(seenTypes) do
+		local okStats, info = pcall(Config.StationStats, id, mkOf[id] or 1)
+		local per = okStats and type(info) == "table" and tonumber(info.time) or nil
+		local def = Config.Items[id]
+		local single = type(def) == "table" and type(def.station) == "table" and def.station.staff ~= nil and def.station.staff ~= "teller"
+		if per and per > 0 and single then
+			local load = (busyJob.sold[id] or 0) / (window / per * count)
+			local wasEmpty = busyJob.emptySeen and busyJob.emptySeen[id]
+			if load >= 0.9 and not wasEmpty and count < 3 then
+				busyJob.extra[id] = count
+				table.insert(lines, tostring(def.name or id) .. " is busy all the time: adding another")
+			end
+		end
+	end
+	busyJob.text = table.concat(lines, "\n")
+	busyJob.sold, busyJob.emptySeen, busyJob.since = {}, {}, now
+end
+
 function STATE.stepServices(force)
 	if not force and (STATE.autoGrow ~= true or os.clock() < serviceJob.nextTry) then
 		return 0
@@ -1435,15 +1601,19 @@ function STATE.stepServices(force)
 		{ service = "banking", desk = "atm" },
 		{ service = "luxury", desk = "lounge" },
 		{ service = "gold", desk = "bullion" },
+		{ service = "homes", desk = "mortgage" },
+		-- Sells stocks over the phone, so it earns without walk-in customers.
+		{ desk = "trading" },
 	}
 	for _, entry in ipairs(wanted) do
-		local svc = Config.Services[entry.service]
+		local svc = entry.service and Config.Services[entry.service]
 		local needAppeal = type(svc) == "table" and (tonumber(svc.appeal) or 0) or 0
 		local already = have[entry.desk] or 0
-		local goal = entry.desk == "atm" and 2 or 1
+		local goal = (entry.desk == "atm" and 2 or 1) + math.max(0, (busyJob.extra[entry.desk] or 0) - (entry.desk == "atm" and 1 or 0))
 		if appeal >= needAppeal and already < goal then
 			local cost = type(Config.ItemCost) == "function" and tonumber(Config.ItemCost(entry.desk)) or nil
-			if cost and cost <= spendable() then
+			-- A second copy of a desk only from spare cash, never the till.
+			if cost and cost <= spendable() * (already > 0 and 0.4 or 1) then
 				local spots = {}
 				if entry.desk == "safe_deposit" then
 					for _, model in ipairs(models) do
@@ -1489,6 +1659,65 @@ function STATE.stepServices(force)
 	return 0
 end
 
+-- Parking: each space brings its own stream of customers' cars, and a space
+-- costs a few thousand at most. Adds them in a row beside the ones you have.
+local parkJob = { nextTry = 0, failed = {}, busy = false }
+function STATE.stepParking(force)
+	if not force and (STATE.autoGrow ~= true or os.clock() < parkJob.nextTry or parkJob.busy) then
+		return 0
+	end
+	parkJob.nextTry = os.clock() + 30
+	local items = plotFolder("Items")
+	local Grid = gameModule(Shared, "Grid")
+	if not items or not Grid or not Config or not Config.Items.parking_spot then
+		return 0
+	end
+	local owned = tonumber(attr("Own_parking_spot")) or 0
+	if owned >= 4 then
+		return 0
+	end
+	local cost = type(Config.ItemCost) == "function" and tonumber(Config.ItemCost("parking_spot", owned)) or 500
+	if not cost or cost > spendable() * 0.05 then
+		return 0
+	end
+	local rows = {}
+	for _, model in ipairs(items:GetChildren()) do
+		if model:GetAttribute("ItemId") == "parking_spot" then
+			rows[tonumber(model:GetAttribute("Gz")) or -1] = true
+		end
+	end
+	for gz in pairs(rows) do
+		for gx = 10, 40 do
+			local key = gx .. "," .. gz
+			if not parkJob.failed[key] then
+				local okFree, free = pcall(Grid.isFree, items, "parking_spot", gx, gz, 0, nil, 0, nil)
+				local okPark, park = pcall(Grid.parkingOk, items, "parking_spot", gx, gz, 0, nil, 0)
+				if okFree and free and okPark and park then
+					local target = nil
+					pcall(function()
+						target = Grid.buildTarget(items, "parking_spot", gx, gz, 0, 0)
+					end)
+					-- The server can take a while to check a parking space; don't hold the loop.
+					parkJob.busy = true
+					task.spawn(function()
+						invoke("PlaceItem", attr("BuildSeat"), "parking_spot", gx, gz, 0, nil, 0, nil, target)
+						parkJob.busy = false
+						if (tonumber(attr("Own_parking_spot")) or 0) > owned then
+							stats.spent += cost
+							noteActivity("Added a parking space ($" .. shortNumber(cost) .. "): more customers drive in")
+						else
+							parkJob.failed[key] = true
+						end
+					end)
+					return 1
+				end
+				parkJob.failed[key] = true
+			end
+		end
+	end
+	return 0
+end
+
 -- Upgrades ---------------------------------------------------------------------
 -- Levelling up a desk makes it earn more and serve faster. Cheapest first, never
 -- below the cash you keep, and only desks the hub can keep stocked.
@@ -1515,7 +1744,7 @@ local function stepUpgrades(force)
 	local list = {}
 	for _, st in ipairs(stations()) do
 		local cost = upgradeCost(st)
-		if cost and (st.rental or stockable[tostring(st.supply or st.id)]) then
+		if cost and (st.rental or stockable[tostring(st.supply or st.id) .. ":" .. table.concat(productsFor(st.id), ",")]) then
 			st.cost = cost
 			table.insert(list, st)
 		end
@@ -1657,7 +1886,8 @@ local function staffByKind()
 	for _, npc in ipairs(npcs and npcs:GetChildren() or {}) do
 		local kind = npc:GetAttribute("StaffKind")
 		local id = npc:GetAttribute("StaffId")
-		if kind and id then
+		-- The Mobile Branch crew works on the street: leave them alone.
+		if kind and id and not npc:GetAttribute("BranchCrew") then
 			local entry = kinds[kind]
 			if not entry then
 				entry = { idle = {}, leave = {}, busy = {} }
@@ -3300,9 +3530,9 @@ local function installHub()
 	do
 		local supplyBox = section(bankTab, "Supplies", "package")
 		toggle(supplyBox, "Auto Restock", "autoRestock", "Orders stock for every kind of desk before it runs out, split across the products each customer tier buys, as long as a vehicle can carry them. A Delivery Driver brings it in")
-		toggle(supplyBox, "Auto Vehicles", "autoVehicles", "Buys the cheapest vehicle that can carry a product your customers want and nothing you own can bring, up to a quarter of the cash the hub is allowed to spend, then gives it a driver")
+		toggle(supplyBox, "Auto Vehicles", "autoVehicles", "Buys the cheapest vehicle that can carry a product your customers want and nothing you own can bring, up to a quarter of the cash the hub is allowed to spend, then gives it a driver. Also buys the Mobile Branch when you have plenty spare, and keeps a driver and a teller on it")
 		toggle(supplyBox, "Auto Decorate", "autoDecor", "Keeps the bank laid out: a rope queue at each teller row, a lounge with sofas and rugs, plants on the side walls, and chandeliers. It only fills a spot that is empty")
-		toggle(supplyBox, "Auto Grow", "autoGrow", "Extends the teller hall onto land you own, buys the next touching plot when the hall reaches the edge, and adds teller windows so the extra room earns")
+		toggle(supplyBox, "Auto Grow", "autoGrow", "Extends the teller hall onto land you own, buys the next touching plot when the hall reaches the edge, and adds teller windows so the extra room earns. Adds parking spaces too (up to 4): each one brings its own stream of customers")
 		button(supplyBox, "Restock Now", "Checks every desk and orders what's missing", "truck", function()
 			task.spawn(function()
 				local count = STATE.restockNow()
@@ -3756,7 +3986,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.3.0"
+STATE.version = "1.4.0"
 
 if running() then
 	elevate()
@@ -3787,7 +4017,10 @@ task.spawn(function()
 		pcall(STATE.stepVehicles)
 		pcall(STATE.stepGrow)
 		pcall(STATE.stepDesks)
+		pcall(STATE.trackBusy)
 		pcall(STATE.stepServices)
+		pcall(STATE.stepParking)
+		pcall(STATE.stepBranch)
 		pcall(STATE.stepDecor)
 		pcall(stepStaff)
 		pcall(stepUpgrades)
