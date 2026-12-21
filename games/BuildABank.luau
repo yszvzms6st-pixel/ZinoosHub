@@ -1521,9 +1521,10 @@ function STATE.stepGrow(force)
 		growJob.lastText = "Could not find the back wall"
 		return 0
 	end
-	-- Stop once the hall is deep enough for a lot more desks (it was 35;
-	-- now one more row of land). Land past that can wait.
-	local maxBack = 44
+	-- Grow back to the last row of land you can buy with cash (row 55; the
+	-- row after is Robux-only land). At 44 the hall ran out of room for a
+	-- 3rd gold counter while the two it had were busy all the time.
+	local maxBack = 55
 	if back >= maxBack then
 		-- Keep the side walls closed even after the hall stops growing.
 		local repaired = 0
@@ -1713,6 +1714,7 @@ local serviceJob = { nextTry = 0 }
 -- How busy each kind of desk is: stock sold per second against the most it
 -- can serve. A desk that sells flat out has customers waiting in line.
 local busyJob = { last = {}, sold = {}, since = os.clock(), extra = {}, text = "" }
+STATE.busyJob = busyJob
 function STATE.trackBusy()
 	local now = os.clock()
 	local seenTypes, mkOf = {}, {}
@@ -1741,7 +1743,9 @@ function STATE.trackBusy()
 		local okStats, info = pcall(Config.StationStats, id, mkOf[id] or 1)
 		local per = okStats and type(info) == "table" and tonumber(info.time) or nil
 		local def = Config.Items[id]
-		local single = type(def) == "table" and type(def.station) == "table" and def.station.staff ~= nil and def.station.staff ~= "teller"
+		-- Self-serve machines count too: at the 60-customer cap, someone
+		-- queuing at a maxed Crypto Kiosk holds a slot a gold buyer could use.
+		local single = type(def) == "table" and type(def.station) == "table" and def.station.staff ~= "teller"
 		if per and per > 0 and single then
 			local load = (busyJob.sold[id] or 0) / (window / per * count)
 			local wasEmpty = busyJob.emptySeen and busyJob.emptySeen[id]
@@ -4393,7 +4397,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.5"
+STATE.version = "1.6.6"
 
 if running() then
 	elevate()
