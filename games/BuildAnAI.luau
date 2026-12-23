@@ -6848,7 +6848,24 @@ do
 			return
 		end
 		local jobs = Core.Contractor and Core.Contractor.Jobs or {}
-		for _, id in ipairs({ "Loop1", "Service4", "Pod2", "Pod3", "Loop3", "Loop2", "Chiller3", "Chiller4" }) do
+		local order = { "Loop1", "Service4", "Pod2", "Pod3", "Loop3", "Loop2", "Chiller3", "Chiller4" }
+		-- The crew does one job at a time. A room that's too hot slows every server,
+		-- so the next roof chiller goes in front of the wiring.
+		local room = roomInfo(lot, d)
+		if room.watts > room.cap then
+			local cooling = type(Core.Heat.Cooling) == "table" and Core.Heat.Cooling.RoofChiller or {}
+			local removes = tonumber(cooling.Removes) or 200000
+			for index = 1, 4 do
+				if not crewOwns(d, "Chiller" .. index) then
+					-- Not while the last one is still starting up.
+					if room.cap >= room.shed + (index - 1) * removes - 1000 then
+						table.insert(order, 2, "Chiller" .. index)
+					end
+					break
+				end
+			end
+		end
+		for _, id in ipairs(order) do
 			local job = jobs[id]
 			local ready = job ~= nil and not crewOwns(d, id) and tierName(d, lot) == job.Premises
 			for _, need in ipairs(ready and type(job.Requires) == "table" and job.Requires or {}) do
@@ -13425,7 +13442,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.8"
+STATE.version = "1.4.9"
 
 if running() then
 	elevate()
