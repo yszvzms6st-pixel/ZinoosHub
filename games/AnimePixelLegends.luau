@@ -2228,7 +2228,9 @@ local function onBattleEvent(name, payload)
 			modes.raids += 1
 			modes.raidLost[raidKey] = nil
 			modes.lastText = "Raid won (" .. tostring(payload.time or "?") .. "s)"
-			modes.nextAt = os.clock() + 3
+			-- The game takes the next raid right after leaving this one (measured
+			-- over 5 raids), so no time goes to waves in between.
+			modes.nextAt = os.clock() + 0.6
 		else
 			modes.raidLosses += 1
 			local lostIndex = modes.raidDiffIndex
@@ -3124,7 +3126,7 @@ STATE.moveMode = function(name, dir)
 	end
 end
 local function stepModes()
-	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true and STATE.autoElemRush ~= true and STATE.autoGuildBoss ~= true then
+	if STATE.autoStory ~= true and STATE.autoRaid ~= true and STATE.autoRush ~= true and STATE.autoWorldBoss ~= true and STATE.autoElemRush ~= true and STATE.autoGuildBoss ~= true and STATE.autoArena ~= true and STATE.autoDungeon ~= true then
 		return
 	end
 	if modes.busy then
@@ -3237,15 +3239,23 @@ local function stepModes()
 	end
 	-- Full arena tickets stop refilling: spend one before anything else so
 	-- none are wasted (one short fight every 2 hours).
-	-- Hold the other modes for up to 45s so the fight can start after a raid.
-	if STATE.autoArena == true and STATE.arena and STATE.arena.ticketsFull and STATE.arena.ticketsFull(d) then
+	-- With Arena above raids and story in the order, any ticket counts.
+	-- Hold the other modes for up to 45s so the fight can start after a raid
+	-- (the next raid starts sooner than arena is allowed to). An arena that
+	-- can't start now (no opponent, refused) lets them run and tries again
+	-- 10 minutes later.
+	if STATE.autoArena == true and STATE.arena and STATE.arena.ticketsFull and (STATE.arena.ticketsFull(d) or STATE.arena.goesFirst(d, order)) then
 		if runners["Arena"]() then
 			STATE.arena.fullSince = nil
 			return
 		end
 		STATE.arena.fullSince = STATE.arena.fullSince or os.clock()
-		if os.clock() - STATE.arena.fullSince < 45 then
+		local waited = os.clock() - STATE.arena.fullSince
+		if waited < 45 and (STATE.arena.nextAt or 0) - os.clock() <= 20 then
 			return
+		end
+		if waited > 600 then
+			STATE.arena.fullSince = nil
 		end
 	elseif STATE.arena then
 		STATE.arena.fullSince = nil
@@ -8510,6 +8520,21 @@ do
 		return okOn and on == true and okTickets and (tonumber(tickets) or 0) >= (tonumber(Season.TicketMax) or 5)
 	end
 
+	-- True when the player put Arena above both raids and story and has a ticket.
+	function arena.goesFirst(d, order)
+		local at = table.find(order, "Arena")
+		if not at or at > (table.find(order, "Raid") or 99) or at > (table.find(order, "Story") or 99) then
+			return false
+		end
+		local Season = mod(Shared, "ArenaSeason")
+		if not Season or type(Season.Tickets) ~= "function" then
+			return false
+		end
+		local okOn, on = pcall(Season.IsOn)
+		local okTickets, tickets = pcall(Season.Tickets, type(d.ar) == "table" and d.ar or {}, workspace:GetServerTimeNow())
+		return okOn and on == true and okTickets and (tonumber(tickets) or 0) >= 1
+	end
+
 	function arena.stepSeason(d, Season)
 		if modes.busy and modes.busy ~= "Arena" then
 			arena.text = "Arena: waiting until " .. tostring(modes.busy) .. " ends"
@@ -9133,7 +9158,7 @@ do
 		return px.text ~= "" and px.text or "Christmas quests: checking..."
 	end
 end
-STATE.version = "1.26.0"
+STATE.version = "1.26.1"
 
 if running() then
 	elevate()
