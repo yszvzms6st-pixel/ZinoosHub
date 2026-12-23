@@ -5833,9 +5833,9 @@ end
 
 -- Buys (if need be), bolts in, powers and links a rack. Picks up where it
 -- left off: a crate on the way, a rack on the floor, a rack with no cord.
-local function setUpRack(lot, d, counter, kind)
+local function setUpRack(lot, d, counter, kind, target)
 	kind = kind or "RackR4"
-	local rack = looseRack(lot)
+	local rack = target or looseRack(lot)
 	if not rack then
 		for _, item in ipairs(boltedRacks(lot)) do
 			-- At the desert hall the technicians' racks are theirs.
@@ -6118,6 +6118,77 @@ local function setUpRack(lot, d, counter, kind)
 		end, 1.5)
 	end
 	return rackReady(rack), "The rack isn't live yet"
+end
+
+-- A move brings the racks along with their servers in, but unplugged. Nothing earns
+-- until they're wired, so this goes before everything else. It needs no running
+-- server to copy (they're all off) and no electrician.
+build.rewire = { skip = {}, ordered = {} }
+function build.rewire.list(lot)
+	local list = {}
+	if LocalPlayer:GetAttribute("SiteLive") == "Desert" then
+		return list
+	end
+	for _, rack in ipairs(boltedRacks(lot)) do
+		local uid = rack:GetAttribute("Uid")
+		if uid and not rackReady(rack) and os.clock() >= (build.rewire.skip[uid] or 0) then
+			for _, item in ipairs(lot.Objects:GetChildren()) do
+				if item:GetAttribute("Rail") ~= nil and item:GetAttribute("On") == uid then
+					table.insert(list, rack)
+					break
+				end
+			end
+		end
+	end
+	return list
+end
+-- One order per rack up front, so it isn't a van trip for each one. Loose leads
+-- don't count: the ones under a rack can't be picked up, and a new one is $14.
+function build.rewire.orderLeads(lot, list)
+	local need = { NetLeadLong = 0, RackCord = 0 }
+	for _, rack in ipairs(list) do
+		local uid = rack:GetAttribute("Uid")
+		local fresh = not build.rewire.ordered[uid]
+		build.rewire.ordered[uid] = true
+		for _, child in ipairs(fresh and rack:GetDescendants() or {}) do
+			if child:GetAttribute("Plugged") == nil then
+				if child.Name == "Port_Up1" and rack:GetAttribute("Uplinked") ~= true then
+					need.NetLeadLong += 1
+				elseif child.Name == "Port_PduIn" and rack:GetAttribute("PduLive") ~= true then
+					need.RackCord += 1
+				end
+			end
+		end
+	end
+	for id, count in pairs(need) do
+		for _ = 1, math.min(count - build.pending(id), 8) do
+			if not running() or not buy(id) then
+				break
+			end
+		end
+	end
+end
+-- One rack. True when it did something (or the next one is waiting).
+function build.rewire.step(lot, d)
+	local list = build.rewire.list(lot)
+	if #list == 0 then
+		return false
+	end
+	build.planText = string.format("Now: plugging the racks back in (%d to go)", #list)
+	build.rewire.orderLeads(lot, list)
+	local rack = list[1]
+	local bay = tostring(rack:GetAttribute("Bay"))
+	local ok, why = setUpRack(lot, d, build, rack:GetAttribute("PartId"), rack)
+	if ok then
+		build.rewire.ordered[rack:GetAttribute("Uid")] = nil
+		build.lastText = "Plugged rack " .. bay .. " back in"
+		noteActivity(build.lastText)
+	else
+		-- Leave this one for a minute, so it can't hold up the others.
+		build.rewire.skip[rack:GetAttribute("Uid")] = os.clock() + 60
+		build.lastText = "Rack " .. bay .. " stopped: " .. tostring(why)
+	end
+	return true
 end
 
 -- The top-level thing in Cables or Objects a plug belongs to (a lead, a splitter, an AC).
@@ -9150,6 +9221,16 @@ local function stepRig()
 			if woke > 0 then
 				build.lastText = string.format("Switched %d server%s back on", woke, woke == 1 and "" or "s")
 				noteActivity(build.lastText)
+				if #build.rewire.list(lot) > 0 then
+					rig.nextAt = os.clock() + 1
+				end
+				return
+			end
+			build.busy = true
+			local wired = build.rewire.step(lot, d)
+			build.busy = false
+			if wired then
+				rig.nextAt = os.clock()
 				return
 			end
 		end
@@ -13344,7 +13425,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.7"
+STATE.version = "1.4.8"
 
 if running() then
 	elevate()
