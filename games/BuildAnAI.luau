@@ -4992,6 +4992,8 @@ local function nodePlan(lot, room, cash)
 end
 
 local function buildNode(lot, plan)
+	-- A server still shut in a delivery container can't be picked up.
+	build.openContainers(lot)
 	emptyHands(lot)
 	if next(plan.wanted) then
 		build.lastText = "Tidying up the empty boxes"
@@ -9244,6 +9246,8 @@ local function stepRig()
 				return
 			end
 			build.busy = true
+			-- Whatever came in a container is out of reach until it's opened.
+			build.openContainers(lot)
 			local wired = build.rewire.step(lot, d)
 			build.busy = false
 			if wired then
@@ -13442,7 +13446,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.9"
+STATE.version = "1.4.10"
 
 if running() then
 	elevate()
