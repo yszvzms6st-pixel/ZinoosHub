@@ -69,6 +69,7 @@ local STATE = {
 	autoRush = true,
 	autoElemRush = true,
 	elemUseKeys = true,
+	elemBosses = "",
 	autoHatch = true,
 	autoFusePets = true,
 	autoPetSkins = true,
@@ -263,6 +264,7 @@ local CHOICES = {
 	PauseKey = { key = "pauseKey", options = { "RightShift", "LeftAlt", "End", "Home", "F6", "P" } },
 	WaveResetAt = { key = "waveResetAt" },
 	PetKeep = { key = "petKeep" },
+	ElemBosses = { key = "elemBosses" },
 	GuildReserve = { key = "guildReserve" },
 	SummonWish = { key = "summonWish" },
 	WebhookUrl = { key = "webhookUrl" },
@@ -2648,17 +2650,40 @@ local function elemKeysLeft(d)
 	return ok and tonumber(count) or tonumber(d.elemKeys) or 0
 end
 
+-- The bosses ticked in the menu, saved as "er_puck,er_adam". Nothing ticked (or
+-- only bosses the game has since removed) means all of them.
+function STATE.elemWanted()
+	local wanted, count = {}, 0
+	for bossKey in string.gmatch(tostring(STATE.elemBosses or ""), "[^,]+") do
+		if ElemRush and table.find(ElemRush.List or {}, bossKey) then
+			wanted[bossKey] = true
+			count += 1
+		end
+	end
+	return count > 0 and wanted or nil
+end
+function STATE.elemLabel(bossKey)
+	local boss = ElemRush and ElemRush.Bosses and ElemRush.Bosses[bossKey]
+	if type(boss) ~= "table" then
+		return bossKey
+	end
+	local element = tostring(boss.element or "")
+	return string.format("%s (%s)", tostring(boss.name or bossKey), string.upper(string.sub(element, 1, 1)) .. string.sub(element, 2))
+end
+
 -- Picks the boss to fight (free wins before keys, biggest power edge first)
 -- and keeps a status line about the closest one.
 local function elemPick(d)
+	local wanted = STATE.elemWanted()
 	local keys = elemKeysLeft(d)
 	local best, closest
 	local freeLeft = 0
 	for _, bossKey in ipairs(ElemRush.List or {}) do
 		local okLeft, left = pcall(ElemRush.WinsLeft, d, bossKey, d.day)
 		left = okLeft and tonumber(left) or 0
-		freeLeft += left
-		if left > 0 or (STATE.elemUseKeys == true and keys > 0) then
+		local skipped = wanted ~= nil and not wanted[bossKey]
+		freeLeft += skipped and 0 or left
+		if not skipped and (left > 0 or (STATE.elemUseKeys == true and keys > 0)) then
 			local pick, power = elemTeam(d, bossKey)
 			local useKey = left <= 0
 			local need = elemNeed(bossKey) * (useKey and 1.1 or 1)
@@ -2687,12 +2712,14 @@ local function elemPick(d)
 		end
 		modes.erText = string.format("Element Rush: best is %s vs %s (%s power, needs %s)%s", table.concat(names, ", "), boss and boss.name or closest.boss, shortNumber(closest.power), shortNumber(closest.need), keyText)
 	elseif freeLeft <= 0 then
-		modes.erText = "Element Rush: all bosses beaten 3x today" .. keyText
+		modes.erText = (wanted and "Element Rush: your picked bosses are beaten 3x today" or "Element Rush: all bosses beaten 3x today") .. keyText
 	else
 		modes.erText = "Element Rush: no heroes of the right element"
 	end
 	return best
 end
+
+STATE.elemPick = elemPick
 
 local function tryElemRush(d)
 	if STATE.autoElemRush ~= true or not ElemRush or not Elements or os.clock() < modes.erPauseUntil then
@@ -7115,6 +7142,57 @@ local function installHub()
 
 		local elemBox = section(battleTab, "Element Rush", "droplets")
 		toggle(elemBox, "Auto Element Rush", "autoElemRush", "Fights each element boss with your best heroes of that element, then puts your team back")
+		if ElemRush and type(ElemRush.List) == "table" and type(elemBox) == "table" and type(elemBox.Dropdown) == "function" then
+			local labels, keyOf, picked = {}, {}, {}
+			local wanted = STATE.elemWanted() or {}
+			for _, bossKey in ipairs(ElemRush.List) do
+				local label = STATE.elemLabel(bossKey)
+				labels[#labels + 1] = label
+				keyOf[label] = bossKey
+				if wanted[bossKey] then
+					picked[#picked + 1] = label
+				end
+			end
+			elevate()
+			local ok, element = pcall(function()
+				return elemBox:Dropdown({
+					Title = "Bosses To Fight",
+					Desc = "Only fights the ones you pick, and only spends keys on them. Pick none to fight all 5",
+					Values = labels,
+					Value = picked,
+					Multi = true,
+					AllowNone = true,
+					Callback = function(list)
+						local chosen, keys = {}, {}
+						for _, value in ipairs(type(list) == "table" and list or {}) do
+							local label = type(value) == "table" and (value.Title or value.Name) or value
+							if keyOf[label] then
+								chosen[keyOf[label]] = true
+							end
+						end
+						for _, bossKey in ipairs(ElemRush.List) do
+							if chosen[bossKey] then
+								keys[#keys + 1] = bossKey
+							end
+						end
+						local text = table.concat(keys, ",")
+						if text == STATE.elemBosses then
+							return
+						end
+						elevate()
+						STATE.elemBosses = text
+						-- Look again right away, not in 2 minutes.
+						modes.erPauseUntil = 0
+						saveConfig()
+					end,
+				})
+			end)
+			if ok then
+				STATE.elemDropdown = element
+			else
+				warn("[Zinoos hub] Bosses To Fight failed: " .. tostring(element))
+			end
+		end
 		toggle(elemBox, "Use Elemental Keys", "elemUseKeys", "One more fight after the 3 daily wins, only when your team is well ahead")
 
 		local bossBox = section(battleTab, "Bosses", "crown")
@@ -9055,7 +9133,7 @@ do
 		return px.text ~= "" and px.text or "Christmas quests: checking..."
 	end
 end
-STATE.version = "1.25.2"
+STATE.version = "1.26.0"
 
 if running() then
 	elevate()
