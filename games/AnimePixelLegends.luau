@@ -2062,6 +2062,19 @@ local function stepClaims(force)
 	if (tonumber(d.wbBags) or 0) > 0 then
 		got += claimReply(invoke("WorldBoss", "openbag"), "a World Boss bag")
 	end
+	-- Free daily XP for the VIP track (VIP owners only, the game pays gems per rank).
+	local Track = gameModule(Shared, "CrownTrack")
+	if Track and type(Track.DailyAmount) == "function" and os.clock() >= (claims.vipAt or 0) then
+		local okDaily, amount = pcall(Track.DailyAmount, d.crownXP, d.passOwn, d.crownClaimDay, d.day)
+		if okDaily and (tonumber(amount) or 0) > 0 then
+			claims.vipAt = os.clock() + 600
+			local reply = invoke("ClaimDailyVipXP")
+			if reply and not (type(reply) == "table" and reply.ok == false) then
+				got += 1
+				noteActivity("Claimed " .. tostring(amount) .. " daily VIP XP")
+			end
+		end
+	end
 	return got
 end
 STATE.claimNow = function()
@@ -8520,6 +8533,24 @@ do
 		return okOn and on == true and okTickets and (tonumber(tickets) or 0) >= (tonumber(Season.TicketMax) or 5)
 	end
 
+	-- Free tickets plus the bonus tickets from the bag (3 a day). The game takes
+	-- a bonus ticket by itself once the free ones are gone.
+	function arena.ticketsNow(d, Season)
+		local save, now = type(d.ar) == "table" and d.ar or {}, workspace:GetServerTimeNow()
+		local okTickets, tickets = pcall(Season.Tickets, save, now)
+		if not okTickets or not tonumber(tickets) then
+			return nil
+		end
+		local bonus = tonumber(d.arenaTickets) or 0
+		if bonus > 0 and type(Season.BonusLeft) == "function" then
+			local okBonus, left = pcall(Season.BonusLeft, save, now)
+			bonus = okBonus and math.clamp(tonumber(left) or 0, 0, bonus) or 0
+		else
+			bonus = 0
+		end
+		return tonumber(tickets) + bonus
+	end
+
 	-- True when the player put Arena above both raids and story and has a ticket.
 	function arena.goesFirst(d, order)
 		local at = table.find(order, "Arena")
@@ -8531,8 +8562,7 @@ do
 			return false
 		end
 		local okOn, on = pcall(Season.IsOn)
-		local okTickets, tickets = pcall(Season.Tickets, type(d.ar) == "table" and d.ar or {}, workspace:GetServerTimeNow())
-		return okOn and on == true and okTickets and (tonumber(tickets) or 0) >= 1
+		return okOn and on == true and (arena.ticketsNow(d, Season) or 0) >= 1
 	end
 
 	function arena.stepSeason(d, Season)
@@ -8570,8 +8600,7 @@ do
 			arena.nextAt = os.clock() + 300
 			return
 		end
-		local okTickets, tickets = pcall(Season.Tickets, type(d.ar) == "table" and d.ar or {}, workspace:GetServerTimeNow())
-		tickets = okTickets and tonumber(tickets) or nil
+		local tickets = arena.ticketsNow(d, Season)
 		if tickets and tickets <= 0 then
 			arena.text = "Arena: no tickets left, one comes back every 2 hours"
 			arena.nextAt = os.clock() + 300
@@ -9158,7 +9187,7 @@ do
 		return px.text ~= "" and px.text or "Christmas quests: checking..."
 	end
 end
-STATE.version = "1.26.1"
+STATE.version = "1.26.2"
 
 if running() then
 	elevate()
