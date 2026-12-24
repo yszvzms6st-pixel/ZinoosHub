@@ -450,7 +450,8 @@ local function abuseText()
 end
 STATE.abuseText = abuseText
 
--- Blizzard: a storm every 30 minutes (5 minutes long); tosses in a storm can
+-- Blizzard: a 5 minute storm, every hour while Meteor Showers are on (every 30
+-- minutes before that); tosses in a storm can
 -- give Frozen pets (x2).
 local function blizzard()
 	if not Config or type(Config.blizzardStorm) ~= "function" then
@@ -745,10 +746,12 @@ local function tossOnce()
 end
 STATE.tossOnce = tossOnce
 
--- x2 Luck presents: while the egg flies the game pops up to 4 presents
--- (PlayerGui.TossPresents.Present1..4); each tap doubles the toss's luck up to
--- the game's cap. The hub taps each one a moment after it shows, through the
--- game's own tap handler, or the same "present" call if the executor can't.
+-- x2 Luck presents: while the egg flies the game pops up about 6 presents
+-- (PlayerGui.TossPresents.Present1..N); each tap doubles the toss's luck up to
+-- the game's cap. The game builds these frames ahead of time and reuses them, so
+-- only a visible frame named Present<number> is a present you can tap. The hub
+-- taps each one a moment after it shows, through the game's own tap handler
+-- (Button.InputBegan), or with the same "present" call if the executor can't.
 do
 	local rng = Random.new()
 	local tapped = setmetatable({}, { __mode = "k" })
@@ -760,22 +763,35 @@ do
 			end
 		end))
 	end
-	local function tap(frame, button)
-		if not running() or STATE.hitPresents ~= true or not frame.Parent then
+	local function tap(frame, button, name)
+		local function open()
+			return frame.Parent ~= nil and frame.Visible and frame.Name == name
+		end
+		if not running() or STATE.hitPresents ~= true or not open() then
 			return
 		end
-		local done = false
 		if typeof(getconnections) == "function" then
+			local middle = frame.AbsolutePosition + frame.AbsoluteSize / 2
+			local press = {
+				UserInputType = Enum.UserInputType.MouseButton1,
+				UserInputState = Enum.UserInputState.Begin,
+				Position = Vector3.new(middle.X, middle.Y, 0),
+			}
 			pcall(function()
+				for _, connection in ipairs(getconnections(button.InputBegan)) do
+					connection:Fire(press)
+				end
 				for _, connection in ipairs(getconnections(button.MouseButton1Down)) do
 					connection:Fire()
-					done = true
 				end
 			end)
 			elevate()
+			-- A tapped present hides itself within 0.1 s.
+			task.wait(0.15)
 		end
+		local done = not open()
 		if not done then
-			local index = tonumber(string.match(frame.Name, "%d+"))
+			local index = tonumber(string.match(name, "%d+"))
 			if tossId ~= nil and index then
 				done = act("present", tossId, index)
 			end
@@ -787,12 +803,16 @@ do
 	task.spawn(function()
 		local gui = LocalPlayer:WaitForChild("PlayerGui"):WaitForChild("TossPresents", 60)
 		while running() and gui do
-			if STATE.hitPresents == true and tossInProgress() then
-				for _, frame in ipairs(gui:GetChildren()) do
-					local button = frame:IsA("GuiObject") and frame:FindFirstChild("Button", true)
-					if button and button:IsA("GuiButton") and not tapped[button] then
-						tapped[button] = true
-						task.delay(rng:NextNumber(0.3, 0.7), tap, frame, button)
+			for _, frame in ipairs(gui:GetChildren()) do
+				if frame:IsA("GuiObject") and string.match(frame.Name, "^Present%d+$") then
+					if not frame.Visible then
+						tapped[frame] = nil
+					elseif STATE.hitPresents == true and tapped[frame] ~= frame.Name and tossInProgress() then
+						local button = frame:FindFirstChild("Button", true)
+						if button and button:IsA("GuiButton") then
+							tapped[frame] = frame.Name
+							task.delay(rng:NextNumber(0.3, 0.7), tap, frame, button, frame.Name)
+						end
 					end
 				end
 			end
@@ -1256,6 +1276,73 @@ claims.nextOffline = 0
 claims.FreeEgg = gameModule(Shared, "FreeEgg")
 claims.nextFreeEgg = 0
 claims.PresentsMore = gameModule(Shared, "PresentsMore")
+claims.Weekly = gameModule(Shared, "Weekly")
+claims.QuestWeek = gameModule(Shared, "QuestWeek")
+claims.Goals = gameModule(Shared, "Goals")
+
+-- Quests window, WEEK and GOALS tabs. Weekly quests give points for the 6 weekly
+-- gifts; goals are lifetime milestones with several steps each. All three are
+-- the "questWeek" call: cmd "week" (quest i), "gift" (gift i), "goal" (id, step n).
+function claims.stepQuestWindow()
+	local count = 0
+	local Week = claims.QuestWeek
+	local week = data() and data().QuestWeek
+	if Week and type(week) == "table" and type(week.Ids) == "table" and type(Week.canClaim) == "function" then
+		for index = 1, tonumber(Week.COUNT) or #week.Ids do
+			local ok, can = pcall(Week.canClaim, week, index)
+			if ok and can then
+				act("questWeek", { cmd = "week", i = index, w = week.W })
+				count += 1
+				noteActivity("Weekly quest done: " .. tostring(week.Ids[index]))
+				task.wait(0.6)
+			end
+		end
+		week = data() and data().QuestWeek or week
+		for index = 1, type(Week.Gifts) == "table" and #Week.Gifts or 0 do
+			local ok, can = pcall(Week.canTake, week, index)
+			if ok and can then
+				act("questWeek", { cmd = "gift", i = index, w = week.W })
+				count += 1
+				noteActivity("Claimed weekly gift " .. index)
+				task.wait(0.6)
+			end
+		end
+		-- Gifts from a past week that were never picked up.
+		if type(week.Late) == "table" and #week.Late > 0 then
+			act("questWeek", { cmd = "late" })
+			count += 1
+			noteActivity("Claimed last week's gifts")
+			task.wait(0.6)
+		end
+	end
+	local Goals = claims.Goals
+	if Goals and type(Goals.Rows) == "table" and type(Goals.look) == "function" then
+		local claimed = 0
+		for _, row in ipairs(Goals.Rows) do
+			while claimed < 40 and running() do
+				local ok, look = pcall(Goals.look, data(), row)
+				if not (ok and type(look) == "table" and look.done and look.i) then
+					break
+				end
+				act("questWeek", { cmd = "goal", id = row.id, n = look.i })
+				-- Wait for the server before asking for the next step of the same goal.
+				if not waitFor(function()
+					local okNow, now = pcall(Goals.look, data(), row)
+					return okNow and type(now) == "table" and now.i ~= look.i
+				end, 3) then
+					break
+				end
+				claimed += 1
+			end
+		end
+		if claimed > 0 then
+			count += claimed
+			noteActivity("Claimed " .. claimed .. " goal reward" .. (claimed == 1 and "" or "s"))
+		end
+	end
+	elevate()
+	return count
+end
 
 -- Pen eggs: a Slots child with State "egg" hatches once its ReadyAt has passed.
 local function stepHatch(force)
@@ -1391,6 +1478,21 @@ function claims.allCodes()
 			table.insert(list, newest)
 		end
 	end
+	-- Other codes the game gives out: the update code (METEOR), the codes on its
+	-- "new codes" sign, and a code shown live during a show.
+	local function add(code)
+		if type(code) == "string" and string.match(code, "^[%w_]+$") and #code <= 40 and not table.find(list, code) then
+			table.insert(list, code)
+		end
+	end
+	if claims.Weekly and type(claims.Weekly.updateCode) == "function" then
+		local ok, code = pcall(claims.Weekly.updateCode)
+		add(ok and code or nil)
+	end
+	for code in string.gmatch(tostring(attr("NewCodes") or ""), "[^,%s]+") do
+		add(code)
+	end
+	add(workspace:GetAttribute("LiveCode"))
 	return list
 end
 
@@ -1444,6 +1546,7 @@ local function stepClaims(force)
 			end
 		end
 	end
+	count += claims.stepQuestWindow()
 	if Config and (force or os.clock() >= claims.nextIndex) then
 		claims.nextIndex = os.clock() + 60
 		-- Config.indexWaiting = the number on the game's Index button (pets and
@@ -3394,7 +3497,7 @@ local function installHub()
 		abuseInfo = info(abuseBox, "Live", "Checking...")
 
 		local stormBox = section(abuseTab, "Blizzard", "snowflake")
-		toggle(stormBox, "Toss During Blizzards", "blizzardToss", "A Blizzard comes every 30 minutes for 5 minutes and can freeze your pets (x2). The hub tosses the whole storm")
+		toggle(stormBox, "Toss During Blizzards", "blizzardToss", "A Blizzard comes every hour for 5 minutes and can freeze your pets (x2). The hub tosses the whole storm")
 		blizzardInfo = info(stormBox, "Storm", "Checking...")
 
 		local meteorBox = section(abuseTab, "Meteor Shower", "flame")
@@ -3422,9 +3525,9 @@ local function installHub()
 
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
-		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily quests, Pet Index, Xmas Booth, Prize Track goals and Bonus Track, the free Stardust Egg, free Forever rewards, playtime gifts and offline cash")
+		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily and weekly quests, weekly gifts, goals, Pet Index, Xmas Booth, Prize Track goals and Bonus Track, the free Stardust Egg, free Forever rewards, playtime gifts and offline cash")
 		toggle(claimBox, "Auto Hatch Eggs", "autoHatch", "Hatches eggs in your pen as soon as they are ready, and the eggs in your Eggs tab (Rainbow, Frost, ??? eggs and more)")
-		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Tries every known code once, and new like codes (like 40KLIKES) as soon as they come out")
+		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Tries every known code once, and new codes (like METEOR or 100KLIKES) as soon as they come out")
 		button(claimBox, "Redeem Codes Again", "Sends every known code again", "ticket", function()
 			task.spawn(function()
 				local count = STATE.redeemCodes(true)
@@ -3834,7 +3937,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.1"
+STATE.version = "1.6.2"
 
 if running() then
 	elevate()
