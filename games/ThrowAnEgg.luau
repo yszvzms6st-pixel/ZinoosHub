@@ -1545,6 +1545,33 @@ local function stepClaims(force)
 				task.wait(0.5)
 			end
 		end
+		-- "Hatch a <pet>" quests ("index:<egg>:<kind>") need one exact pet, often from
+		-- a zone you already throw past. The game lets you swap one quest a day for
+		-- free, so once every other quest is claimed the hub swaps it for a simple one.
+		if type(quest.Claimed) == "table" and type(Quests.canReroll) == "function" and os.clock() >= (claims.nextSwap or 0) then
+			local stuck, left = nil, 0
+			for index = 1, #quest.Ids do
+				if quest.Claimed[index] ~= true then
+					left += 1
+					stuck = index
+				end
+			end
+			local id = stuck and quest.Ids[stuck]
+			if left == 1 and type(id) == "string" and string.match(id, "^index:") then
+				local ok, can = pcall(Quests.canReroll, quest, stuck)
+				if ok and can then
+					claims.nextSwap = os.clock() + 300
+					act("dailyQuest", { cmd = "reroll", i = stuck, on = quest.On, id = id })
+					if waitFor(function()
+						local now = data() and data().DailyQuest
+						return type(now) == "table" and type(now.Ids) == "table" and now.Ids[stuck] ~= id
+					end, 4) then
+						count += 1
+						noteActivity("Swapped a daily quest you couldn't finish")
+					end
+				end
+			end
+		end
 	end
 	count += claims.stepQuestWindow()
 	if Config and (force or os.clock() >= claims.nextIndex) then
@@ -3525,7 +3552,7 @@ local function installHub()
 
 	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
-		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily and weekly quests, weekly gifts, goals, Pet Index, Xmas Booth, Prize Track goals and Bonus Track, the free Stardust Egg, free Forever rewards, playtime gifts and offline cash")
+		toggle(claimBox, "Auto Claim", "autoClaim", "Daily reward, Advent Calendar door, finished daily and weekly quests (swaps a stuck \"Hatch a pet\" quest for free), weekly gifts, goals, Pet Index, Xmas Booth, Prize Track goals and Bonus Track, the free Stardust Egg, free Forever rewards, playtime gifts and offline cash")
 		toggle(claimBox, "Auto Hatch Eggs", "autoHatch", "Hatches eggs in your pen as soon as they are ready, and the eggs in your Eggs tab (Rainbow, Frost, ??? eggs and more)")
 		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Tries every known code once, and new codes (like METEOR or 100KLIKES) as soon as they come out")
 		button(claimBox, "Redeem Codes Again", "Sends every known code again", "ticket", function()
@@ -3937,7 +3964,7 @@ if not freshHadMark then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.2"
+STATE.version = "1.6.3"
 
 if running() then
 	elevate()
