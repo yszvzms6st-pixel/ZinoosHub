@@ -13415,8 +13415,8 @@ do
 				return true
 			end
 			-- Fit them as soon as the avionics ring is built: it's your job, not
-			-- the engineers', so it doesn't have to wait for the other sections.
-			local okFit, canFit = pcall(R.CanFit, v, ctx)
+			-- the engineers', so it doesn't have to wait for the other sections. (CanFit takes the time, not ctx: with ctx it says "Moving" for good.)
+			local okFit, canFit = pcall(R.CanFit, v, now)
 			if lot and range and okFit and canFit and #(v.Computers or {}) < rated and ready > 0 and (rocket.fitAgain or 0) < os.clock() then
 				local ok, why = buildFlightComputer(lot, range)
 				if not ok then
@@ -14432,7 +14432,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.7.1"
+STATE.version = "1.7.2"
 
 if running() then
 	elevate()
