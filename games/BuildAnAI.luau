@@ -56,6 +56,9 @@ local STATE = {
 	autoBuild = true,
 	autoMove = true,
 	autoDecor = false,
+	autoWorkshop = false,
+	autoStocking = false,
+	autoSantaShop = false,
 	lightStyle = "Rainbow LED strips",
 	fastMoves = true,
 	noclipWork = true,
@@ -128,6 +131,9 @@ local FLAG_KEYS = {
 	AutoBuild = "autoBuild",
 	AutoMove = "autoMove",
 	AutoDecor = "autoDecor",
+	AutoWorkshop = "autoWorkshop",
+	AutoStocking = "autoStocking",
+	AutoSantaShop = "autoSantaShop",
 	FastMoves = "fastMoves",
 	NoclipWork = "noclipWork",
 	AntiAfk = "antiAfk",
@@ -11393,6 +11399,7 @@ local function installHub()
 
 	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
 	local aiTab = Window:Tab({ Title = "AI", Icon = "cpu" })
+	local eventTab = Window:Tab({ Title = "Events", Icon = "snowflake" })
 	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
 	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
 	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
@@ -11465,6 +11472,8 @@ local function installHub()
 	local rigInfo
 	local rocketInfo
 	local seasonInfo
+	local workshopInfo
+	local santaInfo
 	do
 		local rigBox = section(aiTab, "PC Upgrades", "cpu")
 		toggle(rigBox, "Auto Upgrade Rig", "autoRig", "Buys the biggest compute jump your cash allows: a better graphics card plus the RAM and power supply it needs. Walks over, opens the boxes, swaps the parts in, sells the old ones back for half, switches your PC on and recycles the boxes. Parts you already own are used first. Only if the room can stay cool and the breaker can take it. Never during the last 10% of a run")
@@ -11504,13 +11513,24 @@ local function installHub()
 	end
 
 	do
+		local workshopBox = section(eventTab, "Santa's Workshop", "factory")
+		toggle(workshopBox, "Auto Santa's Workshop", "autoWorkshop", "Plays the whole workshop for you: orders machines, levels them, hires elves, answers every lost letter right, opens the stockings and rings the 4 bells for the exclusive prizes. It pops in for a few minutes when there's something to buy, then goes straight back to your base. Ends January 7")
+		workshopInfo = info(workshopBox, "Workshop", "Loading...")
+
+		local santaBox = section(eventTab, "Santa's Shop", "gift")
+		toggle(santaBox, "Auto Free Stocking", "autoStocking", "Grabs Santa's free cash stocking every time he visits (every 10 minutes, worth 1 minute of your income), then goes back to where you were. Ends January 1")
+		toggle(santaBox, "Buy Santa's Exclusives", "autoSantaShop", "Buys one of each numbered Santa part to keep, only when it costs less than 5% of your cash. They sell for $0")
+		santaInfo = info(santaBox, "Santa", "Loading...")
+
+		local seasonBox = section(eventTab, "Frost Season", "snowflake")
+		toggle(seasonBox, "Auto Season", "autoSeason", "Claims every season reward the moment it opens. Does the shop missions (order parts, order GPUs, open boxes, sell parts, recycle boxes) with the cheapest part going and sells it straight back, swaps a mission the hub can't do for a new one once a day, and turns spare Frostbytes into cash (500 for 5 minutes of your income)")
+		seasonInfo = info(seasonBox, "Season", "Loading...")
+	end
+
+	do
 		local claimBox = section(rewardTab, "Free Rewards", "gift")
 		toggle(claimBox, "Auto Daily Crate", "autoDaily", "Opens the free daily crate in the shop every day")
 		toggle(claimBox, "Auto Redeem Codes", "autoCodes", "Redeems every working code from the game's own list (cash boosts, training boosts, GPU crates), new ones too. Training boosts wait for a run so they aren't wasted")
-
-		local seasonBox = section(rewardTab, "Frost Season", "snowflake")
-		toggle(seasonBox, "Auto Season", "autoSeason", "Claims every season reward the moment it opens. Does the shop missions (order parts, order GPUs, open boxes, sell parts, recycle boxes) with the cheapest part going and sells it straight back, swaps a mission the hub can't do for a new one once a day, and turns spare Frostbytes into cash (500 for 5 minutes of your income)")
-		seasonInfo = info(seasonBox, "Season", "Loading...")
 
 		local codeBox = section(rewardTab, "Codes", "ticket")
 		local typedCode = ""
@@ -11906,6 +11926,11 @@ local function installHub()
 		if rocketInfo then
 			local okRocket, rocketText = pcall(STATE.rocket.summary)
 			setInfo(rocketInfo, okRocket and rocketText or tostring(rocketText))
+		end
+		if workshopInfo then
+			local okSanta, santaText = pcall(STATE.santa.summary)
+			setInfo(workshopInfo, okSanta and santaText or tostring(santaText))
+			setInfo(santaInfo, STATE.santa.shopText ~= "" and STATE.santa.shopText or "Turn a switch on to start")
 		end
 		if seasonInfo then
 			local frost = d and type(d.Season) == "table" and type(d.Season.Frost) == "table" and d.Season.Frost or nil
@@ -13614,7 +13639,507 @@ do
 	end
 end
 
--- Season and rocket: both walk about, so they take turns with the builders.
+-- Santa's Workshop and Santa's shop (Christmas event) ----------------------------
+-- The workshop is a little idle game at the North Pole: machines match gifts and
+-- pay Cheer, which buys more machines, levels and elves. Ringing its four bells
+-- sends exclusive prizes to your real base. It keeps going for hours while you're
+-- away, so the hub pops in, spends the Cheer, reads the letters and comes back.
+STATE.santa = { workshopAt = 0, shopAt = 0, visits = 0, rings = 0, letters = 0, socks = 0, stockings = 0, text = "", shopText = "", skipped = {} }
+do
+	local santa = STATE.santa
+	local mods
+	local function load()
+		if mods ~= nil then
+			return mods or nil
+		end
+		local core, bal = ReplicatedStorage.Shared.Core, ReplicatedStorage.Balancing.Core
+		if not (core:FindFirstChild("Workshop") and bal:FindFirstChild("Workshop") and bal:FindFirstChild("WorkshopWorld")) then
+			mods = false
+			return nil
+		end
+		local ok, client = pcall(function()
+			return LocalPlayer.PlayerScripts.Client.Init.World.WorkshopController
+		end)
+		local m = {
+			Rules = STATE.load(core.Workshop),
+			Data = STATE.load(bal.Workshop),
+			World = STATE.load(bal.WorkshopWorld),
+			Client = ok and client and STATE.load(client, true) or nil,
+		}
+		if m.Rules and m.Data and m.World and m.Client and type(m.Client.Enter) == "function" and type(m.Rules.View) == "function" then
+			mods = m
+			return m
+		end
+		return nil
+	end
+	local function look(m)
+		local d = data()
+		local saved = d and type(d.Workshop) == "table" and d.Workshop[m.Data.Id] or nil
+		local ok, view = pcall(function()
+			return m.Rules.View(m.Rules.Read(saved), {
+				Now = m.Client.Now(),
+				On = m.Client.IsOn(),
+				UserId = LocalPlayer.UserId,
+				Building = LocalPlayer:GetAttribute("WorkshopBuilding") or "Garage",
+				Open = LocalPlayer:GetAttribute("WorkshopOpen") == true,
+				Holding = false,
+			})
+		end)
+		elevate()
+		return ok and type(view) == "table" and view or nil
+	end
+	-- What to spend on next: the thing that pays for itself soonest, counting
+	-- the wait until you can afford it.
+	local function best(m, v)
+		local R = m.Rules
+		local rate = math.max(v.Rate, 1)
+		local pick
+		local function offer(kind, total, gain, extra)
+			if gain <= 0 or total <= 0 or total == math.huge then
+				return
+			end
+			local score = math.max(0, total - v.Cheer) / rate + total / gain
+			if not pick or score < pick.score then
+				pick = extra
+				pick.kind, pick.total, pick.gain, pick.score = kind, total, gain, score
+			end
+		end
+		for h, hall in ipairs(v.Halls) do
+			if hall.Open then
+				if hall.Lit and v.Crate == 0 and hall.Order.Cost then
+					-- A new machine is cheap to take to level 10, where it doubles.
+					offer("Order", math.max(hall.Order.Cost, 1) + R.MarkCost(h, 1), R.MachineRate(h, 10) * hall.Mult, { hall = h, cost = hall.Order.Cost, can = hall.Order.Can, name = hall.Machine })
+				end
+				for _, bay in ipairs(hall.Bays) do
+					if bay.Level > 0 and bay.Next then
+						offer("Level", bay.ToMark, (R.MachineRate(h, bay.Next) - bay.Rate) * hall.Mult, { bay = bay.Bay, level = bay.Level, cost = bay.Up.Can and 0 or R.LevelCost(h, bay.Level), can = bay.Up.Can, name = hall.Machine })
+					end
+				end
+			end
+		end
+		local minutes, refill = v.Desk.Minutes, v.Desk.Refill / 60
+		for index, item in ipairs(v.Board) do
+			if item.State == "Buy" or item.State == "Short" then
+				local def = m.Data.Board[index]
+				local gain = 0
+				if def.Runner and v.Halls[def.Runner] then
+					gain = v.Halls[def.Runner].Rate
+				elseif def.Refill then
+					gain = rate * (minutes / (def.Refill / 60) - minutes / refill)
+				elseif def.Minutes then
+					gain = rate * (def.Minutes - minutes) / refill
+				elseif def.Awake then
+					-- Longer awake only helps while you're not playing.
+					gain = rate * 0.1
+				end
+				offer("Hire", item.Price, gain, { id = item.Id, cost = item.Price, can = item.State == "Buy", name = item.Name })
+			end
+		end
+		return pick
+	end
+	-- Stands you next to something in the workshop (the game checks 24 studs).
+	local function stand(m, x, z)
+		local root, humanoid, character = rootPart()
+		local frame = m.Client.Frame()
+		if not root or not character or typeof(frame) ~= "CFrame" then
+			return false
+		end
+		local spawn = m.World.Spawn.At
+		santa.lift = santa.lift or math.clamp(root.Position.Y - frame.Y - spawn[2], 2.5, 8)
+		local spot = (frame * CFrame.new(x, spawn[2] + santa.lift, z)).Position
+		if (root.Position - spot).Magnitude > 3 then
+			character:PivotTo(CFrame.new(spot) * (root.CFrame - root.CFrame.Position))
+			root.AssemblyLinearVelocity = Vector3.zero
+			humanoid:MoveTo(spot)
+			task.wait(0.5)
+		end
+		return true
+	end
+	local function ask(m, action, ...)
+		local ok, reply, why = m.Client.Ask(action, ...)
+		elevate()
+		if not ok and reply == "Far" then
+			task.wait(0.8)
+			ok, reply, why = m.Client.Ask(action, ...)
+			elevate()
+		end
+		task.wait(0.3)
+		return ok == true, reply, why
+	end
+	local function toBay(m, bay)
+		local place = m.World.Bays[bay]
+		return place and stand(m, place.At[1] + place.Front[1] * 8, place.At[3])
+	end
+	-- One thing inside. Returns true when it did something, or the seconds until
+	-- the next thing can be afforded.
+	local function act(m, v)
+		local World = m.World
+		if v.Phase == "Live" and v.Crate ~= 0 then
+			toBay(m, v.Crate)
+			if ask(m, "Set", v.Crate) then
+				santa.text = "Set down a " .. v.Halls[v.CrateHall].Machine
+				return true
+			end
+			return nil
+		end
+		if v.Goal.Ready then
+			local bell = World.Bells[v.Goal.K]
+			stand(m, 0, bell[3] - 5)
+			if ask(m, "Ring", v.Goal.K) then
+				santa.rings += 1
+				santa.text = string.format("Rang the %s bell: the prizes are on the way to your base", v.Goal.Name)
+				noteActivity(santa.text)
+				notify("Santa's Workshop", santa.text)
+				return true
+			end
+		end
+		if v.Phase == "Live" and v.Desk.Open and v.Desk.N > 0 then
+			stand(m, World.Targets.Desk.At[1] + 9, World.Targets.Desk.At[3])
+			-- The right gift is always the first on the letter's own list.
+			local _, tags = m.Rules.Deck(LocalPlayer.UserId, v.Desk.Done)
+			local at = type(tags) == "table" and table.find(tags, 1)
+			if at and ask(m, "Answer", v.Desk.Done, at) then
+				santa.letters += 1
+				santa.text = "Read a lost letter"
+				return true
+			end
+		end
+		if v.SockReady then
+			stand(m, 4, World.Targets.Sock.At[3] - 5)
+			if ask(m, "Sock", v.SockReady) then
+				santa.socks += 1
+				santa.text = string.format("Opened stocking %d of %d", v.SockReady, #v.Socks)
+				noteActivity(santa.text)
+				return true
+			end
+		end
+		if v.Phase ~= "Live" then
+			return nil
+		end
+		local pick = best(m, v)
+		if not pick then
+			return nil
+		end
+		if not pick.can or v.Cheer < pick.cost then
+			return math.max(0, pick.cost - v.Cheer) / math.max(v.Rate, 1) * 60
+		end
+		local ok = false
+		if pick.kind == "Level" then
+			toBay(m, pick.bay)
+			ok = ask(m, "Level", pick.bay, pick.level)
+			santa.text = "Levelled up a " .. pick.name
+		elseif pick.kind == "Order" then
+			local post = World.Posts[pick.hall]
+			stand(m, post[1] - 4, post[3] + 5)
+			ok = ask(m, "Order", pick.hall)
+			santa.text = "Ordered a " .. pick.name
+		else
+			stand(m, World.Targets.Board.At[1] + 3, World.Targets.Board.At[3] - 5)
+			ok = ask(m, "Hire", pick.id)
+			santa.text = "Hired " .. pick.name
+			if ok then
+				noteActivity("Workshop: hired " .. pick.name)
+			end
+		end
+		return ok and true or nil
+	end
+	local function waitState(m, want, limit)
+		local started = os.clock()
+		while m.Client.State() ~= want and os.clock() - started < limit do
+			task.wait(0.2)
+		end
+		elevate()
+		return m.Client.State() == want
+	end
+	local function leave(m)
+		for _ = 1, 3 do
+			if m.Client.State() == "Out" then
+				return true
+			end
+			waitState(m, "In", 8)
+			pcall(m.Client.Leave)
+			if waitState(m, "Out", 20) then
+				task.wait(0.5)
+				return true
+			end
+		end
+		return false
+	end
+	-- Is a trip worth it right now?
+	local function worth(m, v)
+		if v.Goal.Ready or v.SockReady then
+			return true
+		end
+		if v.Phase ~= "Live" then
+			return false
+		end
+		if v.Fresh or v.Crate ~= 0 or v.Awake.Asleep or (v.Desk.Open and v.Desk.N >= v.Desk.Hold) then
+			return true
+		end
+		local pick = best(m, v)
+		return pick ~= nil and v.Cheer >= pick.total
+	end
+	-- The card after a bell stays up until it's clicked, and the game won't let
+	-- you into the workshop while it's there. You get 6 seconds to read it.
+	local function closeNote()
+		local gui = LocalPlayer:FindFirstChild("PlayerGui")
+		local note = gui and gui:FindFirstChild("WorkshopNote")
+		local go = note and note:FindFirstChild("Go", true)
+		local shown = go ~= nil and go:IsA("GuiButton")
+		local at = go
+		while shown and at and at ~= gui do
+			if (at:IsA("GuiObject") and not at.Visible) or (at:IsA("ScreenGui") and not at.Enabled) then
+				shown = false
+			end
+			at = at.Parent
+		end
+		if not shown then
+			santa.noteSince = nil
+			return false
+		end
+		santa.noteSince = santa.noteSince or os.clock()
+		if os.clock() - santa.noteSince > 6 and typeof(getconnections) == "function" then
+			santa.noteSince = nil
+			for _, connection in ipairs(getconnections(go.Activated)) do
+				pcall(connection.Fire, connection)
+			end
+			elevate()
+		end
+		return true
+	end
+	function santa.workshopStep()
+		if STATE.autoWorkshop ~= true then
+			return
+		end
+		local okNote, noteUp = pcall(closeNote)
+		if (okNote and noteUp) or os.clock() < santa.workshopAt then
+			return
+		end
+		santa.workshopAt = os.clock() + 20
+		local m = load()
+		if not m then
+			santa.text = "The workshop isn't in this server"
+			santa.workshopAt = os.clock() + 120
+			return
+		end
+		if LocalPlayer:GetAttribute("WorkshopOpen") ~= true or m.Client.IsOn() ~= true then
+			santa.text = "Opens after your first AI model"
+			return
+		end
+		local v = look(m)
+		if not v or (v.Phase ~= "Live" and v.Phase ~= "Claim") then
+			santa.text = "The workshop is closed"
+			santa.workshopAt = os.clock() + 300
+			return
+		end
+		local inside = m.Client.State() == "In"
+		if rig.busy or build.busy or not rootPart() or (not inside and not worth(m, v)) then
+			return
+		end
+		rig.busy, build.busy = true, true
+		local got = inside
+		local ok, err = pcall(function()
+			if not inside then
+				local lot = myLot()
+				if lot then
+					pcall(emptyHands, lot)
+				end
+				m.Client.Enter("Door")
+				if not waitState(m, "In", 20) then
+					santa.text = "Couldn't get into the workshop, trying again soon"
+					return
+				end
+				got = true
+				santa.visits += 1
+			end
+			-- The first hall starts from nothing, so it's worth staying a bit.
+			local limit = v.Goal.K <= 1 and 240 or 100
+			local started, misses = os.clock(), 0
+			while running() and STATE.autoWorkshop == true and os.clock() - started < limit and m.Client.State() == "In" do
+				local now = look(m)
+				local did = now and act(m, now)
+				if did == true then
+					misses = 0
+				elseif type(did) == "number" then
+					if did > 20 then
+						break
+					end
+					task.wait(math.clamp(did, 0.5, 5))
+				else
+					misses += 1
+					if misses >= 3 then
+						break
+					end
+					task.wait(1)
+				end
+			end
+		end)
+		pcall(leave, m)
+		rig.busy, build.busy = false, false
+		v = look(m) or v
+		santa.workshopAt = os.clock() + (not got and 60 or v.Goal.K <= 1 and 150 or 420)
+		if not ok then
+			error(err, 0)
+		end
+	end
+
+	-- Santa's shop: he stops by for 5 minutes out of every 10.
+	function santa.shopStep()
+		if (STATE.autoStocking ~= true and STATE.autoSantaShop ~= true) or os.clock() < santa.shopAt then
+			return
+		end
+		santa.shopAt = os.clock() + 15
+		local rules = ReplicatedStorage.Shared.Core:FindFirstChild("Santa")
+		local spots = ReplicatedStorage.Shared:FindFirstChild("SantaSpots")
+		rules, spots = rules and STATE.load(rules), spots and STATE.load(spots)
+		local d = data()
+		if not rules or not spots or not d or type(rules.Visit) ~= "function" then
+			santa.shopText = "Santa isn't in this server"
+			santa.shopAt = os.clock() + 300
+			return
+		end
+		local now = Workspace:GetServerTimeNow()
+		local phase, visit = rules.Phase(now, true), rules.Visit(now)
+		if phase == "After" or phase == "Before" or not visit then
+			santa.shopText = "Santa has gone home"
+			santa.shopAt = os.clock() + 300
+			return
+		end
+		if LocalPlayer:GetAttribute("SantaReady") ~= true then
+			santa.shopText = "Opens after your first AI model"
+			return
+		end
+		local _, leaves, nextAt = rules.Times(visit)
+		if phase ~= "Here" or leaves - now < 15 then
+			santa.shopText = string.format("Santa is back in %d min", math.ceil(math.max(0, nextAt - now) / 60))
+			return
+		end
+		local building = LocalPlayer:GetAttribute("SantaBuilding") or "Garage"
+		local saved = type(d.Santa) == "table" and d.Santa or {}
+		local got = saved.Visit == visit and type(saved.Got) == "table" and saved.Got or {}
+		local wantGift = STATE.autoStocking == true and (tonumber(got.Stocking) or 0) < 1
+		local cash = tonumber(d.Economy and d.Economy.Cash) or 0
+		local income = tonumber(LocalPlayer:GetAttribute("IncomePerMin")) or 0
+		local wantPart = false
+		if STATE.autoSantaShop == true then
+			for _, slot in ipairs(rules.Stock(visit, building)) do
+				-- One of each to keep, and only when it's small change to you.
+				if slot.Exclusive == true and (tonumber(type(saved.Life) == "table" and saved.Life[slot.Key]) or 0) < 1 and (slot.Minutes or 0) * income * 20 <= cash then
+					wantPart = true
+				end
+			end
+		end
+		if (santa.skipped[visit] or 0) >= 3 or not (wantGift or wantPart) then
+			santa.shopText = string.format("Done for this visit. Santa is back in %d min", math.ceil((nextAt - now) / 60))
+			return
+		end
+		if rig.busy or build.busy or not rootPart() then
+			return
+		end
+		local at = spots.At(rules.SiteOf(building))
+		local root, humanoid, character = rootPart()
+		if typeof(at) ~= "Vector3" then
+			santa.shopText = "Can't see Santa from here"
+			santa.skipped[visit] = (santa.skipped[visit] or 0) + 1
+			return
+		end
+		rig.busy, build.busy = true, true
+		local back = root.CFrame
+		local ok, err = pcall(function()
+			local lot = myLot()
+			if lot then
+				pcall(emptyHands, lot)
+			end
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			params.FilterDescendantsInstances = { character }
+			params.RespectCanCollide = true
+			local spot
+			for turn = 0, 15 do
+				local angle = turn * math.pi / 8
+				local point = at + Vector3.new(math.cos(angle), 0, math.sin(angle)) * 10
+				local hit = Workspace:Raycast(point + Vector3.new(0, 10, 0), Vector3.new(0, -20, 0), params)
+				if hit and hit.Normal.Y > 0.7 and math.abs(hit.Position.Y - at.Y) < 4 then
+					spot = hit.Position + Vector3.new(0, humanoid.HipHeight + root.Size.Y / 2, 0)
+					break
+				end
+			end
+			spot = spot or at + Vector3.new(8, 4, 0)
+			character:PivotTo(CFrame.new(spot) * (root.CFrame - root.CFrame.Position))
+			root.AssemblyLinearVelocity = Vector3.zero
+			humanoid:MoveTo(spot)
+			task.wait(1.5)
+			local opened, shop = invoke("SantaIntent", "Open")
+			if opened ~= true or type(shop) ~= "table" or type(shop.Slots) ~= "table" then
+				santa.shopText = "Santa: " .. tostring(shop)
+				santa.skipped[visit] = (santa.skipped[visit] or 0) + 1
+				return
+			end
+			local failed = false
+			for _, slot in ipairs(shop.Slots) do
+				local gift = slot.Kind == "Gift" and wantGift
+				local part = slot.Exclusive == true and STATE.autoSantaShop == true and (tonumber(slot.Owned) or 0) < 1 and (tonumber(slot.Price) or math.huge) * 20 <= cash
+				if slot.Can and (gift or part) then
+					local took, code, why
+					for _ = 1, 4 do
+						took, code, why = invoke("SantaIntent", "Buy", shop.Visit, slot.Index, slot.Key, slot.Price)
+						if took == true or code ~= "Far" then
+							break
+						end
+						task.wait(1)
+					end
+					if took == true then
+						if gift then
+							santa.stockings += 1
+							santa.shopText = string.format("Took Santa's stocking: $%s", shortNumber(tonumber(slot.Amount) or 0))
+						else
+							santa.shopText = string.format("Bought %s from Santa ($%s)", tostring(slot.Name), shortNumber(tonumber(slot.Price) or 0))
+						end
+						noteActivity(santa.shopText)
+					else
+						failed = true
+						santa.shopText = "Santa: " .. tostring(why or code)
+					end
+					task.wait(0.4)
+				end
+			end
+			if failed then
+				santa.skipped[visit] = (santa.skipped[visit] or 0) + 1
+			end
+		end)
+		local rootNow, _, characterNow = rootPart()
+		if rootNow and characterNow then
+			characterNow:PivotTo(back)
+			rootNow.AssemblyLinearVelocity = Vector3.zero
+		end
+		task.wait(0.4)
+		rig.busy, build.busy = false, false
+		if not ok then
+			error(err, 0)
+		end
+	end
+	function santa.summary()
+		local rows = {}
+		local m = load()
+		local v = m and look(m)
+		if v and (v.Phase == "Live" or v.Phase == "Claim") then
+			if v.Done then
+				rows[1] = "All 4 bells rung. Merry Christmas!"
+			else
+				rows[1] = string.format("%s: %s of %s gifts for bell %d of 4", v.Goal.Name, shortNumber(v.Goal.Have), shortNumber(v.Goal.Need), v.Goal.K)
+			end
+			rows[2] = string.format("+%s gifts a minute · %s Cheer · closes in %d days", shortNumber(v.Rate), shortNumber(v.Cheer), math.floor(v.Left / 86400))
+		else
+			rows[1] = "The workshop is closed"
+		end
+		if santa.text ~= "" then
+			rows[#rows + 1] = santa.text
+		end
+		return table.concat(rows, "\n")
+	end
+end
+
+-- Season, rocket and Santa: they all walk about, so they take turns with the builders.
 task.spawn(function()
 	elevate()
 	task.wait(8)
@@ -13625,12 +14150,14 @@ task.spawn(function()
 			rig.busy, build.busy = false, false
 		end
 		elevate()
-		ok, err = pcall(STATE.rocket.step)
-		if not ok then
-			STATE.lastError = tostring(err)
-			rig.busy, build.busy = false, false
+		for _, step in ipairs({ STATE.rocket.step, STATE.santa.shopStep, STATE.santa.workshopStep }) do
+			ok, err = pcall(step)
+			if not ok then
+				STATE.lastError = tostring(err)
+				rig.busy, build.busy = false, false
+			end
+			elevate()
 		end
-		elevate()
 		task.wait(2)
 	end
 end)
@@ -13702,7 +14229,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.5.0"
+STATE.version = "1.6.0"
 
 if running() then
 	elevate()
@@ -13726,7 +14253,7 @@ task.spawn(function()
 			end
 			elevate()
 		end
-		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoContracts == true or STATE.autoSeason == true or STATE.autoRocket == true or STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true or STATE.autoDecor == true
+		local anyOn = STATE.autoTrain == true or STATE.autoFixGlitches == true or STATE.autoDaily == true or STATE.autoCodes == true or STATE.autoContracts == true or STATE.autoSeason == true or STATE.autoRocket == true or STATE.autoRig == true or STATE.autoBuild == true or STATE.autoMove == true or STATE.autoDecor == true or STATE.autoWorkshop == true or STATE.autoStocking == true or STATE.autoSantaShop == true
 		STATE.status = anyOn and "Running" or "Idle (turn features on)"
 		-- Never say "Running" while nothing can work.
 		if data() == nil then
