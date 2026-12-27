@@ -11490,7 +11490,7 @@ local function installHub()
 		rigInfo = info(rigBox, "Your PCs", "Loading...")
 
 		local rocketBox = section(aiTab, "Rocket Program", "rocket")
-		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at the normal pace (the fastest way to get a rocket into space, by the game's own maths), checks it by hand and fixes the serious defects. Each step runs as soon as the game allows it: engine test fire, three hand-built flight computers, roll out, static fire and launch. Buys the space station kit, has it loaded and never flies empty. After that it signs clients' launch letters, which pay $12B or more for every pallet, and flies their cargo. Builds the landing pad and practises landings so the booster comes back. Closes the test and flight result cards for you. Needs the rocket range built")
+		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at the normal pace (the fastest way to get a rocket into space, by the game's own maths), checks it by hand, has the riskiest sections inspected and fixes the serious defects. Each step runs as soon as the game allows it: engine and upper stage test fires, three hand-built flight computers, roll out, static fire and launch. Buys the space station kit, has it loaded and never flies empty. After that it signs clients' launch letters, which pay $12B or more for every pallet, and flies their cargo. Builds the landing pad and practises landings so the booster comes back. Closes the test and flight result cards for you. Needs the rocket range built")
 		rocketInfo = info(rocketBox, "Your rocket", "Loading...")
 
 		local lightBox = section(aiTab, "Lights", "lightbulb")
@@ -12203,15 +12203,19 @@ end
 --    7.9 h a rocket and 11.3 h on average to reach space counting failed
 --    flights; normal pace + 1 inspection + hand checks takes 5 h and 9 h.
 --    Rush is faster to build but fails so often that it's slower overall.
+--    Since flights carry cargo (1.7.1): cargo was lost on 35% of flights with no
+--    inspections, 23% with one pass on three sections and the upper
+--    stage's own test fire.
 --  * Testing and flying: engine test fire, three hand-built flight computers,
 --    roll out, static fire, launch, then repairs and bringing the booster back.
 STATE.rocket = { nextAt = 0, lastText = "", signed = 0, lots = 0, sentBack = 0, sections = 0, fixed = 0, fires = 0, launches = 0, computers = 0, looked = {}, checked = {}, inspected = {}, paced = {}, handTries = {}, cancelled = {}, waitText = "" }
 do
 	local rocket = STATE.rocket
 	local PACE = "Steady"
-	-- Engineer inspections: none. By the game's own risk maths they cost more
-	-- time than the flights they save (the free hand checks stay).
-	local INSPECTIONS = 0
+	-- Engineer inspections per section. A lost flight costs about $250B with the
+	-- cargo, so by the game's own risk maths one pass pays for itself on these
+	-- three. The engines and flight computers get test fires and backups instead.
+	local INSPECT = { UpperStage = 1, BoosterTanks = 1, PayloadBay = 1 }
 	local mods
 	local function load()
 		if mods then
@@ -13279,9 +13283,11 @@ do
 	local function stepBuild(m, s, d, range, cash, now)
 		local v, ctx = s.Vehicle, table.clone(s.Ctx)
 		local R = m.Rocket
-		-- 1. New reports from the engineers: read them (they say what a test found).
+		-- 1. New reports from the engineers: read them. The game marks an unread
+		-- one 0 and a read one with the time. Reading it makes that section 15%
+		-- safer on every rocket after.
 		for _, report in ipairs(v.Reports or {}) do
-			if type(report) == "table" and not report.Read and report.N then
+			if type(report) == "table" and (tonumber(report.Read) or 0) <= 0 and report.N then
 				if ask("RocketIntent", "Read", report.N) then
 					return true
 				end
@@ -13383,7 +13389,7 @@ do
 		for _, def in ipairs(m.Bal.Sections) do
 			local section = v.Sections[def.Id]
 			local key = serial .. def.Id .. tostring(section and section.Built or "")
-			if section and (tonumber(section.Done) or 0) > 0 and not queued(v, "Build", def.Id) and not queued(v, "Order", def.Id) and not queued(v, "Inspect", def.Id) and math.max(rocket.inspected[key] or 0, tonumber(section.Insp) or 0) < INSPECTIONS then
+			if section and (tonumber(section.Done) or 0) > 0 and not queued(v, "Build", def.Id) and not queued(v, "Order", def.Id) and not queued(v, "Inspect", def.Id) and math.max(rocket.inspected[key] or 0, tonumber(section.Insp) or 0) < (INSPECT[def.Id] or 0) then
 				local ok, reply = ask("RocketIntent", "Inspect", def.Id)
 				if ok then
 					rocket.inspected[key] = (rocket.inspected[key] or 0) + 1
@@ -13459,13 +13465,54 @@ do
 			end
 			return false
 		end
+		-- The upper stage gets its own test fire on the same stand. If it blows up
+		-- there you lose one section, not the whole flight with its cargo.
+		local upper = v.Sections.UpperStage
+		local function upperTest()
+			if not upper or (tonumber(upper.Done) or 0) <= 0 then
+				return false
+			end
+			local key = serial .. "UpperFire" .. tostring(upper.Built or "")
+			local due = not rocket.inspected[key] and not wasFired(upper, "UpperFire")
+			if upper.At == "Floor" and due and m.Bal.Tests.UpperFire and R.CanMove(v, "ToStand", ctx, "UpperStage") then
+				if ask("RocketIntent", "Move", "ToStand", "UpperStage") then
+					rocket.lastText = "Moving the upper stage to the test stand"
+					return true
+				end
+				-- Never hold the rocket up over a test the game won't take.
+				rocket.inspected[key] = true
+			elseif upper.At == "Stand" then
+				if due and R.CanFire(v, "UpperFire", ctx) then
+					local ok, why = fireTest(range, "UpperFire", "TestConsole")
+					if ok then
+						rocket.inspected[key] = true
+						rocket.fires += 1
+						rocket.lastText = "Upper stage test fire"
+						noteActivity(rocket.lastText)
+						return true
+					end
+					rocket.lastText = "Upper stage test: " .. tostring(why)
+					rocket.upperTries = (rocket.upperTries or 0) + 1
+					if rocket.upperTries >= 4 then
+						rocket.upperTries = 0
+						rocket.inspected[key] = true
+					end
+				elseif not due and R.CanMove(v, "ToFloor", ctx, "UpperStage") and ask("RocketIntent", "Move", "ToFloor", "UpperStage") then
+					rocket.lastText = "Bringing the upper stage back in"
+					return true
+				end
+			end
+			return false
+		end
 		local head = (v.Queue or {})[1]
 		if bay and (tonumber(bay.Done) or 0) > 0 and not (head and (head.Section == "EngineBay" or head.What == "EngineBay")) and engineTest() then
 			return true
 		end
-		-- Wait for builds, repairs and fixes of serious defects. Leftover
-		-- inspections and fixes of minor defects don't hold the rocket up: the
-		-- game says roll out as soon as every section is built.
+		if not (head and head.Section == "UpperStage") and upperTest() then
+			return true
+		end
+		-- Wait for builds, repairs, our own inspections and fixes of serious
+		-- defects. Other inspections and minor fixes don't hold the rocket up.
 		local serious = false
 		for _, issue in ipairs(v.Issues or {}) do
 			if type(issue) == "table" and issue.Sev ~= "Minor" and not issue.Fixed then
@@ -13474,7 +13521,7 @@ do
 		end
 		local blocking, optional = 0, {}
 		for _, item in ipairs(v.Queue or {}) do
-			if item.Kind == "Inspect" or (item.Kind == "Fix" and not serious) then
+			if (item.Kind == "Inspect" and not INSPECT[item.Section]) or (item.Kind == "Fix" and not serious) then
 				table.insert(optional, item)
 			else
 				blocking += 1
@@ -13484,8 +13531,12 @@ do
 			rocket.waitText = string.format("Engineers working: %d job%s on the board", #(v.Queue or {}), #(v.Queue or {}) == 1 and "" or "s")
 			return false
 		end
-		if engineTest() then
+		if engineTest() or upperTest() then
 			return true
+		end
+		if upper and upper.At == "Stand" then
+			rocket.waitText = "Upper stage is on the test stand"
+			return false
 		end
 		-- Take the leftover checks off the board before the rocket leaves.
 		for _, item in ipairs(optional) do
@@ -14381,7 +14432,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.7.0"
+STATE.version = "1.7.1"
 
 if running() then
 	elevate()
