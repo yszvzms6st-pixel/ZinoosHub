@@ -13149,7 +13149,7 @@ do
 		local R = m.Rocket
 		-- 1. New reports from the engineers: read them (they say what a test found).
 		for _, report in ipairs(v.Reports or {}) do
-			if type(report) == "table" and report.Read ~= true and report.N then
+			if type(report) == "table" and not report.Read and report.N then
 				if ask("RocketIntent", "Read", report.N) then
 					return true
 				end
@@ -13843,9 +13843,39 @@ do
 		end
 		return ok and true or nil
 	end
+	-- The workshop's cards (a bell's prizes, "While you were gone") stay up until
+	-- they're clicked, and the game won't let you in or out while one is there.
+	-- At your base you get 6 seconds to read it, on a visit 2.
+	local function closeNote(seconds)
+		local gui = LocalPlayer:FindFirstChild("PlayerGui")
+		local note = gui and gui:FindFirstChild("WorkshopNote")
+		local go = note and note:FindFirstChild("Go", true)
+		local shown = go ~= nil and go:IsA("GuiButton")
+		local at = go
+		while shown and at and at ~= gui do
+			if (at:IsA("GuiObject") and not at.Visible) or (at:IsA("ScreenGui") and not at.Enabled) then
+				shown = false
+			end
+			at = at.Parent
+		end
+		if not shown then
+			santa.noteSince = nil
+			return false
+		end
+		santa.noteSince = santa.noteSince or os.clock()
+		if os.clock() - santa.noteSince > (seconds or 6) and typeof(getconnections) == "function" then
+			santa.noteSince = nil
+			for _, connection in ipairs(getconnections(go.Activated)) do
+				pcall(connection.Fire, connection)
+			end
+			elevate()
+		end
+		return true
+	end
 	local function waitState(m, want, limit)
 		local started = os.clock()
 		while m.Client.State() ~= want and os.clock() - started < limit do
+			pcall(closeNote, 2)
 			task.wait(0.2)
 		end
 		elevate()
@@ -13857,8 +13887,16 @@ do
 				return true
 			end
 			waitState(m, "In", 8)
+			-- A card has to go first.
+			for _ = 1, 25 do
+				local okNote, noteUp = pcall(closeNote, 2)
+				if not (okNote and noteUp) then
+					break
+				end
+				task.wait(0.2)
+			end
 			pcall(m.Client.Leave)
-			if waitState(m, "Out", 20) then
+			if waitState(m, "Out", 12) then
 				task.wait(0.5)
 				return true
 			end
@@ -13878,34 +13916,6 @@ do
 		end
 		local pick = best(m, v)
 		return pick ~= nil and v.Cheer >= pick.total
-	end
-	-- The card after a bell stays up until it's clicked, and the game won't let
-	-- you into the workshop while it's there. You get 6 seconds to read it.
-	local function closeNote()
-		local gui = LocalPlayer:FindFirstChild("PlayerGui")
-		local note = gui and gui:FindFirstChild("WorkshopNote")
-		local go = note and note:FindFirstChild("Go", true)
-		local shown = go ~= nil and go:IsA("GuiButton")
-		local at = go
-		while shown and at and at ~= gui do
-			if (at:IsA("GuiObject") and not at.Visible) or (at:IsA("ScreenGui") and not at.Enabled) then
-				shown = false
-			end
-			at = at.Parent
-		end
-		if not shown then
-			santa.noteSince = nil
-			return false
-		end
-		santa.noteSince = santa.noteSince or os.clock()
-		if os.clock() - santa.noteSince > 6 and typeof(getconnections) == "function" then
-			santa.noteSince = nil
-			for _, connection in ipairs(getconnections(go.Activated)) do
-				pcall(connection.Fire, connection)
-			end
-			elevate()
-		end
-		return true
 	end
 	function santa.workshopStep()
 		if STATE.autoWorkshop ~= true then
@@ -13956,6 +13966,7 @@ do
 			local limit = v.Goal.K <= 1 and 240 or 100
 			local started, misses = os.clock(), 0
 			while running() and STATE.autoWorkshop == true and os.clock() - started < limit and m.Client.State() == "In" do
+				pcall(closeNote, 2)
 				local now = look(m)
 				local did = now and act(m, now)
 				if did == true then
@@ -14229,7 +14240,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.0"
+STATE.version = "1.6.1"
 
 if running() then
 	elevate()
