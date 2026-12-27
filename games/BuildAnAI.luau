@@ -11481,7 +11481,7 @@ local function installHub()
 		rigInfo = info(rigBox, "Your PCs", "Loading...")
 
 		local rocketBox = section(aiTab, "Rocket Program", "rocket")
-		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at the normal pace (the fastest way to get a rocket into space, by the game's own maths), checks it by hand and fixes the serious defects. Each step runs as soon as the game allows it: engine test fire, three hand-built flight computers, roll out, static fire and launch. Closes the test result cards for you. Needs the rocket range built")
+		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at the normal pace (the fastest way to get a rocket into space, by the game's own maths), checks it by hand and fixes the serious defects. Each step runs as soon as the game allows it: engine test fire, three hand-built flight computers, roll out, static fire and launch. Buys the space station kit, has it loaded and never flies empty. Builds the landing pad and practises landings so the booster comes back. Closes the test and flight result cards for you. Needs the rocket range built")
 		rocketInfo = info(rocketBox, "Your rocket", "Loading...")
 
 		local lightBox = section(aiTab, "Lights", "lightbulb")
@@ -12908,6 +12908,216 @@ do
 		return false
 	end
 
+	-- Cargo and the landing pad ---------------------------------------------
+	-- An empty flight costs $10B of fuel and brings nothing, so a rocket only
+	-- flies with cargo aboard. The first cargo is the station's core kit.
+	local FLOWN = { Truss = true, Solar = true, Radiator = true, ServerModule = true }
+	local function flightMods()
+		if rocket.flightMods == nil then
+			local core = ReplicatedStorage.Shared.Core
+			local bal = ReplicatedStorage.Balancing.Core
+			local f = {
+				Manifest = core:FindFirstChild("Manifest") and STATE.load(core.Manifest),
+				Station = bal:FindFirstChild("Station") and STATE.load(bal.Station),
+				Flight = bal:FindFirstChild("Flight") and STATE.load(bal.Flight),
+				Build = bal:FindFirstChild("RangeBuild") and STATE.load(bal.RangeBuild),
+			}
+			elevate()
+			rocket.flightMods = f.Manifest and f.Station and f.Flight and type(f.Manifest.CoreLeft) == "function" and f or false
+		end
+		return rocket.flightMods or nil
+	end
+	-- What's in the payload bay, and that plus what the engineers are loading.
+	local function aboard(f, v)
+		local ok, slots = pcall(f.Manifest.Slots, v, { Orbit = true })
+		slots = ok and type(slots) == "table" and slots or {}
+		local kinds, coming = {}, #slots
+		for _, slot in ipairs(slots) do
+			kinds[slot.K] = (kinds[slot.K] or 0) + 1
+		end
+		for _, item in ipairs(v.Queue or {}) do
+			if type(item) == "table" and item.Kind == "Load" then
+				for _, pallet in ipairs(type(item.Pallets) == "table" and item.Pallets or {}) do
+					kinds[pallet.K] = (kinds[pallet.K] or 0) + 1
+					coming += 1
+				end
+			end
+		end
+		return #slots, coming, kinds
+	end
+	local function coreLeft(f, d, kinds)
+		local station = type(d.Rocket.Station) == "table" and d.Rocket.Station or {}
+		local ok, left = pcall(f.Manifest.CoreLeft, station.Bank, kinds, nil, { Orbit = true })
+		return ok and type(left) == "table" and left or { Count = 0, Price = 0, Kinds = {} }
+	end
+	-- Pallets waiting on your plot, by kind.
+	local function loosePallets(f)
+		local names, count = {}, {}
+		for kind, id in pairs(f.Station.PartIds or {}) do
+			names[id] = kind
+		end
+		local lot = myLot()
+		local objects = lot and lot:FindFirstChild("Objects")
+		for _, item in ipairs(objects and objects:GetChildren() or {}) do
+			local kind = names[item:GetAttribute("PartId")]
+			if kind and FLOWN[kind] and item:GetAttribute("Holder") == nil and item:GetAttribute("ForkBy") == nil and item:GetAttribute("RidesOn") == nil and item:GetAttribute("OnCart") == nil then
+				count[kind] = (count[kind] or 0) + 1
+			end
+		end
+		return count
+	end
+	local function stepLanding(f, d, cash)
+		local rules = f.Build and f.Build.Landing
+		local phase = rules and type(rules.Phases) == "table" and rules.Phases[1]
+		local site = type(d.Rocket.Range) == "table" and d.Rocket.Range.Landing
+		local price = phase and tonumber(phase.Materials)
+		if not price or (rocket.landingAgain or 0) > os.clock() or LocalPlayer:GetAttribute("LandingBuilt") == true then
+			return false
+		end
+		if (tonumber(LocalPlayer:GetAttribute("LandingPhase")) or 0) > 0 or (type(site) == "table" and (tonumber(site.Phase) or 0) > 0) then
+			return false
+		end
+		-- Without a pad every flight throws the booster away.
+		if cash < price * 3 then
+			return false
+		end
+		local crewRules = type(rules.Crew) == "table" and rules.Crew or {}
+		local wage = tonumber(crewRules.WagePerWorkerPerMin) or 25e6
+		local income = tonumber(LocalPlayer:GetAttribute("IncomePerMin")) or 0
+		local crew = tonumber(crewRules.Default) or 4
+		for _, size in ipairs(type(crewRules.Steps) == "table" and crewRules.Steps or {}) do
+			if size > crew and size * wage <= math.max(income / 2, (cash - price) / 60) then
+				crew = size
+			end
+		end
+		rocket.landingAgain = os.clock() + 120
+		local ok, code, why = ask("BuildIntent", "Start", crew, "Landing")
+		if ok then
+			rocket.lastText = string.format("Building the landing pad with %d builders, so the booster comes back", crew)
+			noteActivity(rocket.lastText)
+			return true
+		end
+		rocket.lastText = "Landing pad: " .. tostring(why or code)
+		return false
+	end
+	local function stepCargo(m, s, d, range, cash)
+		if LocalPlayer:GetAttribute("RocketFlightOpen") ~= true then
+			return false
+		end
+		local f = flightMods()
+		if not f then
+			return false
+		end
+		if stepLanding(f, d, cash) then
+			return true
+		end
+		-- Landing practice: 20 minutes on a quarter of your compute halves the
+		-- chance of losing the booster (40%, 20%, 10%, 5%).
+		local flight = type(d.Rocket.Flight) == "table" and d.Rocket.Flight or {}
+		if LocalPlayer:GetAttribute("LandingBuilt") == true and not flight.Practice and (tonumber(flight.Learn) or 0) < 3 and (rocket.practiceAgain or 0) < os.clock() then
+			rocket.practiceAgain = os.clock() + 600
+			if ask("FlightIntent", "Practice") then
+				rocket.lastText = "Your AI is practising the rocket landing"
+				noteActivity(rocket.lastText)
+				return true
+			end
+		end
+		local v = s.Vehicle
+		local bay = v.Sections.PayloadBay
+		if not bay or (tonumber(bay.Done) or 0) <= 0 or bay.At ~= "Floor" or (rocket.cargoAgain or 0) > os.clock() then
+			return false
+		end
+		local _, coming, kinds = aboard(f, v)
+		local left = coreLeft(f, d, kinds)
+		local rated = tonumber(f.Flight.Bay and f.Flight.Bay.Rated) or 8
+		if left.Count <= 0 or coming >= rated then
+			return false
+		end
+		if #(v.Queue or {}) >= (tonumber(m.Bal.Queue and m.Bal.Queue.Max) or 12) then
+			return false
+		end
+		-- Pallets are only counted from close by: go and look before paying.
+		rocket.cargoAgain = os.clock() + 45
+		local folder = range:FindFirstChild(m.Bal.Places.Folder or "Rocket")
+		local model = folder and folder:FindFirstChild("PayloadBay")
+		if model then
+			goTo(model:GetPivot().Position, 6, nil, 16)
+			task.wait(2)
+		end
+		local function load()
+			local loose, loaded = loosePallets(f), 0
+			for _, kind in ipairs(f.Station.PartOrder or { "Truss", "Solar", "Radiator", "ServerModule" }) do
+				local count = math.min(loose[kind] or 0, left.Kinds[kind] or 0, rated - coming - loaded)
+				if count > 0 then
+					local ok, code, why = ask("CargoIntent", "CrewLoad", kind, count)
+					if ok then
+						loaded += count
+					else
+						rocket.lastText = "Loading cargo: " .. tostring(why or code)
+					end
+					task.wait(0.5)
+				end
+			end
+			if loaded > 0 then
+				rocket.lastText = string.format("Engineers are loading %d station pallet%s", loaded, loaded == 1 and "" or "s")
+				noteActivity(rocket.lastText)
+			end
+			return loaded > 0
+		end
+		if load() then
+			return true
+		end
+		if (rocket.boughtAt or -1e9) + 600 > os.clock() then
+			return false
+		end
+		-- Fuel for the flight has to be left over.
+		if cash < left.Price + 3e10 then
+			return false
+		end
+		local ok, code, why = ask("CargoIntent", "BuyCore")
+		if not ok then
+			rocket.lastText = "Station kit: " .. tostring(why or code)
+			rocket.cargoAgain = os.clock() + 120
+			return false
+		end
+		rocket.boughtAt = os.clock()
+		rocket.lastText = string.format("Bought the space station kit: %d pallets ($%s)", left.Count, shortNumber(left.Price))
+		noteActivity(rocket.lastText)
+		task.wait(3)
+		load()
+		rocket.cargoAgain = os.clock() + 10
+		return true
+	end
+	-- Why the rocket shouldn't fly yet, or nil when it's good to go.
+	local function holdFor(d, v, cash)
+		local f = flightMods()
+		if not f then
+			return nil
+		end
+		local now, _, kinds = aboard(f, v)
+		if now <= 0 then
+			local left = coreLeft(f, d, kinds)
+			if left.Count <= 0 then
+				return "Station delivered. Load cargo in the game's Flights tab and the hub flies it", false
+			end
+			if cash < left.Price + 3e10 then
+				return string.format("Saving for the space station kit ($%s): no empty flights", shortNumber(left.Price)), false
+			end
+			return "Loading the space station kit first: no empty flights", true
+		end
+		if LocalPlayer:GetAttribute("LandingBuilt") ~= true and (tonumber(LocalPlayer:GetAttribute("LandingPhase")) or 0) > 0 then
+			local seconds = tonumber(LocalPlayer:GetAttribute("LandingSecondsLeft")) or 0
+			if seconds > 0 and seconds < 1500 then
+				return string.format("Loaded. Waiting for the landing pad (%d min left)", math.ceil(seconds / 60)), false
+			end
+		end
+		local flight = type(d.Rocket.Flight) == "table" and d.Rocket.Flight or {}
+		if type(flight.Practice) == "table" and (tonumber(flight.Learn) or 0) <= 0 then
+			return "Loaded. Your AI is finishing its first landing practice", false
+		end
+		return nil
+	end
+
 	-- One thing per call, in the order the game's own guide goes.
 	local function stepBuild(m, s, d, range, cash, now)
 		local v, ctx = s.Vehicle, table.clone(s.Ctx)
@@ -13150,7 +13360,21 @@ do
 			end
 			return true
 		end
-		-- 8. Roll out, static fire, launch.
+		-- 8. Roll out, static fire, launch. Cargo can only be loaded indoors.
+		local flightOpen = LocalPlayer:GetAttribute("RocketFlightOpen") == true
+		local hold, fetch
+		if flightOpen then
+			hold, fetch = holdFor(d, v, cash)
+			if hold and (not onPad and aboard(flightMods(), v) <= 0) then
+				rocket.waitText = hold
+				return false
+			end
+			if hold and fetch and onPad and R.CanMove(v, "RollBack", ctx) and ask("RocketIntent", "Move", "RollBack") then
+				rocket.lastText = "Bringing the empty rocket back in to load it"
+				noteActivity(rocket.lastText)
+				return true
+			end
+		end
 		if not onPad and R.CanMove(v, "RollOut", ctx) then
 			if ask("RocketIntent", "Move", "RollOut") then
 				rocket.lastText = "Rolling the rocket out to the pad"
@@ -13179,18 +13403,29 @@ do
 		if onPad then
 			-- The game opens launches with its own update (Part 2, Sat 26 Dec
 			-- 2026). Until then the rocket waits on the pad, ready to fly.
-			if LocalPlayer:GetAttribute("RocketFlightOpen") ~= true then
+			if not flightOpen then
 				rocket.waitText = "Ready to fly: the game opens launches in its next update"
 				rocket.lastText = rocket.waitText
 				rocket.nextAt = os.clock() + 60
 				return false
 			end
-			local at, part = console(range, "LaunchConsole")
-			if at then
-				goTo(at, 4, part, 10)
-				task.wait(0.4)
+			if hold then
+				rocket.waitText = hold
+				return false
 			end
-			local ok, code, why = ask("FlightIntent", "Launch")
+			local at, part = console(range, "LaunchConsole")
+			local ok, code, why
+			-- Right after a teleport the game can still see you at the old spot.
+			for try = 1, 3 do
+				if at then
+					goTo(at, 4, part, 10)
+					task.wait(0.4 + try * 0.6)
+				end
+				ok, code, why = ask("FlightIntent", "Launch")
+				if ok or code ~= "TooFar" then
+					break
+				end
+			end
 			if ok then
 				rocket.launches += 1
 				rocket.lastText = "Launched!"
@@ -13213,17 +13448,36 @@ do
 				return true
 			end
 		end
+		-- A booster that came home is worn: refurbish it before the next flight.
+		local worn = false
+		for _, wear in pairs(type(v.Wear) == "table" and v.Wear or {}) do
+			worn = worn or (tonumber(wear) or 0) > 0
+		end
+		local bay = v.Sections.EngineBay
+		local f = worn and bay and bay.At == "Floor" and not queued(v, "Refurbish") and (rocket.refurbishAgain or 0) < os.clock() and flightMods()
+		local price = f and tonumber(f.Flight.Refurbish and f.Flight.Refurbish.Price)
+		if price and (tonumber(s.Cash) or 0) >= price * 3 then
+			rocket.refurbishAgain = os.clock() + 120
+			if ask("FlightIntent", "Refurbish") then
+				rocket.lastText = "Refurbishing the booster for the next flight"
+				noteActivity(rocket.lastText)
+				return true
+			end
+		end
 		return false
 	end
 
 	-- The test and flight result cards stay up in the middle of the screen
 	-- until you press Close: close them after a few seconds.
-	local function closeResult()
+	local function closeCard(name)
 		local gui = LocalPlayer:FindFirstChild("PlayerGui")
 		local sheets = gui and gui:FindFirstChild("ProgramFrame")
 		sheets = sheets and sheets:FindFirstChild("Sheets", true)
-		local result = sheets and sheets:FindFirstChild("Result")
+		local result = sheets and sheets:FindFirstChild(name)
 		local done = result and result:FindFirstChild("Done", true)
+		if done and not done:IsA("GuiButton") then
+			done = done:FindFirstChildWhichIsA("GuiButton", true)
+		end
 		local shown = result and result:IsA("GuiObject") and result.Visible
 		local at = result and result.Parent
 		while shown and at and at ~= gui do
@@ -13232,13 +13486,14 @@ do
 			end
 			at = at.Parent
 		end
+		rocket.cardSince = rocket.cardSince or {}
 		if not shown or not done then
-			rocket.resultSince = nil
+			rocket.cardSince[name] = nil
 			return
 		end
-		rocket.resultSince = rocket.resultSince or os.clock()
-		if os.clock() - rocket.resultSince > 5 and typeof(getconnections) == "function" then
-			rocket.resultSince = nil
+		rocket.cardSince[name] = rocket.cardSince[name] or os.clock()
+		if os.clock() - rocket.cardSince[name] > 5 and typeof(getconnections) == "function" then
+			rocket.cardSince[name] = nil
 			for _, connection in ipairs(getconnections(done.Activated)) do
 				pcall(function()
 					connection:Fire()
@@ -13248,7 +13503,8 @@ do
 	end
 	function rocket.step()
 		if STATE.autoRocket == true then
-			pcall(closeResult)
+			pcall(closeCard, "Result")
+			pcall(closeCard, "FlightResult")
 		end
 		if STATE.autoRocket ~= true or os.clock() < rocket.nextAt then
 			return
@@ -13297,7 +13553,7 @@ do
 				rocket.waitText = "The rocket is flying"
 				return
 			end
-			if stepAfterFlight(m, s) or stepBuild(m, s, d, range, cash, now) then
+			if stepAfterFlight(m, s) or stepCargo(m, s, d, range, cash) or stepBuild(m, s, d, range, cash, now) then
 				rocket.nextAt = os.clock() + 2
 			end
 		end)
@@ -13446,7 +13702,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.4.10"
+STATE.version = "1.5.0"
 
 if running() then
 	elevate()
