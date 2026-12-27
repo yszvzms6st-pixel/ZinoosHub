@@ -11490,7 +11490,7 @@ local function installHub()
 		rigInfo = info(rigBox, "Your PCs", "Loading...")
 
 		local rocketBox = section(aiTab, "Rocket Program", "rocket")
-		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at the normal pace (the fastest way to get a rocket into space, by the game's own maths), checks it by hand and fixes the serious defects. Each step runs as soon as the game allows it: engine test fire, three hand-built flight computers, roll out, static fire and launch. Buys the space station kit, has it loaded and never flies empty. Builds the landing pad and practises landings so the booster comes back. Closes the test and flight result cards for you. Needs the rocket range built")
+		toggle(rocketBox, "Auto Rocket Program", "autoRocket", "Runs the desert rocket range for you. Meets each supplier rep in your lounge, asks the questions that catch liars best and signs the firm most likely to be honest. Orders the material, checks every delivery and sends bad lots back. Hires engineers (up to 12, the best on the board, only while your income covers their pay 3 times over) and builds each section at the normal pace (the fastest way to get a rocket into space, by the game's own maths), checks it by hand and fixes the serious defects. Each step runs as soon as the game allows it: engine test fire, three hand-built flight computers, roll out, static fire and launch. Buys the space station kit, has it loaded and never flies empty. After that it signs clients' launch letters, which pay $12B or more for every pallet, and flies their cargo. Builds the landing pad and practises landings so the booster comes back. Closes the test and flight result cards for you. Needs the rocket range built")
 		rocketInfo = info(rocketBox, "Your rocket", "Loading...")
 
 		local lightBox = section(aiTab, "Lights", "lightbulb")
@@ -12977,7 +12977,7 @@ do
 	end
 	-- Pallets waiting on your plot, by kind.
 	local function loosePallets(f)
-		local names, count = {}, {}
+		local names, count, letters = {}, {}, {}
 		for kind, id in pairs(f.Station.PartIds or {}) do
 			names[id] = kind
 		end
@@ -12985,11 +12985,86 @@ do
 		local objects = lot and lot:FindFirstChild("Objects")
 		for _, item in ipairs(objects and objects:GetChildren() or {}) do
 			local kind = names[item:GetAttribute("PartId")]
-			if kind and FLOWN[kind] and item:GetAttribute("Holder") == nil and item:GetAttribute("ForkBy") == nil and item:GetAttribute("RidesOn") == nil and item:GetAttribute("OnCart") == nil then
+			local free = item:GetAttribute("Holder") == nil and item:GetAttribute("ForkBy") == nil and item:GetAttribute("RidesOn") == nil and item:GetAttribute("OnCart") == nil
+			if kind and FLOWN[kind] and free then
 				count[kind] = (count[kind] or 0) + 1
+			elseif kind == "Client" and free and tonumber(item:GetAttribute("Letter")) then
+				local n = tonumber(item:GetAttribute("Letter"))
+				letters[n] = (letters[n] or 0) + 1
 			end
 		end
-		return count
+		return count, letters
+	end
+	-- Launch letters: clients pay $12B to $28B for every pallet you deliver
+	-- (more after each good flight), signing is free and you get 24 hours. Once
+	-- the station's kit is up, the hub signs the offers that fill the bay best
+	-- and has the engineers load them.
+	local MIN_PALLETS = 4
+	local function lettersOf(f, d, v)
+		local flight = type(d.Rocket.Flight) == "table" and d.Rocket.Flight or {}
+		local letters = type(flight.Letters) == "table" and flight.Letters or {}
+		local inBay = {}
+		local ok, slots = pcall(f.Manifest.Slots, v, { Orbit = true })
+		for _, slot in ipairs(ok and type(slots) == "table" and slots or {}) do
+			if slot.L then
+				inBay[slot.L] = (inBay[slot.L] or 0) + 1
+			end
+		end
+		for _, item in ipairs(v.Queue or {}) do
+			if type(item) == "table" and item.Kind == "Load" then
+				for _, pallet in ipairs(type(item.Pallets) == "table" and item.Pallets or {}) do
+					if pallet.L then
+						inBay[pallet.L] = (inBay[pallet.L] or 0) + 1
+					end
+				end
+			end
+		end
+		local open, waiting = {}, 0
+		for _, letter in ipairs(type(letters.Signed) == "table" and letters.Signed or {}) do
+			if type(letter) == "table" and letter.Lapsed ~= true then
+				local left = (tonumber(letter.Pallets) or 0) - (tonumber(letter.Flown) or 0) - (tonumber(letter.Lost) or 0) - (inBay[letter.N] or 0)
+				table.insert(open, { N = letter.N, Due = tonumber(letter.Due) or 0, Rate = tonumber(letter.Rate) or 0, Left = math.max(0, left) })
+				waiting += math.max(0, left)
+			end
+		end
+		table.sort(open, function(a, b)
+			return a.Due < b.Due
+		end)
+		return open, waiting, type(letters.Offers) == "table" and letters.Offers or {}
+	end
+	local function signLetter(f, d, v, room)
+		local rules = type(f.Flight.Letters) == "table" and f.Flight.Letters or {}
+		local open, waiting, offers = lettersOf(f, d, v)
+		local need = room - waiting
+		if need <= 0 or #open >= (tonumber(rules.MaxSigned) or 3) or (rocket.signAgain or 0) > os.clock() then
+			return false
+		end
+		local now = Workspace:GetServerTimeNow()
+		local best
+		for _, offer in ipairs(offers) do
+			local pallets = tonumber(offer.Pallets) or 0
+			if pallets > 0 and now - (tonumber(offer.At) or 0) < (tonumber(rules.Expire) or 7200) - 10 then
+				-- The biggest that fits, else the one that spills over least.
+				local score = pallets <= need and 100 + pallets or 50 - pallets
+				if not best or score > best.score then
+					best = { N = offer.N, pallets = pallets, score = score }
+				end
+			end
+		end
+		if not best then
+			return false
+		end
+		local ok, code, why = ask("CargoIntent", "Sign", best.N)
+		if ok then
+			rocket.letters = (rocket.letters or 0) + 1
+			rocket.lastText = string.format("Signed a launch letter: %d pallet%s", best.pallets, best.pallets == 1 and "" or "s")
+			noteActivity(rocket.lastText)
+			rocket.cargoAgain = os.clock() + 3
+			return true
+		end
+		rocket.signAgain = os.clock() + 60
+		rocket.lastText = "Launch letter: " .. tostring(why or code)
+		return false
 	end
 	local function stepLanding(f, d, cash)
 		local rules = f.Build and f.Build.Landing
@@ -13052,11 +13127,37 @@ do
 		if not bay or (tonumber(bay.Done) or 0) <= 0 or bay.At ~= "Floor" or (rocket.cargoAgain or 0) > os.clock() then
 			return false
 		end
-		local _, coming, kinds = aboard(f, v)
+		local inBay, coming, kinds = aboard(f, v)
 		local left = coreLeft(f, d, kinds)
 		local rated = tonumber(f.Flight.Bay and f.Flight.Bay.Rated) or 8
-		if left.Count <= 0 or coming >= rated then
+		-- Over 8 pallets each extra one burns another $20B of fuel:
+		-- take the last one off again.
+		if inBay > rated then
+			rocket.cargoAgain = os.clock() + 20
+			local folder = range:FindFirstChild(m.Bal.Places.Folder or "Rocket")
+			local model = folder and folder:FindFirstChild("PayloadBay")
+			if model then
+				goTo(model:GetPivot().Position, 6, nil, 16)
+				task.wait(1)
+			end
+			local ok, code, why = ask("CargoIntent", "Unload")
+			rocket.lastText = ok and "Took a pallet off: the rocket was overloaded" or "Overloaded: " .. tostring(why or code)
+			if ok then
+				noteActivity(rocket.lastText)
+			end
+			return ok
+		end
+		if coming >= rated then
 			return false
+		end
+		if left.Count <= 0 then
+			if signLetter(f, d, v, rated - coming) then
+				return true
+			end
+			local _, waiting = lettersOf(f, d, v)
+			if waiting <= 0 then
+				return false
+			end
 		end
 		if #(v.Queue or {}) >= (tonumber(m.Bal.Queue and m.Bal.Queue.Max) or 12) then
 			return false
@@ -13089,6 +13190,28 @@ do
 			end
 			return loaded > 0
 		end
+		if left.Count <= 0 then
+			local _, loose = loosePallets(f)
+			local loaded, pay = 0, 0
+			for _, letter in ipairs((lettersOf(f, d, v))) do
+				local count = math.min(loose[letter.N] or 0, letter.Left, rated - coming - loaded)
+				if count > 0 then
+					local ok, code, why = ask("CargoIntent", "CrewLoad", "Client", count, letter.N)
+					if ok then
+						loaded += count
+						pay += count * letter.Rate
+					else
+						rocket.lastText = "Loading cargo: " .. tostring(why or code)
+					end
+					task.wait(0.5)
+				end
+			end
+			if loaded > 0 then
+				rocket.lastText = string.format("Engineers are loading %d client pallet%s, worth $%s", loaded, loaded == 1 and "" or "s", shortNumber(pay))
+				noteActivity(rocket.lastText)
+			end
+			return loaded > 0
+		end
 		if load() then
 			return true
 		end
@@ -13114,7 +13237,7 @@ do
 		return true
 	end
 	-- Why the rocket shouldn't fly yet, or nil when it's good to go.
-	local function holdFor(d, v, cash)
+	local function holdFor(d, v, cash, onPad)
 		local f = flightMods()
 		if not f then
 			return nil
@@ -13123,12 +13246,21 @@ do
 		if now <= 0 then
 			local left = coreLeft(f, d, kinds)
 			if left.Count <= 0 then
-				return "Station delivered. Load cargo in the game's Flights tab and the hub flies it", false
+				local open, waiting, offers = lettersOf(f, d, v)
+				if waiting > 0 or #offers > 0 and #open < 3 then
+					return "Loading clients' cargo first: no empty flights", true
+				end
+				return "Station delivered. Waiting for a launch letter (one comes every 10 minutes)", false
 			end
 			if cash < left.Price + 3e10 then
 				return string.format("Saving for the space station kit ($%s): no empty flights", shortNumber(left.Price)), false
 			end
 			return "Loading the space station kit first: no empty flights", true
+		end
+		-- A flight costs $10B of fuel and only counts for your record (and your
+		-- pay) with 4 pallets, so wait indoors for more letters.
+		if not onPad and now < MIN_PALLETS then
+			return string.format("%d pallet%s loaded. Waiting for more launch letters before flying", now, now == 1 and "" or "s"), false, true
 		end
 		if LocalPlayer:GetAttribute("LandingBuilt") ~= true and (tonumber(LocalPlayer:GetAttribute("LandingPhase")) or 0) > 0 then
 			local seconds = tonumber(LocalPlayer:GetAttribute("LandingSecondsLeft")) or 0
@@ -13387,10 +13519,10 @@ do
 		end
 		-- 8. Roll out, static fire, launch. Cargo can only be loaded indoors.
 		local flightOpen = LocalPlayer:GetAttribute("RocketFlightOpen") == true
-		local hold, fetch
+		local hold, fetch, light
 		if flightOpen then
-			hold, fetch = holdFor(d, v, cash)
-			if hold and (not onPad and aboard(flightMods(), v) <= 0) then
+			hold, fetch, light = holdFor(d, v, cash, onPad)
+			if hold and not onPad and (light or aboard(flightMods(), v) <= 0) then
 				rocket.waitText = hold
 				return false
 			end
@@ -14080,9 +14212,18 @@ do
 			root.AssemblyLinearVelocity = Vector3.zero
 			humanoid:MoveTo(spot)
 			task.wait(1.5)
-			local opened, shop = invoke("SantaIntent", "Open")
+			local opened, shop, whyNot
+			for try = 1, 4 do
+				opened, shop, whyNot = invoke("SantaIntent", "Open")
+				if opened == true or shop ~= "Far" then
+					break
+				end
+				-- The server can still see you at your base: take a real step.
+				humanoid:MoveTo(root.Position + Vector3.new(try % 2 == 1 and 1.5 or -1.5, 0, 0))
+				task.wait(0.8)
+			end
 			if opened ~= true or type(shop) ~= "table" or type(shop.Slots) ~= "table" then
-				santa.shopText = "Santa: " .. tostring(shop)
+				santa.shopText = "Santa: " .. tostring(whyNot or shop)
 				santa.skipped[visit] = (santa.skipped[visit] or 0) + 1
 				return
 			end
@@ -14240,7 +14381,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.6.1"
+STATE.version = "1.7.0"
 
 if running() then
 	elevate()
