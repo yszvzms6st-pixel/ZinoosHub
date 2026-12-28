@@ -1,11 +1,41 @@
 -- Zinoos hub loader. One loadstring for every supported game.
 -- It works out which game you are in and loads that game's hub from games/.
 
-local BASE = "https://raw.githubusercontent.com/yszvzms6st-pixel/ZinoosHub/main/games/"
+local ROOT = "https://raw.githubusercontent.com/yszvzms6st-pixel/ZinoosHub/main/"
+local function fetch(path)
+	local own = getgenv().ZinoosFetch
+	if typeof(own) == "function" then
+		return own(path)
+	end
+	return game:HttpGet(ROOT .. path .. "?t=" .. tostring(os.time()))
+end
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+-- The loading screen and the Config page every hub shares. A hub still loads
+-- without them.
+local Kit = nil
+do
+	local ok, kit = pcall(function()
+		return assert(loadstring(fetch("shared/Kit.luau"), "=ZinoosHub/Kit.luau"))()
+	end)
+	if ok and type(kit) == "table" then
+		Kit = kit
+		getgenv().ZinoosKit = kit
+	else
+		warn("[Zinoos hub] The loading screen could not load: " .. tostring(kit))
+	end
+end
+local function showLoading(title, name)
+	local ok, screen = pcall(function()
+		return Kit.loading(title, name)
+	end)
+	return ok and screen or { step = function() end, done = function() end, fail = function() end }
+end
 
 local GAMES = {
-	{ name = "Lift Rock For Eggs", file = "LiftRock.luau", placeId = 76731343328034 },
-	{ name = "Deep Fishing", file = "DeepFishing.luau", gameId = 10526853622 },
 	{ name = "Solve The Cube", file = "SolveTheCube.luau", gameId = 10769259605 },
 	{ name = "Climb For Animals Eggs", file = "ClimbAnimals.luau", gameId = 10765490774 },
 	{ name = "Throw Food For Animals", file = "ThrowFoodAnimals.luau", gameId = 10766972131 },
@@ -38,14 +68,17 @@ if not entry then
 	for _, candidate in ipairs(GAMES) do
 		names[#names + 1] = candidate.name
 	end
+	showLoading("No hub for this game", "None").fail("This game is not supported yet")
 	warn("[Zinoos hub] This game is not supported yet. Supported: " .. table.concat(names, ", ") .. ".")
 	return
 end
 
-local ok, source = pcall(function()
-	return game:HttpGet(BASE .. entry.file .. "?t=" .. tostring(os.time()))
-end)
+local name = string.gsub(entry.file, "%.luau$", "")
+local screen = showLoading(entry.name, name)
+screen.step("Downloading the hub", 35)
+local ok, source = pcall(fetch, "games/" .. entry.file)
 if not ok or type(source) ~= "string" or source == "" then
+	screen.fail("Could not download. Execute it again")
 	warn("[Zinoos hub] Could not download the " .. entry.name .. " hub: " .. tostring(source))
 	return
 end
@@ -62,9 +95,24 @@ do
 	end
 end
 
+screen.step("Loading your settings", 60)
 local chunk, err = loadstring(source, "=ZinoosHub/" .. entry.file)
 if not chunk then
+	screen.fail("This hub could not start. Tell us on Discord")
 	warn("[Zinoos hub] The " .. entry.name .. " hub did not compile: " .. tostring(err))
 	return
 end
-return chunk()
+if Kit then
+	pcall(Kit.start, name)
+end
+screen.step("Starting the hub", 85)
+local result = table.pack(xpcall(chunk, function(problem)
+	return debug.traceback(tostring(problem))
+end))
+if not result[1] then
+	screen.fail("The hub hit a problem. Execute it again")
+	warn("[Zinoos hub] " .. tostring(result[2]))
+	return
+end
+screen.done()
+return table.unpack(result, 2, result.n)

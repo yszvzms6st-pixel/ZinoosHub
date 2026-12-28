@@ -827,43 +827,51 @@ local function loadSaved()
 	STATE.dockCustom = saved.DockCustom == true
 end
 
-local function saveConfig()
-	if typeof(writefile) ~= "function" then
-		return
-	end
-	if typeof(makefolder) == "function" then
-		pcall(makefolder, "Rayfield")
-		pcall(makefolder, "Rayfield/Configurations")
-		pcall(makefolder, "Rayfield/Configurations/ZinoosHub")
-	end
-	local payload = {
-		Speed = STATE.speed,
-		HubSize = STATE.hubSize or "Compact",
-		MenuX = STATE.menuX,
-		MenuY = STATE.menuY,
-		DockX = STATE.dockX,
-		DockY = STATE.dockY,
-		DockCustom = STATE.dockCustom == true,
-		Theme = type(STATE.themeName) == "string" and STATE.themeName or "AstaTheme",
-		ThemeData = type(STATE.themeSource) == "table" and STATE.themeSource or nil,
-	}
-	for flag, key in pairs(FLAG_KEYS) do
-		payload[flag] = STATE[key] == true
-	end
-	for flag, choice in pairs(CHOICES) do
-		payload[flag] = STATE[choice.key]
-	end
-	for flag, spec in pairs(NUMBERS) do
-		payload[flag] = STATE[spec[1]]
-	end
-	for flag, key in pairs(STATE.LIST_KEYS) do
-		payload[flag] = type(STATE[key]) == "table" and STATE[key] or {}
-	end
-	local ok, encoded = pcall(function()
-		return game:GetService("HttpService"):JSONEncode(payload)
-	end)
-	if ok then
-		pcall(writefile, CONFIG_PATH, encoded)
+local saveConfig = nil
+do
+	-- The Config page can pause saving. This keeps the page this hub started with.
+	local kit = getgenv().ZinoosKit
+	saveConfig = function()
+		if type(kit) == "table" and kit.blocked("ClimbAnimals") then
+			return
+		end
+		if typeof(writefile) ~= "function" then
+			return
+		end
+		if typeof(makefolder) == "function" then
+			pcall(makefolder, "Rayfield")
+			pcall(makefolder, "Rayfield/Configurations")
+			pcall(makefolder, "Rayfield/Configurations/ZinoosHub")
+		end
+		local payload = {
+			Speed = STATE.speed,
+			HubSize = STATE.hubSize or "Compact",
+			MenuX = STATE.menuX,
+			MenuY = STATE.menuY,
+			DockX = STATE.dockX,
+			DockY = STATE.dockY,
+			DockCustom = STATE.dockCustom == true,
+			Theme = type(STATE.themeName) == "string" and STATE.themeName or "AstaTheme",
+			ThemeData = type(STATE.themeSource) == "table" and STATE.themeSource or nil,
+		}
+		for flag, key in pairs(FLAG_KEYS) do
+			payload[flag] = STATE[key] == true
+		end
+		for flag, choice in pairs(CHOICES) do
+			payload[flag] = STATE[choice.key]
+		end
+		for flag, spec in pairs(NUMBERS) do
+			payload[flag] = STATE[spec[1]]
+		end
+		for flag, key in pairs(STATE.LIST_KEYS) do
+			payload[flag] = type(STATE[key]) == "table" and STATE[key] or {}
+		end
+		local ok, encoded = pcall(function()
+			return game:GetService("HttpService"):JSONEncode(payload)
+		end)
+		if ok then
+			pcall(writefile, CONFIG_PATH, encoded)
+		end
 	end
 end
 STATE.writeConfig = saveConfig
@@ -5570,97 +5578,63 @@ local function installHub()
 	end
 
 	local saveCard = card(homePage, "CONFIG", 10)
-	local saveNote = label(saveCard, "Saves the toggles, timings and theme for this account. To use them on another account, copy your config and import it there.", 13, muted, Enum.Font.Gotham, 40)
+	local saveNote = label(saveCard, "Save your settings under a name, load them later or share them with a code. Every account on this device sees the same configs.", 13, muted, Enum.Font.Gotham, 40)
 	saveNote.LayoutOrder = 1
 	local saveResult = label(saveCard, "", 13, accent, Enum.Font.Gotham, 18)
 	saveResult.LayoutOrder = 3
-	actionButton(saveCard, "Save Config", 2, true, function()
-		saveConfig()
-		saveResult.Text = "Saved for " .. LocalPlayer.DisplayName
-		saveResult.TextColor3 = accent
-	end)
 	do
-		-- Share your settings with another account: copy a code here, paste it there.
-		local shareTag = "ZINOOS-ClimbAnimals:"
-		local shareHttp = game:GetService("HttpService")
-		local function shareSay(text, bad)
-			saveResult.Text = text
-			saveResult.TextColor3 = bad and Color3.fromRGB(255, 120, 120) or accent
-		end
-		actionButton(saveCard, "Copy My Config", 4, false, function()
-			saveConfig()
-			local ok, raw = pcall(readfile, CONFIG_PATH)
-			if not ok or type(raw) ~= "string" or raw == "" then
-				shareSay("Couldn't read your settings on this executor", true)
-				return
-			end
-			if typeof(setclipboard) == "function" and pcall(setclipboard, shareTag .. raw) then
-				shareSay("Copied. Paste it below on your other account and press Import Config")
-			else
-				shareSay("Your executor can't copy to the clipboard", true)
-			end
-		end)
-		local shareBox = Instance.new("TextBox")
-		shareBox.Name = "ConfigImport"
-		shareBox.BackgroundColor3 = panel
-		shareBox.BackgroundTransparency = cardFade
-		shareBox.BorderSizePixel = 0
-		shareBox.ClearTextOnFocus = false
-		shareBox.MultiLine = false
-		shareBox.TextWrapped = true
-		shareBox.Font = Enum.Font.Gotham
-		shareBox.PlaceholderText = "Paste a config code here"
-		shareBox.PlaceholderColor3 = muted
-		shareBox.Text = ""
-		shareBox.TextColor3 = ink
-		shareBox.TextSize = 12
-		shareBox.TextXAlignment = Enum.TextXAlignment.Left
-		shareBox.TextYAlignment = Enum.TextYAlignment.Top
-		shareBox.LayoutOrder = 5
-		shareBox.Size = UDim2.new(1, 0, 0, 46)
-		shareBox.ZIndex = 6
-		shareBox.Parent = saveCard
-		role(shareBox, "field")
-		local shareCorner = Instance.new("UICorner")
-		shareCorner.CornerRadius = UDim.new(0, 8)
-		shareCorner.Parent = shareBox
-		local sharePad = Instance.new("UIPadding")
-		sharePad.PaddingTop = UDim.new(0, 6)
-		sharePad.PaddingBottom = UDim.new(0, 6)
-		sharePad.PaddingLeft = UDim.new(0, 8)
-		sharePad.PaddingRight = UDim.new(0, 8)
-		sharePad.Parent = shareBox
-		actionButton(saveCard, "Import Config", 6, true, function()
-			local value = shareBox.Text:match("^%s*(.-)%s*$") or ""
-			if value == "" then
-				shareSay("Paste a code from Copy My Config first", true)
-				return
-			end
-			if value:sub(1, #shareTag) ~= shareTag then
-				shareSay(value:match("^ZINOOS%-") and "That code is for a different game" or "That isn't a Zinoos config code", true)
-				return
-			end
-			local raw = value:sub(#shareTag + 1)
-			local ok, data = pcall(shareHttp.JSONDecode, shareHttp, raw)
-			if not ok or type(data) ~= "table" or #raw > 200000 then
-				shareSay("That code is broken. Copy it again", true)
-				return
-			end
-			if typeof(writefile) ~= "function" or not pcall(writefile, CONFIG_PATH, raw) then
-				shareSay("Your executor can't save files", true)
-				return
-			end
+		-- The Config page every Zinoos hub shares (shared/Kit.luau).
+		local kit = getgenv().ZinoosKit
+		local function field(placeholder, order, height)
+			local shareBox = Instance.new("TextBox")
+			shareBox.Name = "ConfigImport"
+			shareBox.BackgroundColor3 = panel
+			shareBox.BackgroundTransparency = cardFade
+			shareBox.BorderSizePixel = 0
+			shareBox.ClearTextOnFocus = false
+			shareBox.MultiLine = false
+			shareBox.TextWrapped = true
+			shareBox.Font = Enum.Font.Gotham
+			shareBox.PlaceholderText = placeholder
+			shareBox.PlaceholderColor3 = muted
 			shareBox.Text = ""
-			shareSay("Imported. Reloading the hub with the new settings")
-			task.delay(1, function()
-				pcall(writefile, CONFIG_PATH, raw)
-				local loader = game:HttpGet("https://raw.githubusercontent.com/yszvzms6st-pixel/ZinoosHub/main/ZinoosHub.luau")
-				local run = loadstring(loader)
-				if run then
-					run()
-				end
-			end)
-		end)
+			shareBox.TextColor3 = ink
+			shareBox.TextSize = 12
+			shareBox.TextXAlignment = Enum.TextXAlignment.Left
+			shareBox.TextYAlignment = Enum.TextYAlignment.Top
+			shareBox.LayoutOrder = order
+			shareBox.Size = UDim2.new(1, 0, 0, height)
+			shareBox.ZIndex = 6
+			shareBox.Parent = saveCard
+			role(shareBox, "field")
+			local shareCorner = Instance.new("UICorner")
+			shareCorner.CornerRadius = UDim.new(0, 8)
+			shareCorner.Parent = shareBox
+			local sharePad = Instance.new("UIPadding")
+			sharePad.PaddingTop = UDim.new(0, 6)
+			sharePad.PaddingBottom = UDim.new(0, 6)
+			sharePad.PaddingLeft = UDim.new(0, 8)
+			sharePad.PaddingRight = UDim.new(0, 8)
+			sharePad.Parent = shareBox
+			return shareBox
+		end
+		if type(kit) == "table" then
+			kit.oldPage({
+				game = "ClimbAnimals",
+				path = CONFIG_PATH,
+				save = saveConfig,
+				say = function(title, text, bad)
+					saveResult.Text = title .. ": " .. text
+					saveResult.TextColor3 = bad and Color3.fromRGB(255, 120, 120) or accent
+				end,
+				button = function(text, order, filled, callback)
+					return actionButton(saveCard, text, order, filled, callback)
+				end,
+				field = field,
+			})
+		else
+			saveResult.Text = "The config page could not load. Execute the hub again"
+		end
 	end
 
 	windowScale.Scale = 0.9

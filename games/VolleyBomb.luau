@@ -115,7 +115,7 @@ do
 	end
 end
 
-local VERSION = "1.31.0"
+local VERSION = "1.32.0"
 local STATE = {
 	_gen = token,
 	version = VERSION,
@@ -351,24 +351,32 @@ local function loadSaved()
 	end
 end
 
-local function saveConfig()
-	if typeof(writefile) ~= "function" then
-		return
-	end
-	local data = { ConfigVersion = 1 }
-	for _, key in ipairs(SAVE_KEYS) do
-		data[key] = STATE[key]
-	end
-	local ok, encoded = pcall(function()
-		return HttpService:JSONEncode(data)
-	end)
-	if ok then
-		if typeof(makefolder) == "function" then
-			pcall(makefolder, "Rayfield")
-			pcall(makefolder, "Rayfield/Configurations")
-			pcall(makefolder, "Rayfield/Configurations/ZinoosHub")
+local saveConfig = nil
+do
+	-- The Config page can pause saving. This keeps the page this hub started with.
+	local kit = getgenv().ZinoosKit
+	saveConfig = function()
+		if type(kit) == "table" and kit.blocked("VolleyBomb") then
+			return
 		end
-		pcall(writefile, CONFIG_PATH, encoded)
+		if typeof(writefile) ~= "function" then
+			return
+		end
+		local data = { ConfigVersion = 1 }
+		for _, key in ipairs(SAVE_KEYS) do
+			data[key] = STATE[key]
+		end
+		local ok, encoded = pcall(function()
+			return HttpService:JSONEncode(data)
+		end)
+		if ok then
+			if typeof(makefolder) == "function" then
+				pcall(makefolder, "Rayfield")
+				pcall(makefolder, "Rayfield/Configurations")
+				pcall(makefolder, "Rayfield/Configurations/ZinoosHub")
+			end
+			pcall(writefile, CONFIG_PATH, encoded)
+		end
 	end
 end
 STATE.saveConfig = saveConfig
@@ -5837,91 +5845,34 @@ local function installHub()
 		end
 	end
 	toggle(lookBox, "Notifications", "notifications")
-	local configBox = section(settingsTab, "Config", "save")
-	info(configBox, "Saving", "Changes save automatically for this Roblox account. To use the same settings on another account, copy your config and import it there.")
 	do
-		-- Share your settings with another account: copy a code here, paste it there.
-		local shareTag = "ZINOOS-VolleyBomb:"
-		local function shareSay(title, text)
-			notify(title, text)
-		end
-		button(configBox, "Copy My Config", "Copies a code with all your settings. On your other account, paste it into Import Config", "copy", function()
-			saveConfig()
-			local ok, raw = pcall(readfile, CONFIG_PATH)
-			if not ok or type(raw) ~= "string" or raw == "" then
-				shareSay("Copy My Config", "Couldn't read your settings on this executor")
-				return
-			end
-			if typeof(setclipboard) == "function" and pcall(setclipboard, shareTag .. raw) then
-				shareSay("Config copied", "Paste it into Import Config on your other account")
-			else
-				shareSay("Copy My Config", "Your executor can't copy to the clipboard")
-			end
-		end)
-		pcall(function()
-			configBox:Input({
-				Title = "Import Config",
-				Desc = "Paste a code from Copy My Config and press Enter. Your settings change to it and the hub reloads",
-				Placeholder = "Paste a config code here",
-				Callback = function(value)
-					value = type(value) == "string" and value:match("^%s*(.-)%s*$") or ""
-					if value == "" then
-						return
-					end
-					if value:sub(1, #shareTag) ~= shareTag then
-						shareSay("Import Config", value:match("^ZINOOS%-") and "That code is for a different game" or "That isn't a Zinoos config code")
-						return
-					end
-					local raw = value:sub(#shareTag + 1)
-					local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
-					if not ok or type(data) ~= "table" or #raw > 200000 then
-						shareSay("Import Config", "That code is broken. Copy it again")
-						return
-					end
-					if typeof(writefile) ~= "function" or not pcall(writefile, CONFIG_PATH, raw) then
-						shareSay("Import Config", "Your executor can't save files")
-						return
-					end
-					shareSay("Config imported", "Reloading the hub with the new settings")
-					task.delay(1, function()
-						pcall(writefile, CONFIG_PATH, raw)
-						local loader = game:HttpGet("https://raw.githubusercontent.com/yszvzms6st-pixel/ZinoosHub/main/ZinoosHub.luau")
-						local run = loadstring(loader)
-						if run then
-							run()
-						end
+		-- The Config page every Zinoos hub shares (shared/Kit.luau).
+		local kit = getgenv().ZinoosKit
+		local configTab = Window:Tab({ Title = "Config", Icon = "save" })
+		if type(kit) == "table" then
+			kit.page({
+				game = "VolleyBomb",
+				path = CONFIG_PATH,
+				save = saveConfig,
+				ask = confirm,
+				say = function(title, text)
+					-- You pressed a button, so this shows with notifications off too.
+					local on = STATE.notifications
+					STATE.notifications = true
+					pcall(function()
+						notify(title, text)
 					end)
+					STATE.notifications = on
+				end,
+				section = function(title, icon)
+					return section(configTab, title, icon)
 				end,
 			})
-		end)
+		else
+			info(section(configTab, "Config", "save"), "Not loaded", "The config page could not load. Execute the hub again.")
+		end
 	end
-	button(configBox, "Reset to Defaults", nil, "rotate-ccw", function()
-		confirm("Reset every setting?", "All options go back to their defaults.", function()
-			local defaults = {
-				autoHit = true, autoMove = true, autoSpike = true, autoDive = true, autoServe = true,
-				smartAim = true, aimMode = "Hardest to save", autoAbility = true, showLanding = false, showPresses = true,
-				humanize = true, reaction = "Normal", nativeFollowups = true, trickShots = true, playerMove = true, proPosition = true, emotes = true, lobbyWander = true,
-				autoVote = true, voteMode = "Solo", autoProServer = true, tryhard = false, tryhardHops = 0, tryhardHold = 0, tryhardBest = 0, tryhardBestTop = 0, tryhardBestId = "", autoBuyAbility = true, abilityGoal = "Guardian", abilityBuyMode = "Just my main ability", skipAbilities = {}, autoEquipAbility = true,
-				autoBuyPacks = true, saveForAbility = false, packChoice = "Both", showTracker = true,
-				autoDaily = true, autoQuests = true, autoAchievements = true, autoSpin = true,
-				antiAfk = true, afk = false, stayActive = true, autoReload = true, notifications = true, fpsBoost = false, disable3d = false, hideOnStart = false, streamerMode = false, customFov = false, fov = 90, dodgeShockwave = true, avoidBlasts = true,
-			}
-			for key, value in pairs(defaults) do
-				STATE[key] = value
-				syncToggle(key)
-			end
-			for _, entry in ipairs(dropdowns) do
-				pcall(entry.element.Select, entry.element, entry.get())
-			end
-			saveConfig()
-			if type(STATE.applyFpsBoost) == "function" then
-				STATE.applyFpsBoost()
-			end
-			STATE.apply3d()
-			notify("Defaults restored", "Everything is back to normal")
-		end)
-	end)
-	button(configBox, "Unload Hub", "Stops everything and removes the menu", "log-out", function()
+	button(section(settingsTab, "Hub", "power"), "Unload Hub", "Stops everything and removes the menu", "log-out", function()
 		confirm("Unload Zinoos Hub?", "All automation stops until you run the loader again.", function()
 			task.defer(unloadHub)
 		end)

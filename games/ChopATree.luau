@@ -91,7 +91,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.9.0",
+	version = "1.10.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -182,23 +182,31 @@ local function readConfig()
 	end
 end
 
-local function saveConfig()
-	if typeof(writefile) ~= "function" then
-		return
-	end
-	local payload = {}
-	for key, field in pairs(FLAG_KEYS) do
-		payload[key] = STATE[field] == true
-	end
-	for key, field in pairs(TEXT_KEYS) do
-		payload[key] = tostring(STATE[field] or "")
-	end
-	pcall(function()
-		if typeof(isfolder) == "function" and typeof(makefolder) == "function" and not isfolder("ZinoosHub") then
-			makefolder("ZinoosHub")
+local saveConfig = nil
+do
+	-- The Config page can pause saving. This keeps the page this hub started with.
+	local kit = getgenv().ZinoosKit
+	saveConfig = function()
+		if type(kit) == "table" and kit.blocked("ChopATree") then
+			return
 		end
-		writefile(CONFIG_PATH, HttpService:JSONEncode(payload))
-	end)
+		if typeof(writefile) ~= "function" then
+			return
+		end
+		local payload = {}
+		for key, field in pairs(FLAG_KEYS) do
+			payload[key] = STATE[field] == true
+		end
+		for key, field in pairs(TEXT_KEYS) do
+			payload[key] = tostring(STATE[field] or "")
+		end
+		pcall(function()
+			if typeof(isfolder) == "function" and typeof(makefolder) == "function" and not isfolder("ZinoosHub") then
+				makefolder("ZinoosHub")
+			end
+			writefile(CONFIG_PATH, HttpService:JSONEncode(payload))
+		end)
+	end
 end
 
 -- New players start with everything off and turn on what they want. Only
@@ -4400,67 +4408,32 @@ local function installHub()
 		end)
 		toggle(lookBox, "Hub Notifications", "notifications")
 
-		local configBox = section(settingsTab, "Config", "save")
-		info(configBox, "Saving", "Changes save automatically for this Roblox account. To use the same settings on another account, copy your config and import it there.")
-		button(configBox, "Save Now", nil, "save", function()
-			saveConfig()
-			notify("Saved", "Settings saved for this account")
-		end)
 		do
-			-- Share your settings with another account: copy a code here, paste it there.
-			local shareTag = "ZINOOS-ChopATree:"
-			local function shareSay(title, text)
-				notify(title, text)
-			end
-			button(configBox, "Copy My Config", "Copies a code with all your settings. On your other account, paste it into Import Config", "copy", function()
-				saveConfig()
-				local ok, raw = pcall(readfile, CONFIG_PATH)
-				if not ok or type(raw) ~= "string" or raw == "" then
-					shareSay("Copy My Config", "Couldn't read your settings on this executor")
-					return
-				end
-				if typeof(setclipboard) == "function" and pcall(setclipboard, shareTag .. raw) then
-					shareSay("Config copied", "Paste it into Import Config on your other account")
-				else
-					shareSay("Copy My Config", "Your executor can't copy to the clipboard")
-				end
-			end)
-			pcall(function()
-				configBox:Input({
-					Title = "Import Config",
-					Desc = "Paste a code from Copy My Config and press Enter. Your settings change to it and the hub reloads",
-					Placeholder = "Paste a config code here",
-					Callback = function(value)
-						value = type(value) == "string" and value:match("^%s*(.-)%s*$") or ""
-						if value == "" then
-							return
-						end
-						if value:sub(1, #shareTag) ~= shareTag then
-							shareSay("Import Config", value:match("^ZINOOS%-") and "That code is for a different game" or "That isn't a Zinoos config code")
-							return
-						end
-						local raw = value:sub(#shareTag + 1)
-						local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
-						if not ok or type(data) ~= "table" or #raw > 200000 then
-							shareSay("Import Config", "That code is broken. Copy it again")
-							return
-						end
-						if typeof(writefile) ~= "function" or not pcall(writefile, CONFIG_PATH, raw) then
-							shareSay("Import Config", "Your executor can't save files")
-							return
-						end
-						shareSay("Config imported", "Reloading the hub with the new settings")
-						task.delay(1, function()
-							pcall(writefile, CONFIG_PATH, raw)
-							local loader = game:HttpGet("https://raw.githubusercontent.com/yszvzms6st-pixel/ZinoosHub/main/ZinoosHub.luau")
-							local run = loadstring(loader)
-							if run then
-								run()
-							end
+			-- The Config page every Zinoos hub shares (shared/Kit.luau).
+			local kit = getgenv().ZinoosKit
+			local configTab = Window:Tab({ Title = "Config", Icon = "save" })
+			if type(kit) == "table" then
+				kit.page({
+					game = "ChopATree",
+					path = CONFIG_PATH,
+					save = saveConfig,
+					ask = confirm,
+					say = function(title, text)
+						-- You pressed a button, so this shows with notifications off too.
+						local on = STATE.notifications
+						STATE.notifications = true
+						pcall(function()
+							notify(title, text)
 						end)
+						STATE.notifications = on
+					end,
+					section = function(title, icon)
+						return section(configTab, title, icon)
 					end,
 				})
-			end)
+			else
+				info(section(configTab, "Config", "save"), "Not loaded", "The config page could not load. Execute the hub again.")
+			end
 		end
 
 		local communityBox = section(settingsTab, "Community", "message-circle")
