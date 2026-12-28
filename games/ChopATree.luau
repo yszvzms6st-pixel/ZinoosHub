@@ -48,6 +48,12 @@ local STATE = {
 	autoTake = true,
 	chocolateFirst = false,
 	autoSpin = false,
+	autoAxes = false,
+	autoTrails = false,
+	autoMounts = false,
+	autoPops = false,
+	mutatedFirst = false,
+	autoGifts = false,
 	antiAfk = true,
 	notifications = true,
 	hideOnStart = true,
@@ -59,7 +65,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.4.0",
+	version = "1.5.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -76,6 +82,12 @@ local FLAG_KEYS = {
 	AutoTake = "autoTake",
 	ChocolateFirst = "chocolateFirst",
 	AutoSpin = "autoSpin",
+	AutoAxes = "autoAxes",
+	AutoTrails = "autoTrails",
+	AutoMounts = "autoMounts",
+	AutoPops = "autoPops",
+	MutatedFirst = "mutatedFirst",
+	AutoGifts = "autoGifts",
 	AntiAfk = "antiAfk",
 	Notifications = "notifications",
 	HideOnStart = "hideOnStart",
@@ -350,6 +362,50 @@ local function carrying()
 	return LocalPlayer:GetAttribute("CarriedFruit") ~= nil
 end
 
+-- The game's paths run right along signs and fences, too tight for a player
+-- on a mount. Moves each point a few steps away from whatever is beside it.
+local CLEARANCE = 3
+local function giveRoom(points)
+	local params = OverlapParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { LocalPlayer.Character }
+	params.RespectCanCollide = true
+	local roomy = {}
+	for index, point in ipairs(points) do
+		local spot = point.Position
+		if index > 1 and index < #points and point.Action ~= Enum.PathWaypointAction.Jump then
+			for _ = 1, 3 do
+				local closest, gap
+				for _, part in ipairs(Workspace:GetPartBoundsInRadius(spot + Vector3.new(0, 3, 0), CLEARANCE, params)) do
+					local half = part.Size / 2
+					local offset = part.CFrame:PointToObjectSpace(spot + Vector3.new(0, 3, 0))
+					local edge = part.CFrame:PointToWorldSpace(Vector3.new(
+						math.clamp(offset.X, -half.X, half.X),
+						math.clamp(offset.Y, -half.Y, half.Y),
+						math.clamp(offset.Z, -half.Z, half.Z)
+					))
+					local distance = flat(spot, edge)
+					-- Low things can be stepped over.
+					if edge.Y > spot.Y + 1.4 and distance > 0.05 and distance < CLEARANCE - 0.1 and (not gap or distance < gap) then
+						closest, gap = edge, distance
+					end
+				end
+				if not closest then
+					break
+				end
+				local away = (spot - closest) * Vector3.new(1, 0, 1)
+				spot += away.Unit * (CLEARANCE - gap)
+			end
+			if (spot - point.Position).Magnitude > 4 then
+				-- A narrow gap: the middle of it is as good as it gets.
+				spot = point.Position
+			end
+		end
+		roomy[index] = { Position = spot, Action = point.Action }
+	end
+	return roomy
+end
+
 -- Turns a path into as few long straight legs as fit between the walls, so
 -- the character runs smoothly instead of steering at every little point.
 local function straighten(points)
@@ -372,7 +428,15 @@ local function straighten(points)
 				if point.Action == Enum.PathWaypointAction.Jump or math.abs(line.Y) > 1.5 or line.Magnitude > 90 then
 					break
 				end
-				if not Workspace:Spherecast(points[from].Position + lift, 2, line, params) then
+				-- The wide check misses a fence you already touch, so thin lines at
+				-- both shoulders look for that one.
+				local start = points[from].Position + Vector3.new(0, 2, 0)
+				local side = line.Magnitude > 0.1 and line.Unit:Cross(Vector3.yAxis) * 1.4 or Vector3.zero
+				if not Workspace:Spherecast(points[from].Position + lift, 2, line, params)
+					and not Workspace:Spherecast(points[from].Position + Vector3.new(0, 5.5, 0), 1.5, line, params)
+					and not Workspace:Raycast(start, line, params)
+					and not Workspace:Raycast(start + side, line, params)
+					and not Workspace:Raycast(start - side, line, params) then
 					to = ahead
 				end
 			end
@@ -381,6 +445,111 @@ local function straighten(points)
 		from = to
 	end
 	return legs
+end
+
+local function findPath(from, to)
+	-- Riding a mount makes you too tall for signs and low branches.
+	for _, radius in ipairs({ 3, 2, 1.5 }) do
+		local ok, points = pcall(function()
+			local path = PathfindingService:CreatePath({ AgentRadius = radius, AgentHeight = radius > 1.5 and 8 or 5, AgentCanJump = true, WaypointSpacing = 5 })
+			path:ComputeAsync(from, to)
+			return path.Status == Enum.PathStatus.Success and path:GetWaypoints() or {}
+		end)
+		if ok and #points > 1 then
+			return points
+		end
+	end
+	return {}
+end
+
+-- The game's paths like to hop your fences, which a mount cannot do. Your
+-- plot has a front gate and a pen gate, both in the middle: go through those.
+local plotGates = {}
+local function gatesBetween(from, to)
+	local plot = myPlot()
+	if not plot then
+		return {}
+	end
+	local info = plotGates[plot]
+	if not info then
+		local ok, built = pcall(function()
+			local pen = GameZones.pen(plot)
+			local origin = BaseLayout.point(pen.frame, 0, 0, 0)
+			local scale = (BaseLayout.point(pen.frame, 0, 1, 0) - origin).Magnitude
+			local inward = (BaseLayout.point(pen.frame, 0, 1, 0) - origin).Unit
+			local total, count = 0, 0
+			for _, name in ipairs({ "Frente_A", "Frente_B" }) do
+				for _, part in ipairs(plot.Decor.Cerca[name]:GetChildren()) do
+					if part:IsA("BasePart") then
+						total += (part.Position - origin):Dot(inward)
+						count += 1
+					end
+				end
+			end
+			return { origin = origin, inward = inward, lines = { total / count, pen.d1 * scale } }
+		end)
+		elevate()
+		if not ok then
+			return {}
+		end
+		info = built
+		plotGates[plot] = info
+	end
+	local function place(position)
+		local offset = (position - info.origin) * Vector3.new(1, 0, 1)
+		local depth = offset:Dot(info.inward)
+		return depth, (offset - info.inward * depth).Magnitude
+	end
+	local startDepth, startSide = place(from)
+	local endDepth, endSide = place(to)
+	local entering = endDepth > startDepth
+	if (entering and endSide or startSide) > 48 then
+		return {}
+	end
+	local stops = {}
+	for _, line in ipairs(info.lines) do
+		if (startDepth - line) * (endDepth - line) < 0 then
+			local before = info.origin + info.inward * (line - 5)
+			local after = info.origin + info.inward * (line + 5)
+			-- Already standing in the gateway: only the far side matters.
+			local near = entering and before or after
+			local pair = { near, entering and after or before }
+			if math.abs(startDepth - line) < 6 and startSide < 4 then
+				table.remove(pair, 1)
+			end
+			if entering then
+				table.move(pair, 1, #pair, #stops + 1, stops)
+			else
+				table.move(stops, 1, #stops, #pair + 1)
+				table.move(pair, 1, #pair, 1, stops)
+			end
+		end
+	end
+	for index, stop in ipairs(stops) do
+		stops[index] = Vector3.new(stop.X, from.Y, stop.Z)
+	end
+	return stops
+end
+
+local function route(from, to)
+	local stops = gatesBetween(from, to)
+	if #stops > 0 then
+		table.insert(stops, to)
+		local all, at = {}, from
+		for _, stop in ipairs(stops) do
+			local leg = findPath(at, stop)
+			if #leg < 2 then
+				all = nil
+				break
+			end
+			table.move(leg, #all == 0 and 1 or 2, #leg, #all + 1, all)
+			at = stop
+		end
+		if all then
+			return all
+		end
+	end
+	return findPath(from, to)
 end
 
 -- Walks to goal. keepGoing() returning false ends it early.
@@ -395,20 +564,11 @@ local function walkTo(goal, near, timeout, keepGoing)
 		if flat(root.Position, goal) <= near then
 			return true
 		end
-		local points = {}
-		for _, radius in ipairs({ 2.5, 1.5 }) do
-			pcall(function()
-				local path = PathfindingService:CreatePath({ AgentRadius = radius, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 5 })
-				path:ComputeAsync(root.Position, goal)
-				if path.Status == Enum.PathStatus.Success then
-					points = path:GetWaypoints()
-				end
-			end)
-			if #points > 1 then
-				break
-			end
+		local points = route(root.Position, goal)
+		points = giveRoom(points)
+		if stuckCount == 0 then
+			points = straighten(points)
 		end
-		points = straighten(points)
 		local index = 2
 		local lastSpot, lastCheck = root.Position, os.clock()
 		while running() and os.clock() < deadline do
@@ -513,6 +673,29 @@ local function isUp(tree)
 		and (owner == nil or owner == LocalPlayer.UserId)
 end
 
+local function mutationWorth(tree)
+	local worth = 1
+	pcall(function()
+		worth = GameConfig.fruitXPMultiplier(tree:GetAttribute("Mutation"))
+	end)
+	elevate()
+	local giant = tonumber(tree:GetAttribute("Giant")) or 0
+	return (tonumber(worth) or 1) * (1 + giant / 100)
+end
+
+-- Some quests ask for mutated fruit. Any zone will do for those.
+local function wantsMutation()
+	local ok, list = pcall(function()
+		return HttpService:JSONDecode(LocalPlayer:GetAttribute("Quests"))
+	end)
+	for _, quest in ipairs(ok and type(list) == "table" and list or {}) do
+		if type(quest) == "table" and quest.done ~= true and string.find(tostring(quest.id), "Mutat", 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
 local function pickTree()
 	local root = rootPart()
 	if not root then
@@ -525,6 +708,22 @@ local function pickTree()
 				if isUp(tree) and string.find(tostring(tree:GetAttribute("Mutation")), "Chocolate", 1, true) then
 					return tree
 				end
+			end
+		end
+	end
+	if STATE.mutatedFirst == true then
+		for index = best, wantsMutation() and 1 or best, -1 do
+			local pick, top
+			for _, tree in ipairs(standingTrees(index)) do
+				if isUp(tree) then
+					local worth = mutationWorth(tree)
+					if worth > 1 and (not top or worth > top) then
+						pick, top = tree, worth
+					end
+				end
+			end
+			if pick then
+				return pick
 			end
 		end
 	end
@@ -555,6 +754,11 @@ local myFruit = setmetatable({}, { __mode = "k" })
 local fruitDue = 0
 local function stepChop()
 	if curtainShut() then
+		return false
+	end
+	-- Not enough time left to fell a tree and get out before the forest shuts.
+	local closes = tonumber(ReplicatedStorage.EggGame.Trees:GetAttribute("CurtainNextClose"))
+	if closes and closes - Workspace:GetServerTimeNow() < 40 then
 		return false
 	end
 	local tree = pickTree()
@@ -916,6 +1120,17 @@ local function stepTakeEgg()
 end
 
 local boughtAt = {}
+local function jsonList(name)
+	local raw = LocalPlayer:GetAttribute(name)
+	if type(raw) ~= "string" or raw == "" then
+		return {}
+	end
+	local ok, list = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	return ok and type(list) == "table" and list or {}
+end
+
 local function canSpend(key, price)
 	price = tonumber(price) or -1
 	if price < 0 or cash() < price then
@@ -977,6 +1192,11 @@ local function stepGarden()
 		local kind = sign:GetAttribute("Kind")
 		local price = tonumber(sign:GetAttribute("Price")) or -1
 		local points = tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0
+		local axe = STATE.autoAxes == true and GameConfig.Axes.List[(tonumber(LocalPlayer:GetAttribute("AxeLevel")) or 0) + 1]
+		if axe and axe.Price <= price * 4 then
+			-- Axes are the better use of points early on.
+			price = -1
+		end
 		if (kind == "Speed" or kind == "Luck") and sign:GetAttribute("Locked") ~= true and price > 0 and points >= price and os.clock() - (boughtAt["garden" .. kind] or -60) >= 60 then
 			boughtAt["garden" .. kind] = os.clock()
 			local nextLevel = (tonumber(sign:GetAttribute("Level")) or 0) + 1
@@ -989,6 +1209,112 @@ local function stepGarden()
 			pause(1.15, 1.4)
 			if running() and invoke("Garden", unlocking and "Unlock" or "Upgrade", kind, nextLevel) == true then
 				STATE.detail = string.format("Garden %s to level %d", kind, nextLevel)
+			end
+			return true
+		end
+	end
+	return false
+end
+
+-- Shops: axes cost time points, trails and mounts cost cash. Every one of
+-- them multiplies strength. Nothing here can spend Robux.
+local SharedConfig = require(ReplicatedStorage.Shared.Config)
+local Mounts = require(ReplicatedStorage.EggGame.Mounts)
+elevate()
+
+local function shopReady(key)
+	return os.clock() - (boughtAt[key] or -600) > 45
+end
+
+local function visitShop(key, position, flag, what)
+	boughtAt[key] = os.clock()
+	STATE.detail = "Walking to buy the " .. what
+	if not walkTo(position, 8, 60, function()
+		return STATE[flag] == true
+	end) then
+		return false
+	end
+	pause(0.4, 1)
+	return true
+end
+
+local function nextTrail()
+	local owned = {}
+	for _, key in ipairs(jsonList("Trails")) do
+		owned[tostring(key)] = true
+	end
+	local pick
+	local money = cash()
+	for _, trail in ipairs(SharedConfig.Trails) do
+		if owned[trail.Key] then
+			pick = nil
+		elseif (tonumber(trail.Price) or math.huge) <= money then
+			pick = trail
+		end
+	end
+	return pick
+end
+
+local function nextMount()
+	local shop = Workspace.Lobby:FindFirstChild("MountShop")
+	local have = tonumber(LocalPlayer:GetAttribute("MountBonus")) or 1
+	local owned = "," .. tostring(LocalPlayer:GetAttribute("MountsOwned") or "") .. ","
+	local pick
+	for key in string.gmatch(tostring(shop and shop:GetAttribute("OnSale") or ""), "[^,]+") do
+		local mount
+		for _, entry in ipairs(Mounts.List) do
+			if entry.Key == key then
+				mount = entry
+			end
+		end
+		local price = mount and tonumber(mount.Price)
+		if price and price > 0 and price <= cash() and mount.Bonus > have and not string.find(owned, "," .. key .. ",", 1, true) and (not pick or mount.Bonus > pick.Bonus) then
+			pick = mount
+		end
+	end
+	return pick, shop
+end
+
+local function stepShops()
+	if LocalPlayer:GetAttribute("TutorialStep") ~= nil then
+		return false
+	end
+	if STATE.autoAxes == true and shopReady("axe") then
+		local level = tonumber(LocalPlayer:GetAttribute("AxeLevel")) or 0
+		local axe = GameConfig.Axes.List[level + 1]
+		local shop = Workspace.Lobby:FindFirstChild("AxeShop")
+		if axe and shop and (tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0) >= axe.Price then
+			if visitShop("axe", shop:GetPivot().Position, "autoAxes", axe.Name) and invoke("AxeShop", "Buy", level + 1) == true then
+				STATE.say("Bought an axe", axe.Name .. ", " .. axe.Bonus .. "x strength")
+				boughtAt.axe = nil
+			end
+			return true
+		end
+	end
+	if STATE.autoTrails == true and shopReady("trail") then
+		local trail = nextTrail()
+		local shop = Workspace:FindFirstChild("TrailShop")
+		local pad = shop and shop:GetAttribute("Pad")
+		if trail and typeof(pad) == "Vector3" then
+			if visitShop("trail", pad, "autoTrails", trail.Key .. " trail") then
+				fire("Trail", "buy", trail.Key)
+				pause(1, 1.5)
+				if table.find(jsonList("Trails"), trail.Key) then
+					STATE.say("Bought a trail", trail.Key .. ", " .. GameConfig.trailForce(trail.Key) .. "x training")
+				end
+			end
+			return true
+		end
+	end
+	if STATE.autoMounts == true and shopReady("mount") then
+		local mount, shop = nextMount()
+		if mount then
+			if visitShop("mount", shop:GetPivot().Position, "autoMounts", mount.DisplayName) and invoke("MountShop", "Buy", mount.Key) == true then
+				pause(0.8, 1.4)
+				if LocalPlayer:GetAttribute("EquippedMount") ~= mount.Key then
+					invoke("MountShop", "Equip", mount.Key)
+				end
+				STATE.say("Bought a mount", mount.DisplayName .. ", " .. mount.Bonus .. "x strength")
 			end
 			return true
 		end
@@ -1152,17 +1478,7 @@ local function notify(title, message)
 		pcall(STATE.toast, { title = tostring(title), message = tostring(message or "") })
 	end
 end
-
-local function jsonList(name)
-	local raw = LocalPlayer:GetAttribute(name)
-	if type(raw) ~= "string" or raw == "" then
-		return {}
-	end
-	local ok, list = pcall(function()
-		return HttpService:JSONDecode(raw)
-	end)
-	return ok and type(list) == "table" and list or {}
-end
+STATE.say = notify
 
 local indexAt = {}
 local lastGift = -1800
@@ -1198,10 +1514,27 @@ function STATE.redeemCode(text)
 		return "Type a code first"
 	end
 	local result, extra = invoke("Code", text)
-	if result == true or result == "ok" or extra == true then
+	if result == "Done" then
 		return "Redeemed"
+	elseif result == "Used" then
+		return "You already used that one"
+	elseif result == "Wrong" then
+		return "Wrong or ended code"
 	end
-	return tostring(extra or result or "That code was not accepted")
+	return "Not accepted. Wait a moment and try again"
+end
+
+-- Known codes, each worth a boost. Used or ended ones just say so.
+local CODES = { "CHOCOTRADE", "200FRUITS", "METEOR", "SANTA" }
+function STATE.redeemAll()
+	local worked = 0
+	for _, code in ipairs(CODES) do
+		if STATE.redeemCode(code) == "Redeemed" then
+			worked += 1
+		end
+		pause(1.5, 2.2)
+	end
+	return worked > 0 and string.format("%d of %d codes worked", worked, #CODES) or "All of them are already used or ended"
 end
 
 local function pulseAntiAfk()
@@ -1267,7 +1600,7 @@ end
 -- The game gives a free Christmas spin during the first 10 minutes of an hour.
 local lastSpin = -60
 local function stepSpin()
-	local spins = tonumber(LocalPlayer:GetAttribute("ChristmasSpins")) or 0
+	local spins = tonumber(LocalPlayer:GetAttribute("HolidaySpins")) or 0
 	if spins > 0 and os.clock() - lastSpin > 20 then
 		lastSpin = os.clock()
 		local result = invoke("HolidaySpin", "spin")
@@ -1276,6 +1609,47 @@ local function stepSpin()
 		end
 	end
 end
+
+-- Opens your own holiday gifts once their timer is up. Never the paid button.
+local CollectionService = game:GetService("CollectionService")
+local giftAt = {}
+local function stepGifts()
+	for _, gift in ipairs(CollectionService:GetTagged("PenGift")) do
+		local id = gift:GetAttribute("GiftId")
+		local prompt = gift:FindFirstChild("OpenPrompt", true)
+		if type(id) == "string" and gift:GetAttribute("OwnerUserId") == LocalPlayer.UserId and gift:GetAttribute("OpenedAt") == nil and prompt and prompt.Enabled and os.clock() - (giftAt[id] or -60) > 60 then
+			giftAt[id] = os.clock()
+			fire("HolidayGifts", "Open", id)
+			noteActivity("Opened a holiday gift")
+			return
+		end
+	end
+end
+
+local moonAt = -60
+local function stepMoonEgg()
+	for _, model in ipairs(CollectionService:GetTagged("MoonEgg")) do
+		local ends = model:GetAttribute("Ends")
+		if model:GetAttribute("Owner") == LocalPlayer.UserId and type(ends) == "number" and ends <= Workspace:GetServerTimeNow() and model:GetAttribute("Opening") ~= true and os.clock() - moonAt > 60 then
+			moonAt = os.clock()
+			fire("MoonEgg", "open")
+			noteActivity("Opened the free Moon Egg")
+		end
+	end
+end
+
+-- Bubbles that pop up while you train multiply that hit. Only the free ones:
+-- a paid bubble comes with an item name.
+table.insert(runtime.connections, remotes:WaitForChild("TrainPop").OnClientEvent:Connect(function(kind, id, _, paid)
+	if kind == "Show" and paid == nil and STATE.autoPops == true and running() then
+		task.delay(dice:NextNumber(0.6, 1.8), function()
+			if running() and STATE.autoPops == true then
+				fire("TrainPop", id)
+				STATE.pops = (STATE.pops or 0) + 1
+			end
+		end)
+	end
+end))
 
 -- The one thing that moves your character. Each job returns true if it did
 -- something, so only one of them ever runs at a time.
@@ -1290,6 +1664,9 @@ local function stepBody()
 		return
 	end
 	if STATE.autoFeed == true and (stepFeed() or stepPickUp()) then
+		return
+	end
+	if stepShops() then
 		return
 	end
 	if STATE.autoUpgrade == true and stepGarden() then
@@ -1332,6 +1709,8 @@ task.spawn(function()
 			{ "autoQuests", stepQuests },
 			{ "autoSpin", stepSpin },
 			{ "autoDaily", stepRewards },
+			{ "autoDaily", stepMoonEgg },
+			{ "autoGifts", stepGifts },
 		}) do
 			if STATE[job[1]] == true then
 				local ok, err = pcall(job[2])
@@ -1384,7 +1763,7 @@ local KEY_OPTIONS = { "RightControl", "RightShift", "LeftControl", "LeftAlt", "H
 local HIDE_KEYS = { "End", "Home", "Insert", "Delete", "PageDown", "F8", "F9" }
 local SIZE_OPTIONS = { "Compact", "Normal", "Large" }
 local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
-local RECOMMENDED = { autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoQuests = true, antiAfk = true, notifications = true }
+local RECOMMENDED = { autoAxes = true, autoTrails = true, autoMounts = true, autoPops = true, mutatedFirst = true, autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoQuests = true, antiAfk = true, notifications = true }
 
 local function installHub()
 	local WindUI = loadWindUI()
@@ -1821,6 +2200,8 @@ local function installHub()
 		local chopBox = section(chopTab, "Trees", "axe")
 		toggle(chopBox, "Auto Chop", "autoChop", "Walks to the best zone your strength can handle and chops the trees there. When those are down it trains, or drops back a zone if training is off.")
 		toggle(chopBox, "Auto Train", "autoTrain", "Walks to your training log when there are no trees left. This raises your strength for the next zone.")
+		toggle(chopBox, "Mutated Trees First", "mutatedFirst", "Goes for mutated and giant trees in your best zone. Their fruit is worth more. Uses older zones too when a quest asks for mutated fruit.")
+		toggle(chopBox, "Pop Training Bubbles", "autoPops", "Pops the free multiplier bubbles while you train. Never the ones that cost Robux.")
 		chopInfo = info(chopBox, "This swing", "Waiting for a tree.")
 	end
 
@@ -1837,6 +2218,7 @@ local function installHub()
 		local xmasBox = section(eventTab, "Christmas (ends January 7)", "tree-pine")
 		toggle(xmasBox, "Chocolate Trees First", "chocolateFirst", "Goes for Chocolate trees before any other. They drop the chocolate for the Christmas Shop.")
 		toggle(xmasBox, "Free Christmas Spins", "autoSpin", "Uses the spins the game gives you for free. Never buys any.")
+		toggle(xmasBox, "Open Holiday Gifts", "autoGifts", "Opens the gifts in your pen when their timer runs out. Never pays to skip it.")
 		info(xmasBox, "Christmas Shop", "The hub saves your chocolate. You pick what to buy.")
 	end
 
@@ -1848,10 +2230,22 @@ local function installHub()
 	end
 
 	do
+		local boostBox = section(upTab, "Strength boosts", "zap")
+		toggle(boostBox, "Buy Axes", "autoAxes", "Buys the next axe with time points. Each one makes you stronger, up to 2.75x.")
+		toggle(boostBox, "Buy Trails", "autoTrails", "Buys the best trail you can afford with cash. Trails speed up training.")
+		toggle(boostBox, "Buy Mounts", "autoMounts", "Buys and rides a better mount when the shop has one you can afford with cash.")
+	end
+
+	do
 		local rewardBox = section(rewardTab, "Free stuff", "gift")
 		toggle(rewardBox, "Auto Daily", "autoDaily", "Claims the daily gift when the game will give it.")
 		toggle(rewardBox, "Auto Quests", "autoQuests", "Claims a quest as soon as the bar is full.")
-		info(rewardBox, "Comes with Auto Daily", "The free chest, any index reward you have unlocked, and offline cash. Robux buttons are never pressed.")
+		info(rewardBox, "Comes with Auto Daily", "The free chest, the free Moon Egg, any index reward you have unlocked, and offline cash. Robux buttons are never pressed.")
+		button(rewardBox, "Redeem All Codes", "Tries every known code. Most give 2x strength and cash for 10 minutes, so use it while you farm.", "ticket", function()
+			task.spawn(function()
+				notify("Codes", STATE.redeemAll())
+			end)
+		end)
 		pcall(function()
 			rewardBox:Input({
 				Title = "Redeem A Code",
