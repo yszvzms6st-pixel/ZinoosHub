@@ -96,7 +96,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.14.0",
+	version = "1.15.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -204,6 +204,10 @@ local function readConfig()
 			if type(saved[key]) == "string" and saved[key] ~= "" then
 				STATE[field] = saved[key]
 			end
+		end
+		-- The old name sounded like "chop the giants as well".
+		if STATE.treeGiant == "Every giant" then
+			STATE.treeGiant = "Only giants"
 		end
 	end
 end
@@ -433,11 +437,11 @@ function NAV.zoneSpot(index)
 	return NAV.known[low] + step * (index - low)
 end
 
-function NAV.loadAround(key, spot, ready)
+function NAV.loadAround(key, spot, ready, every)
 	if ready() then
 		return true
 	end
-	if not spot or os.clock() - (NAV.asked[key] or -60) < 15 then
+	if not spot or os.clock() - (NAV.asked[key] or -60) < (every or 15) then
 		return false
 	end
 	NAV.asked[key] = os.clock()
@@ -452,12 +456,34 @@ function NAV.loadAround(key, spot, ready)
 	return ready()
 end
 
+function NAV.zoneReady(index)
+	local zone = zoneFolder(index)
+	local trees = zone and zone:FindFirstChild("Trees")
+	return trees ~= nil and #trees:GetChildren() > 0
+end
+-- The game drops a far zone again seconds after loading it, so ask often.
 function NAV.zoneLoaded(index)
 	return NAV.loadAround("zone" .. index, NAV.zoneSpot(index), function()
-		local zone = zoneFolder(index)
-		local trees = zone and zone:FindFirstChild("Trees")
-		return trees ~= nil and #trees:GetChildren() > 0
-	end)
+		return NAV.zoneReady(index)
+	end, 3)
+end
+
+-- Trees only grow back when the forest shuts. A zone seen with none standing
+-- stays that way until then, loaded or not.
+NAV.bare = {}
+function NAV.zoneState(index)
+	local round = ReplicatedStorage.EggGame.Trees:GetAttribute("CurtainNextClose") or 0
+	if NAV.bare[index] == round then
+		return "bare"
+	end
+	if not NAV.zoneLoaded(index) then
+		return "far"
+	end
+	if #standingTrees(index) == 0 then
+		NAV.bare[index] = round
+		return "bare"
+	end
+	return "ready"
 end
 
 -- Chopping is no use without the fruit, so Auto Chop brings it home as well.
@@ -1251,7 +1277,7 @@ end
 
 -- Your picks: which trees to chop, which fruit to keep, when an egg comes out.
 local PICKS = { worth = {}, KINDS = { "Every tree", "Mutated or giant" }, KEEP = { "Feed everything", "Mutated or giant" } }
-PICKS.GIANTS = { "Any size", "Every giant", "150% or bigger", "200% or bigger", "300% or bigger", "500% or bigger", "800% or bigger" }
+PICKS.GIANTS = { "Any size", "Only giants", "150% or bigger", "200% or bigger", "300% or bigger", "500% or bigger", "800% or bigger" }
 PICKS.KEEP_GIANTS = { "Do not keep", "Every giant", "150% or bigger", "200% or bigger", "300% or bigger", "500% or bigger", "800% or bigger" }
 PICKS.COUNTS = { "Any number", "1 or more", "2 or more", "3 or more", "4 or more", "5 or more", "6 or more", "8 or more", "10 or more", "12 or more", "15 or more" }
 PICKS.EGGS = { "When growing gets slow" }
@@ -1371,7 +1397,7 @@ local function pickTree()
 	end
 	local chosen = NAV.chosenZone()
 	local best = chosen or bestZoneIndex()
-	local loaded = NAV.zoneLoaded(best)
+	local state = NAV.zoneState(best)
 	if STATE.chocolateFirst == true then
 		for index = best, chosen or 1, -1 do
 			for _, tree in ipairs(standingTrees(index)) do
@@ -1396,12 +1422,22 @@ local function pickTree()
 		end
 	end
 	local picky = not PICKS.anyTree()
+	if not chosen and not picky then
+		local tree = PICKS.questTree(best)
+		if tree then
+			return tree
+		end
+	end
 	if on("mutatedFirst") then
 		for index = best, not chosen and wantsMutation() and 1 or best, -1 do
 			local pick, top
 			for _, tree in ipairs(standingTrees(index)) do
 				if isUp(tree) and (not picky or PICKS.tree(tree)) then
 					local worth = mutationWorth(tree)
+					if index < best and #PICKS.parts(tree:GetAttribute("Mutation")) == 0 then
+						-- A giant from an easy zone brings the egg no mutation.
+						worth = 1
+					end
 					if worth > 1 and (not top or worth > top) then
 						pick, top = tree, worth
 					end
@@ -1412,10 +1448,22 @@ local function pickTree()
 			end
 		end
 	end
+	-- Too far away to be loaded: walk there. Never settle for a tree next door,
+	-- its fruit is worth next to nothing.
+	if state == "far" and NAV.zoneSpot(best) and os.clock() >= (NAV.farWait or 0) then
+		return nil, best
+	end
 	-- Older zones give a fraction of the XP, so with training on the time is
-	-- better spent getting stronger. A zone that will not load yet does once
-	-- you chop your way closer to it.
-	local lowest = loaded and (chosen or (on("autoTrain") and not picky)) and best or chosen or 1
+	-- better spent getting stronger. One zone back still helps an egg that is
+	-- nearly there.
+	local lowest = chosen or 1
+	if not chosen and on("autoTrain") and not picky then
+		local left = NAV.fruitLeft()
+		lowest = left and left <= 8 and math.max(1, best - 1) or best
+		if lowest < best then
+			NAV.zoneState(lowest)
+		end
+	end
 	for index = best, lowest, -1 do
 		local nearest, gap
 		for _, tree in ipairs(standingTrees(index)) do
@@ -1447,7 +1495,17 @@ local function stepChop()
 	if closes and closes - Workspace:GetServerTimeNow() < 40 then
 		return false
 	end
-	local tree = pickTree()
+	local tree, far = pickTree()
+	if far then
+		STATE.detail = "Walking to " .. tostring(Trees.Zones[far].Name)
+		walkTo(NAV.zoneSpot(far), 30, 60, function()
+			return on("autoChop") and not NAV.zoneReady(far) and not curtainShut()
+		end)
+		if not NAV.zoneReady(far) then
+			NAV.farWait = os.clock() + 20
+		end
+		return true
+	end
 	if not tree then
 		return false
 	end
@@ -1513,8 +1571,14 @@ function NAV.trainShare()
 	elseif picked ~= "Automatic" then
 		return 0
 	end
-	-- A strength boost is running: do not spend it on walking about.
 	local boost = NAV.trainBoost()
+	-- A few more fruit and an egg levels up. Better pets pay for far more
+	-- strength than the log gives in that time, so chop first.
+	local fruit = NAV.fruitLeft()
+	if boost < 4 and fruit and fruit <= 8 then
+		return 0
+	end
+	-- A strength boost is running: do not spend it on walking about.
 	if boost > 1 and nextZoneNeed() then
 		return boost >= 4 and 0.9 or 0.75
 	end
@@ -1550,6 +1614,19 @@ function NAV.trainTurn()
 	return NAV.trainNow == true
 end
 
+-- True while trees stand in your zone that your own picks leave alone.
+function NAV.skipsTrees()
+	if PICKS.anyTree() or curtainShut() then
+		return false
+	end
+	for _, tree in ipairs(standingTrees(NAV.chosenZone() or bestZoneIndex())) do
+		if isUp(tree) and not PICKS.tree(tree) then
+			return true
+		end
+	end
+	return false
+end
+
 -- Training: standing on the pad is all it takes. Stand beside the log, never
 -- in it, or the character gets wedged.
 local trainSide
@@ -1568,6 +1645,9 @@ local function stepTrain()
 		STATE.detail = string.format("Training for %s (%s / %s strength)", name, tostring(math.floor(force())), tostring(math.floor(need)))
 	else
 		STATE.detail = "Training, every zone is already open"
+	end
+	if on("autoChop") and NAV.skipsTrees() then
+		STATE.detail = "Training. Normal trees are skipped, see Skip Normal Trees in Chop"
 	end
 	local away = flat(root.Position, spot.Position)
 	if LocalPlayer:GetAttribute("Training") == true and away > 4.4 then
@@ -1616,6 +1696,29 @@ local function eggNeeds(item)
 		return nil
 	end
 	return math.max(0, goal - (tonumber(item:GetAttribute("EggXP")) or 0))
+end
+
+function NAV.zoneFruitXP()
+	local zone = Trees.Zones[NAV.chosenZone() or bestZoneIndex()]
+	local ok, fruit = pcall(GameConfig.fruit, zone and zone.Fruit)
+	elevate()
+	return ok and type(fruit) == "table" and tonumber(fruit.XP) or 0
+end
+
+-- How many plain fruit from your zone the closest egg still needs.
+function NAV.fruitLeft()
+	local worth = NAV.zoneFruitXP()
+	if worth <= 0 or not on("autoChop") or not on("autoFeed") then
+		return nil
+	end
+	local least
+	for _, item in ipairs(incubators()) do
+		local need = eggNeeds(item)
+		if need then
+			least = math.min(least or math.huge, need / worth)
+		end
+	end
+	return least
 end
 
 NAV.FEED = { "Best egg", "Closest to its next level", "Lowest egg", "Share between them", "Incubator 1", "Incubator 2", "Incubator 3", "Incubator 4" }
@@ -1910,6 +2013,9 @@ local function eggDone(item)
 	if picked ~= nil then
 		return picked
 	end
+	if PICKS.questEgg(item) then
+		return true
+	end
 	if eggIndex(item) < 2 or not pace then
 		return false
 	end
@@ -2136,21 +2242,117 @@ function PICKS.questTrail()
 	return nil
 end
 
--- True when feeding this fruit finishes one of your quests.
-function PICKS.questFruit(mutation, giant)
-	local parts = string.split(tostring(mutation or ""), "+")
+-- Quests that want a certain fruit in the egg. Only three quests are open at
+-- a time, so one left undone keeps all the bigger rewards behind it shut.
+function PICKS.fruitQuests()
+	local list = {}
 	for _, quest in ipairs(on("autoQuests") and jsonList("Quests") or {}) do
 		local entry = type(quest) == "table" and quest.done ~= true and QuestBook.ById[quest.id]
-		if entry and entry.Kind == "FedGiant" and (tonumber(giant) or 0) >= (tonumber(entry.MinGiant) or math.huge) then
+		if entry and (entry.Kind == "FedGiant" or entry.Kind == "FedMutation" or entry.Kind == "FedMutated" or entry.Kind == "ZoneFruit") then
+			table.insert(list, entry)
+		end
+	end
+	return list
+end
+function PICKS.questWants(entry, fruit, mutation, giant)
+	if entry.Kind == "ZoneFruit" then
+		return fruit ~= nil and fruit == entry.Fruit
+	elseif entry.Kind == "FedGiant" then
+		return (tonumber(giant) or 0) >= (tonumber(entry.MinGiant) or math.huge)
+	end
+	local parts = PICKS.parts(mutation)
+	if entry.Kind == "FedMutated" then
+		return #parts > 0
+	end
+	for _, wanted in ipairs(entry.Mutations or {}) do
+		if table.find(parts, wanted) then
 			return true
 		end
-		for _, wanted in ipairs(entry and entry.Kind == "FedMutation" and entry.Mutations or {}) do
-			if table.find(parts, wanted) then
+	end
+	return false
+end
+
+-- Quests that want an egg hatched or put in the pen hold up the rest too.
+-- Your weakest egg that counts does the job, unless one is hatching already.
+function PICKS.questEgg(item)
+	if penEggs() > 0 then
+		return false
+	end
+	local function value(egg)
+		local count = #PICKS.parts(egg:GetAttribute("EggMutation")) + ((tonumber(egg:GetAttribute("EggGiant")) or 0) > 0 and 1 or 0)
+		return eggIndex(egg), count, tonumber(egg:GetAttribute("EggXP")) or 0
+	end
+	for _, quest in ipairs(on("autoQuests") and jsonList("Quests") or {}) do
+		local entry = type(quest) == "table" and quest.done ~= true and QuestBook.ById[quest.id]
+		if entry and (entry.Kind == "HatchEgg" or entry.Kind == "PenEgg") then
+			local ok, tier = pcall(GameConfig.eggIndex, entry.Tier)
+			elevate()
+			tier = ok and tonumber(tier)
+			local pick, top
+			for _, egg in ipairs(tier and incubators() or {}) do
+				local level, count, xp = value(egg)
+				-- Not an egg far above what is asked, that one can keep growing.
+				if level >= tier and level <= tier + 3 and count >= (tonumber(entry.MinMutations) or 0) then
+					local score = level * 100 + count + xp / 1e30
+					if not top or score < top then
+						pick, top = egg, score
+					end
+				end
+			end
+			if pick == item then
 				return true
 			end
 		end
 	end
 	return false
+end
+
+-- True when feeding this fruit helps one of your quests.
+function PICKS.questFruit(mutation, giant, fruit)
+	for _, entry in ipairs(PICKS.fruitQuests()) do
+		if PICKS.questWants(entry, fruit, mutation, giant) then
+			return true
+		end
+	end
+	return false
+end
+
+-- The nearest tree whose fruit helps a quest, in any zone you can chop.
+function PICKS.questTree(best)
+	if not on("autoFeed") then
+		return nil
+	end
+	local root = rootPart()
+	local quests = PICKS.fruitQuests()
+	if not root or #quests == 0 then
+		return nil
+	end
+	for _, entry in ipairs(quests) do
+		local zone = entry.Kind == "ZoneFruit" and tonumber(entry.Zone)
+		if zone and zone < best then
+			NAV.zoneLoaded(zone)
+		end
+		if not zone or zone <= best then
+			local pick, gap
+			for index = zone or best, zone or 1, -1 do
+				for _, tree in ipairs(standingTrees(index)) do
+					if isUp(tree) then
+						local def = Trees.Zones[index]
+						if PICKS.questWants(entry, tree:GetAttribute("Fruit") or def and def.Fruit, tree:GetAttribute("Mutation"), tree:GetAttribute("Giant")) then
+							local distance = flat(tree:GetPivot().Position, root.Position)
+							if not gap or distance < gap then
+								pick, gap = tree, distance
+							end
+						end
+					end
+				end
+			end
+			if pick then
+				return pick
+			end
+		end
+	end
+	return nil
 end
 
 PICKS.MOUNTS, PICKS.mountRank = { "Any" }, {}
@@ -2649,16 +2851,37 @@ local function stepGifts()
 	end
 end
 
-local moonAt = -60
+-- The free Moon Egg comes back every 12 hours. It only opens from close by, so
+-- walk up to it first, and only say so once it really opened.
+local moonAt = -600
 local function stepMoonEgg()
+	if os.clock() < moonAt or LocalPlayer:GetAttribute("TutorialStep") ~= nil then
+		return false
+	end
 	for _, model in ipairs(CollectionService:GetTagged("MoonEgg")) do
-		local ends = model:GetAttribute("Ends")
-		if model:GetAttribute("Owner") == LocalPlayer.UserId and type(ends) == "number" and ends <= Workspace:GetServerTimeNow() and model:GetAttribute("Opening") ~= true and os.clock() - moonAt > 60 then
-			moonAt = os.clock()
-			fire("MoonEgg", "open")
-			noteActivity("Opened the free Moon Egg")
+		local ends = tonumber(model:GetAttribute("Ends"))
+		if model:GetAttribute("Owner") == LocalPlayer.UserId and ends and ends <= Workspace:GetServerTimeNow() and model:GetAttribute("Opening") ~= true then
+			moonAt = os.clock() + 120
+			STATE.detail = "Walking to your free Moon Egg"
+			local function opened()
+				return model.Parent == nil or model:GetAttribute("Opening") == true or (tonumber(model:GetAttribute("Ends")) or 0) > ends
+			end
+			if walkTo(model:GetPivot().Position, dice:NextNumber(7, 9), 60, function()
+				return on("autoDaily")
+			end) then
+				pause(0.4, 0.9)
+				if not holdPrompt(model:FindFirstChild("OpenMoonEgg", true), opened) then
+					fire("MoonEgg", "open")
+					pause(1.5, 2)
+				end
+				if opened() then
+					STATE.say("Moon Egg", "Opened your free Moon Egg")
+				end
+			end
+			return true
 		end
 	end
+	return false
 end
 
 -- Bubbles that pop up while you train multiply that hit. Only the free ones:
@@ -3376,13 +3599,29 @@ do
 			elevate()
 			local goal = gardenGoal[STATE.gardenGoal] or 2
 			-- A fruit that finishes a quest comes out early, unless you take it out yourself.
-			if not ok or (tonumber(worth) or 1) < goal and (goal == math.huge or not PICKS.questFruit(shown[2], shown[3])) then
+			local quest = goal ~= math.huge and PICKS.questFruit(shown[2], shown[3], shown[1])
+			if not ok then
 				return false
 			end
-			STATE.detail = "Taking the " .. tostring(shown[2]) .. " fruit out of the garden"
+			if (tonumber(worth) or 1) < goal and not quest then
+				-- Fruit from a zone you left behind: even at its goal it is worth
+				-- less than one plain fruit from your zone, so make room.
+				local known, fruit = pcall(GameConfig.fruit, shown[1])
+				elevate()
+				local xp = known and type(fruit) == "table" and tonumber(fruit.XP)
+				local waits = false
+				for _, entry in ipairs(PICKS.fruitQuests()) do
+					waits = waits or entry.Kind == "FedMutated"
+				end
+				if goal == math.huge or waits or not xp or xp * goal * (1 + (tonumber(shown[3]) or 0) / 100) >= NAV.zoneFruitXP() * 0.5 then
+					return false
+				end
+			end
+			STATE.detail = "Taking the " .. ((shown[2] or "Normal") == "Normal" and tostring(shown[1]) or tostring(shown[2]) .. " fruit") .. " out of the garden"
 		else
+			local least = NAV.zoneFruitXP() * 0.5
 			for _, fruit in ipairs(bagTools("Fruit")) do
-				if (fruit:GetAttribute("Mutation") or "Normal") == "Normal" and fruit:GetAttribute("GiantEggId") == nil and fruit:GetAttribute("Fruit") ~= "Chestnut" and fruit:GetAttribute("Locked") ~= true and not PICKS.keeps(fruit) and (not tool or (tonumber(fruit:GetAttribute("XP")) or 0) > (tonumber(tool:GetAttribute("XP")) or 0)) then
+				if (tonumber(fruit:GetAttribute("XP")) or 0) >= least and not PICKS.questFruit(fruit:GetAttribute("Mutation"), fruit:GetAttribute("Giant"), fruit:GetAttribute("Fruit")) and (fruit:GetAttribute("Mutation") or "Normal") == "Normal" and fruit:GetAttribute("GiantEggId") == nil and fruit:GetAttribute("Fruit") ~= "Chestnut" and fruit:GetAttribute("Locked") ~= true and not PICKS.keeps(fruit) and (not tool or (tonumber(fruit:GetAttribute("XP")) or 0) > (tonumber(tool:GetAttribute("XP")) or 0)) then
 					tool = fruit
 				end
 			end
@@ -3405,7 +3644,7 @@ do
 			pause(0.7, 1.1)
 			local action = tool and "Plant" or "Take"
 			if string.find(prompt.ActionText, action, 1, true) and holdPrompt(prompt) then
-				noteActivity(tool and "Planted a fruit in the garden" or "Took a mutated fruit from the garden")
+				noteActivity(tool and "Planted a fruit in the garden" or "Took the fruit out of the garden")
 				pause(0.8, 1.3)
 				rest("garden", 5)
 				return true
@@ -3915,6 +4154,9 @@ local function stepBody()
 	if on("autoHoliday") and EXTRA.stepHoliday() then
 		return
 	end
+	if on("autoDaily") and stepMoonEgg() then
+		return
+	end
 	if on("autoTake") and (stepPlaceEgg() or stepTakeEgg()) then
 		return
 	end
@@ -3999,7 +4241,6 @@ task.spawn(function()
 			{ "autoDaily", stepRewards },
 			{ "autoIndex", stepIndex },
 			{ "bestSkin", stepSkin },
-			{ "autoDaily", stepMoonEgg },
 			{ "autoGifts", stepGifts },
 		}) do
 			if on(job[1]) then
@@ -4525,9 +4766,9 @@ local function installHub()
 			STATE.chopZone = option
 		end)
 		pick(chopBox, "Trees To Chop", "Only chops trees with this mutation or a better one. It also looks in easier zones for them. When none are left it trains.", PICKS.KINDS, "treeKind")
-		pick(chopBox, "Giant Trees", "Only chops giant trees of this size and up. Goes together with Trees To Chop.", PICKS.GIANTS, "treeGiant")
+		pick(chopBox, "Skip Normal Trees", "Leave this on Any size to chop everything. Any other choice skips every normal tree and only chops giants of that size and up.", PICKS.GIANTS, "treeGiant")
 		toggle(chopBox, "Auto Train", "autoTrain", "Walks to your training log and trains. This raises your strength for the next zone.")
-		pick(chopBox, "Training Time", "How much of the time goes into training. Automatic trains about half the time while trees in your zone are still slow to chop, then chops first once they fall fast. While a strength boost runs it trains even more.", NAV.TRAIN_TIME, "trainTime")
+		pick(chopBox, "Training Time", "How much of the time goes into training. Automatic trains about half the time while trees in your zone are still slow to chop, and more while a strength boost runs. When an egg is only a few fruit from its next level it chops first.", NAV.TRAIN_TIME, "trainTime")
 		toggle(chopBox, "Mutated Trees First", "mutatedFirst", "Goes for mutated and giant trees in your best zone. Their fruit is worth more. Uses older zones too when a quest asks for mutated fruit.")
 		toggle(chopBox, "Pop Training Bubbles", "autoPops", "Pops the free multiplier bubbles while you train. Never the ones that cost Robux.")
 		chopInfo = info(chopBox, "Right now", "Waiting for a tree.")
@@ -4835,9 +5076,14 @@ local function installHub()
 end
 
 if running() then
-	local ok, err = xpcall(installHub, debug.traceback)
-	if not ok then
+	-- Loading right as you join can trip the menu up. Give it another go.
+	for try = 1, 3 do
+		local ok, err = xpcall(installHub, debug.traceback)
+		if ok or not running() then
+			break
+		end
 		warn("[Zinoos hub] " .. tostring(err))
+		task.wait(try * 1.5)
 	end
 end
 
