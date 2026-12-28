@@ -65,6 +65,7 @@ local STATE = {
 	autoSell = false,
 	gardenGoal = "Gold or better",
 	sellTier = "Common",
+	travelMode = "Walk",
 	antiAfk = true,
 	notifications = true,
 	hideOnStart = true,
@@ -76,7 +77,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.6.1",
+	version = "1.7.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -129,6 +130,7 @@ local TEXT_KEYS = {
 	WindTheme = "windTheme",
 	GardenGoal = "gardenGoal",
 	SellTier = "sellTier",
+	TravelMode = "travelMode",
 }
 
 local function readConfig()
@@ -584,6 +586,57 @@ local function route(from, to)
 	return findPath(from, to)
 end
 
+-- Teleport mode presses the game's own Base and Farm buttons when that is
+-- shorter. The server does the move, so it is a normal thing to see. It never
+-- sets your position itself, which is far easier to spot. The game ignores the
+-- buttons while you carry something, so that part is always on foot.
+local HOPS = { Trees = Vector3.new(64, 3, 39) }
+local lastHop = 0
+local function hopTowards(goal)
+	local root = rootPart()
+	if STATE.travelMode ~= "Teleport" or not root or os.clock() - lastHop < 4 then
+		return false
+	end
+	if carrying() or LocalPlayer:GetAttribute("CarriedGift") ~= nil or LocalPlayer:GetAttribute("TutorialStep") ~= nil then
+		return false
+	end
+	if not HOPS.Base then
+		local plot = myPlot()
+		local base = plot and plot:FindFirstChild("Base")
+		local spot = base and base:FindFirstChild("TrainingSpot", true)
+		HOPS.Base = spot and spot.Position or nil
+	end
+	local walk = flat(root.Position, goal)
+	local pick, left
+	for name, spot in pairs(HOPS) do
+		local rest = flat(spot, goal)
+		if walk - rest > 45 and (not left or rest < left) then
+			pick, left = name, rest
+		end
+	end
+	if not pick then
+		return false
+	end
+	lastHop = os.clock()
+	pause(0.15, 0.4)
+	local from = root.Position
+	fire("Travel", pick)
+	local waited = os.clock()
+	while running() and os.clock() - waited < 1.2 do
+		task.wait()
+		root = rootPart()
+		if root and flat(root.Position, from) > 25 then
+			HOPS[pick] = root.Position
+			STATE.hops = (STATE.hops or 0) + 1
+			pause(0.2, 0.45)
+			return true
+		end
+	end
+	-- It did not move you. Walk, and leave the button alone for a bit.
+	lastHop = os.clock() + 20
+	return false
+end
+
 -- Walks to goal. keepGoing() returning false ends it early.
 local stuckCount = 0
 local function walkTo(goal, near, timeout, keepGoing)
@@ -596,6 +649,12 @@ local function walkTo(goal, near, timeout, keepGoing)
 		if flat(root.Position, goal) <= near then
 			return true
 		end
+		if hopTowards(goal) then
+			root = rootPart()
+			if not root then
+				return false
+			end
+		end
 		local points = route(root.Position, goal)
 		points = giveRoom(points)
 		if stuckCount == 0 then
@@ -603,7 +662,15 @@ local function walkTo(goal, near, timeout, keepGoing)
 		end
 		local index = 2
 		local lastSpot, lastCheck = root.Position, os.clock()
+		local wasCarrying = carrying() or LocalPlayer:GetAttribute("CarriedGift") ~= nil
 		while running() and os.clock() < deadline do
+			if wasCarrying and not carrying() and LocalPlayer:GetAttribute("CarriedGift") == nil then
+				-- Out of the forest with it: teleporting works again.
+				wasCarrying = false
+				if hopTowards(goal) then
+					break
+				end
+			end
 			root, humanoid = rootPart(), humanoidOf()
 			if not root or not humanoid or (keepGoing and keepGoing() == false) then
 				if root and humanoid then
@@ -3010,6 +3077,13 @@ local function installHub()
 	do
 		local clientBox = section(playerTab, "Performance & AFK", "cpu")
 		toggle(clientBox, "Anti AFK", "antiAfk", "Stops Roblox's 20 minute kick while you leave this running.")
+		local moveBox = section(playerTab, "Getting around", "footprints")
+		choice(moveBox, "Walk Or Teleport", "Walk goes everywhere on foot. Teleport presses the game's own Base and Farm buttons when that is quicker.", { "Walk", "Teleport" }, function()
+			return STATE.travelMode
+		end, function(option)
+			STATE.travelMode = option
+		end)
+		info(moveBox, "Is Teleport safe?", "It uses the game's own buttons, so the server moves you. The game does not allow it with fruit in your hands, so the hub always runs out of the forest on foot.")
 		local serverBox = section(playerTab, "Server", "server")
 		info(serverBox, "This Server", "Job " .. string.sub(game.JobId, 1, 8) .. "...  ·  Place " .. tostring(game.PlaceId))
 		button(serverBox, "Rejoin", nil, "rotate-ccw", function()
