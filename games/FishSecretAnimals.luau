@@ -3743,6 +3743,13 @@ local pulseAntiAfk = function()
 		virtual:CaptureController()
 		virtual:ClickButton2(Vector2.new(-1, -1))
 	end)
+	pcall(function()
+		-- Some games run their own AFK timer that only counts real input. F15 is
+		-- on no normal keyboard, so nothing in a game reacts to it.
+		local keys = game:GetService("VirtualInputManager") :: any
+		keys:SendKeyEvent(true, Enum.KeyCode.F15, false, game)
+		keys:SendKeyEvent(false, Enum.KeyCode.F15, false, game)
+	end)
 	STATE.antiAfkOperational = ok
 	return ok
 end
