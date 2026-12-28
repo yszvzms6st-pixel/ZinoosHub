@@ -66,6 +66,8 @@ local STATE = {
 	gardenGoal = "Gold or better",
 	sellTier = "Common",
 	travelMode = "Walk",
+	chopZone = "Best for my strength",
+	feedEgg = "Best egg",
 	antiAfk = true,
 	notifications = true,
 	hideOnStart = true,
@@ -77,7 +79,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.7.0",
+	version = "1.8.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -131,6 +133,8 @@ local TEXT_KEYS = {
 	GardenGoal = "gardenGoal",
 	SellTier = "sellTier",
 	TravelMode = "travelMode",
+	ChopZone = "chopZone",
+	FeedEgg = "feedEgg",
 }
 
 local function readConfig()
@@ -334,6 +338,75 @@ local function standingTrees(index)
 	return list
 end
 
+-- Helpers for zones, finding the way and feeding live in one table.
+local NAV = { known = {}, asked = {}, uids = {}, fedAt = {}, feedWait = 0, feedFails = 0 }
+
+NAV.ZONES = { "Best for my strength" }
+for index, def in ipairs(type(Trees.Zones) == "table" and Trees.Zones or {}) do
+	table.insert(NAV.ZONES, string.format("%d. %s", index, tostring(def.Name)))
+end
+function NAV.chosenZone()
+	local index = tonumber(string.match(tostring(STATE.chopZone), "^(%d+)%."))
+	return index and Trees.Zones[index] and index or nil
+end
+
+-- The game only loads the forest around you, so far zones start out empty.
+-- Zones are evenly spaced: two loaded ones tell where any other one is.
+function NAV.zoneSpot(index)
+	local low, high
+	for number = 1, #Trees.Zones do
+		local zone = zoneFolder(number)
+		local ground = zone and zone:FindFirstChild("Ground")
+		if ground then
+			NAV.known[number] = ground.Position
+		end
+		if NAV.known[number] then
+			low = low or number
+			high = number
+		end
+	end
+	if NAV.known[index] then
+		return NAV.known[index]
+	end
+	if not low or low == high then
+		return nil
+	end
+	local step = (NAV.known[high] - NAV.known[low]) / (high - low)
+	return NAV.known[low] + step * (index - low)
+end
+
+function NAV.loadAround(key, spot, ready)
+	if ready() then
+		return true
+	end
+	if not spot or os.clock() - (NAV.asked[key] or -60) < 15 then
+		return false
+	end
+	NAV.asked[key] = os.clock()
+	pcall(function()
+		LocalPlayer:RequestStreamAroundAsync(spot, 5)
+	end)
+	elevate()
+	local waited = os.clock()
+	while running() and not ready() and os.clock() - waited < 3 do
+		task.wait(0.1)
+	end
+	return ready()
+end
+
+function NAV.zoneLoaded(index)
+	return NAV.loadAround("zone" .. index, NAV.zoneSpot(index), function()
+		local zone = zoneFolder(index)
+		local trees = zone and zone:FindFirstChild("Trees")
+		return trees ~= nil and #trees:GetChildren() > 0
+	end)
+end
+
+-- Chopping is no use without the fruit, so Auto Chop brings it home as well.
+function NAV.wantsFruit()
+	return on("autoFeed") or on("autoChop")
+end
+
 local function nextZoneNeed()
 	local have = force()
 	local count = type(Trees.Zones) == "table" and #Trees.Zones or 0
@@ -438,6 +511,62 @@ local function giveRoom(points)
 		roomy[index] = { Position = spot, Action = point.Action }
 	end
 	return roomy
+end
+
+-- Trees stand on wide roots that a path happily climbs over. Those count as
+-- round things to walk past instead, also when the tree itself is down.
+function NAV.rootsOf(tree)
+	local base = tree:FindFirstChild("TrunkBase", true)
+	if not base or not base:IsA("BasePart") then
+		return nil
+	end
+	local wide = math.max(base.Size.X, base.Size.Z) / 2
+	return wide, base.Position
+end
+
+function NAV.treesBetween(from, goal)
+	local list = {}
+	local zones = Workspace:FindFirstChild("Lobby") and Workspace.Lobby:FindFirstChild("TreeZones")
+	local low, high = math.min(from.X, goal.X) - 40, math.max(from.X, goal.X) + 40
+	for _, zone in ipairs(zones and zones:GetChildren() or {}) do
+		local trees = zone:FindFirstChild("Trees")
+		for _, tree in ipairs(trees and trees:GetChildren() or {}) do
+			local roots, middle = NAV.rootsOf(tree)
+			-- The tree you are walking to is not in the way.
+			if roots and middle.X > low and middle.X < high and flat(middle, goal) > 3 then
+				table.insert(list, { at = middle, radius = roots + 2.2 })
+			end
+		end
+	end
+	return list
+end
+
+-- Is anything solid, too high to step over, this close to the spot?
+function NAV.tight(spot, need, params)
+	local middle = spot + Vector3.new(0, 3, 0)
+	for _, part in ipairs(Workspace:GetPartBoundsInRadius(middle, need, params)) do
+		if part.Name ~= "TrunkBase" then
+			local half = part.Size / 2
+			local offset = part.CFrame:PointToObjectSpace(middle)
+			local edge = part.CFrame:PointToWorldSpace(Vector3.new(
+				math.clamp(offset.X, -half.X, half.X),
+				math.clamp(offset.Y, -half.Y, half.Y),
+				math.clamp(offset.Z, -half.Z, half.Z)
+			))
+			if edge.Y > spot.Y + 1.4 and flat(spot, edge) < need then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+function NAV.solidParams()
+	local params = OverlapParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { LocalPlayer.Character }
+	params.RespectCanCollide = true
+	return params
 end
 
 -- Turns a path into as few long straight legs as fit between the walls, so
@@ -637,6 +766,262 @@ local function hopTowards(goal)
 	return false
 end
 
+-- The hub plans its own walks. The game's path finder squeezes through bushes
+-- and lamp posts and climbs over roots; this keeps to open ground with room
+-- for the mount. The map is flat, so a grid of 3 stud squares does it. Each
+-- square knows how far the nearest solid thing is.
+local SQUARE, SIDE = 3, 12
+NAV.tiles = {}
+function NAV.tile(tx, tz)
+	local key = tx * 10000 + tz
+	local size = SQUARE * SIDE
+	local middle = Vector3.new((tx + 0.5) * size, 0, (tz + 0.5) * size)
+	local root = rootPart()
+	local away = root and flat(root.Position, middle) or 0
+	local tile = NAV.tiles[key]
+	-- Far parts of the map may not be loaded yet: look again from close by.
+	if tile and os.clock() - tile.at < 120 and not (tile.away > 180 and away < 180) then
+		return tile
+	end
+	tile = { at = os.clock(), away = away, gap = table.create(SIDE * SIDE, 5), floor = {} }
+	for _, part in ipairs(Workspace:GetPartBoundsInBox(CFrame.new(middle + Vector3.new(0, 3.9, 0)), Vector3.new(size + 10, 5, size + 10), NAV.solidParams())) do
+		-- Anything loose is a player or a pet. Trees are looked at on their own.
+		if part.Anchored and part.Name ~= "TrunkBase" and part.Name ~= "Hitbox" then
+			local half, frame = part.Size / 2, part.CFrame
+			local right, up, look = frame.RightVector, frame.UpVector, frame.LookVector
+			local reachX = math.abs(right.X) * half.X + math.abs(up.X) * half.Y + math.abs(look.X) * half.Z + 5
+			local reachZ = math.abs(right.Z) * half.X + math.abs(up.Z) * half.Y + math.abs(look.Z) * half.Z + 5
+			for cx = math.max(tx * SIDE, math.floor((frame.X - reachX) / SQUARE)), math.min(tx * SIDE + SIDE - 1, math.floor((frame.X + reachX) / SQUARE)) do
+				for cz = math.max(tz * SIDE, math.floor((frame.Z - reachZ) / SQUARE)), math.min(tz * SIDE + SIDE - 1, math.floor((frame.Z + reachZ) / SQUARE)) do
+					local spot = Vector3.new((cx + 0.5) * SQUARE, 3.5, (cz + 0.5) * SQUARE)
+					local offset = frame:PointToObjectSpace(spot)
+					local edge = frame * Vector3.new(
+						math.clamp(offset.X, -half.X, half.X),
+						math.clamp(offset.Y, -half.Y, half.Y),
+						math.clamp(offset.Z, -half.Z, half.Z)
+					)
+					if edge.Y > 1.4 and edge.Y < 6.6 then
+						local slot = (cx - tx * SIDE) * SIDE + (cz - tz * SIDE) + 1
+						tile.gap[slot] = math.min(tile.gap[slot], flat(edge, spot))
+					end
+				end
+			end
+		end
+	end
+	NAV.tiles[key] = tile
+	return tile
+end
+
+-- Finds the way over open ground. Returns nil if there is none.
+function NAV.overGround(from, goal)
+	local me = rootPart()
+	local rays = RaycastParams.new()
+	rays.FilterType = Enum.RaycastFilterType.Exclude
+	rays.FilterDescendantsInstances = { LocalPlayer.Character }
+	rays.RespectCanCollide = true
+	local roots = {}
+	for _, tree in ipairs(NAV.treesBetween(from, goal)) do
+		local reach = math.ceil((tree.radius + 3) / SQUARE)
+		local tx, tz = math.floor(tree.at.X / SQUARE), math.floor(tree.at.Z / SQUARE)
+		for cx = tx - reach, tx + reach do
+			for cz = tz - reach, tz + reach do
+				local gap = flat(Vector3.new((cx + 0.5) * SQUARE, 0, (cz + 0.5) * SQUARE), tree.at) - tree.radius + 1.7
+				local key = cx * 100000 + cz
+				roots[key] = math.min(roots[key] or 5, gap)
+			end
+		end
+	end
+	-- Room around a square, or nil where there is no floor.
+	local function room(cx, cz)
+		local tx, tz = cx // SIDE, cz // SIDE
+		local tile = NAV.tile(tx, tz)
+		local slot = (cx - tx * SIDE) * SIDE + (cz - tz * SIDE) + 1
+		local floor = tile.floor[slot]
+		if floor == nil then
+			local spot = Vector3.new((cx + 0.5) * SQUARE, 1.6, (cz + 0.5) * SQUARE)
+			floor = Workspace:Raycast(spot, Vector3.new(0, -4, 0), rays) ~= nil or (me ~= nil and flat(me.Position, spot) > 200)
+			tile.floor[slot] = floor
+		end
+		return floor and math.min(tile.gap[slot], roots[cx * 100000 + cz] or 5) or nil
+	end
+	local lowX, highX = math.floor((math.min(from.X, goal.X) - 60) / SQUARE), math.floor((math.max(from.X, goal.X) + 60) / SQUARE)
+	local lowZ, highZ = math.floor((math.min(from.Z, goal.Z) - 60) / SQUARE), math.floor((math.max(from.Z, goal.Z) + 60) / SQUARE)
+	local startX, startZ = math.floor(from.X / SQUARE), math.floor(from.Z / SQUARE)
+	local endX, endZ = math.floor(goal.X / SQUARE), math.floor(goal.Z / SQUARE)
+	local function ahead(cx, cz)
+		local dx, dz = math.abs(cx - endX), math.abs(cz - endZ)
+		return math.max(dx, dz) + 0.414 * math.min(dx, dz)
+	end
+	local first, last = startX * 100000 + startZ, endX * 100000 + endZ
+	local cost, came, done = { [first] = 0 }, {}, {}
+	local heap = { { ahead(startX, startZ), startX, startZ, first } }
+	local function push(entry)
+		local at = #heap + 1
+		heap[at] = entry
+		while at > 1 do
+			local above = at // 2
+			if heap[above][1] <= entry[1] then
+				break
+			end
+			heap[at], heap[above] = heap[above], entry
+			at = above
+		end
+	end
+	local function pop()
+		local top, tail = heap[1], table.remove(heap)
+		if #heap > 0 then
+			local at = 1
+			heap[1] = tail
+			while true do
+				local child = at * 2
+				if child > #heap then
+					break
+				end
+				if child < #heap and heap[child + 1][1] < heap[child][1] then
+					child += 1
+				end
+				if heap[child][1] >= tail[1] then
+					break
+				end
+				heap[at], heap[child] = heap[child], tail
+				at = child
+			end
+		end
+		return top
+	end
+	local looked, found, rested = 0, false, os.clock()
+	while #heap > 0 and looked < 15000 do
+		local entry = pop()
+		local cx, cz, key = entry[2], entry[3], entry[4]
+		if key == last then
+			found = true
+			break
+		end
+		if not done[key] then
+			done[key] = true
+			looked += 1
+			if os.clock() - rested > 0.006 then
+				-- Spread over a few frames, so the game does not hitch.
+				task.wait()
+				rested = os.clock()
+			end
+			for dx = -1, 1 do
+				for dz = -1, 1 do
+					local nx, nz = cx + dx, cz + dz
+					local next = nx * 100000 + nz
+					if (dx ~= 0 or dz ~= 0) and not done[next] and nx >= lowX and nx <= highX and nz >= lowZ and nz <= highZ then
+						local gap = room(nx, nz)
+						local price
+						if gap and gap >= 1.7 then
+							price = 1 + math.max(0, 4 - gap) * 0.6
+						elseif gap and (math.max(math.abs(nx - startX), math.abs(nz - startZ)) <= 4 or math.max(math.abs(nx - endX), math.abs(nz - endZ)) <= 4) then
+							-- You can start or end right beside something.
+							price = 12
+						end
+						if price then
+							local total = cost[key] + price * (dx ~= 0 and dz ~= 0 and 1.414 or 1)
+							if total < (cost[next] or math.huge) then
+								cost[next] = total
+								came[next] = entry
+								push({ total + ahead(nx, nz), nx, nz, next })
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	if not found then
+		return nil
+	end
+	local squares = { goal }
+	local entry = came[last]
+	while entry and entry[4] ~= first do
+		table.insert(squares, 1, Vector3.new((entry[2] + 0.5) * SQUARE, 0, (entry[3] + 0.5) * SQUARE))
+		entry = came[entry[4]]
+	end
+	table.insert(squares, 1, from)
+	-- Long straight legs wherever the ground between is open.
+	local function open(a, b)
+		local line = (b - a) * Vector3.new(1, 0, 1)
+		local count = math.ceil(line.Magnitude / 1.5)
+		for step = 1, count - 1 do
+			local spot = a + line * (step / count)
+			local gap = room(math.floor(spot.X / SQUARE), math.floor(spot.Z / SQUARE))
+			if not gap or gap < 2.6 then
+				return false
+			end
+		end
+		return true
+	end
+	local points, at = { { Position = from, Action = Enum.PathWaypointAction.Walk } }, 1
+	while at < #squares do
+		local to, misses = at + 1, 0
+		for try = at + 2, #squares do
+			if (squares[try] - squares[at]).Magnitude > 120 or misses > 6 then
+				break
+			elseif open(squares[at], squares[try]) then
+				to, misses = try, 0
+			else
+				misses += 1
+			end
+		end
+		table.insert(points, { Position = squares[to], Action = Enum.PathWaypointAction.Walk })
+		at = to
+	end
+	return points
+end
+
+function NAV.plan(from, goal, straight)
+	if from.Y > 0 and from.Y < 9 and math.abs(goal.Y) < 9 then
+		local ok, points = pcall(NAV.overGround, from, goal)
+		if ok and points then
+			return points
+		elseif not ok then
+			STATE.lastError = "plan: " .. tostring(points)
+		end
+	end
+	STATE.oldPaths = (STATE.oldPaths or 0) + 1
+	local points = giveRoom(route(from, goal))
+	return straight and straighten(points) or points
+end
+
+-- Stuck on something: steps to the open spot that is best on the way.
+function NAV.stepAside(root, humanoid, goal, tries)
+	local params = NAV.solidParams()
+	local rays = RaycastParams.new()
+	rays.FilterType = Enum.RaycastFilterType.Exclude
+	rays.FilterDescendantsInstances = { LocalPlayer.Character }
+	rays.RespectCanCollide = true
+	local ground = Vector3.new(root.Position.X, root.Position.Y - 3, root.Position.Z)
+	local pick, top
+	for _, reach in ipairs({ 6, 9, 13 }) do
+		for step = 0, 15 do
+			local angle = step / 16 * 2 * math.pi
+			local spot = ground + Vector3.new(math.cos(angle), 0, math.sin(angle)) * reach
+			if not NAV.tight(spot, 2.8, params) and not Workspace:Spherecast(root.Position, 1.1, spot - ground, rays) then
+				-- A different one each time, so it never bounces between two.
+				local score = flat(spot, goal) + dice:NextNumber(0, 4 + tries * 5)
+				if not top or score < top then
+					pick, top = spot, score
+				end
+			end
+		end
+		if pick then
+			break
+		end
+	end
+	if not pick then
+		humanoid.Jump = true
+		pick = root.Position - root.CFrame.LookVector * 5 + root.CFrame.RightVector * dice:NextNumber(-6, 6)
+	end
+	local started = os.clock()
+	while running() and os.clock() - started < 0.9 and flat(root.Position, pick) > 1.5 do
+		humanoid:MoveTo(pick)
+		task.wait()
+	end
+end
+
 -- Walks to goal. keepGoing() returning false ends it early.
 local stuckCount = 0
 local function walkTo(goal, near, timeout, keepGoing)
@@ -655,12 +1040,9 @@ local function walkTo(goal, near, timeout, keepGoing)
 				return false
 			end
 		end
-		local points = route(root.Position, goal)
-		points = giveRoom(points)
-		if stuckCount == 0 then
-			points = straighten(points)
-		end
+		local points = NAV.plan(root.Position, goal, stuckCount < 3)
 		local index = 2
+		local begin = root.Position
 		local lastSpot, lastCheck = root.Position, os.clock()
 		local wasCarrying = carrying() or LocalPlayer:GetAttribute("CarriedGift") ~= nil
 		while running() and os.clock() < deadline do
@@ -682,6 +1064,10 @@ local function walkTo(goal, near, timeout, keepGoing)
 				humanoid:MoveTo(root.Position)
 				stuckCount = 0
 				return true
+			end
+			if flat(root.Position, begin) > 150 and flat(root.Position, goal) > 60 then
+				-- More of the map has loaded by now: plan the rest again.
+				break
 			end
 			local point = points[index]
 			local passed = false
@@ -707,9 +1093,7 @@ local function walkTo(goal, near, timeout, keepGoing)
 				if flat(root.Position, lastSpot) < 1.5 then
 					-- Back off to one side, then look for a new way round.
 					stuckCount += 1
-					humanoid.Jump = true
-					humanoid:MoveTo(root.Position - root.CFrame.LookVector * 5 + root.CFrame.RightVector * dice:NextNumber(-6, 6))
-					task.wait(0.6)
+					NAV.stepAside(root, humanoid, goal, stuckCount)
 					break
 				end
 				lastSpot, lastCheck = root.Position, os.clock()
@@ -727,15 +1111,37 @@ local function walkTo(goal, near, timeout, keepGoing)
 	return false
 end
 
--- Holds a prompt for as long as a player would have to.
-local function holdPrompt(prompt)
+-- Holds a prompt for as long as a player would have to. With done() it also
+-- checks that it worked, and tries the executor's own way if it did not.
+local function holdPrompt(prompt, done)
 	if not prompt or not prompt.Enabled then
 		return false
 	end
 	prompt:InputHoldBegin()
 	task.wait(prompt.HoldDuration + dice:NextNumber(0.1, 0.35))
 	prompt:InputHoldEnd()
-	return true
+	if not done then
+		return true
+	end
+	local function settled()
+		local waited = os.clock()
+		while running() and os.clock() - waited < 1.5 do
+			if done() then
+				return true
+			end
+			task.wait(0.05)
+		end
+		return done()
+	end
+	if settled() then
+		return true
+	end
+	if typeof(fireproximityprompt) == "function" and prompt.Parent and prompt.Enabled then
+		pcall(fireproximityprompt, prompt)
+		elevate()
+		return settled()
+	end
+	return false
 end
 
 local function findTool(attribute)
@@ -800,9 +1206,11 @@ local function pickTree()
 	if not root then
 		return nil
 	end
-	local best = bestZoneIndex()
+	local chosen = NAV.chosenZone()
+	local best = chosen or bestZoneIndex()
+	local loaded = NAV.zoneLoaded(best)
 	if STATE.chocolateFirst == true then
-		for index = best, 1, -1 do
+		for index = best, chosen or 1, -1 do
 			for _, tree in ipairs(standingTrees(index)) do
 				if isUp(tree) and string.find(tostring(tree:GetAttribute("Mutation")), "Chocolate", 1, true) then
 					return tree
@@ -811,7 +1219,7 @@ local function pickTree()
 		end
 	end
 	if on("mutatedFirst") then
-		for index = best, wantsMutation() and 1 or best, -1 do
+		for index = best, not chosen and wantsMutation() and 1 or best, -1 do
 			local pick, top
 			for _, tree in ipairs(standingTrees(index)) do
 				if isUp(tree) then
@@ -827,8 +1235,9 @@ local function pickTree()
 		end
 	end
 	-- Older zones give a fraction of the XP, so with training on the time is
-	-- better spent getting stronger.
-	local lowest = on("autoTrain") and best or 1
+	-- better spent getting stronger. A zone that will not load yet does once
+	-- you chop your way closer to it.
+	local lowest = loaded and (chosen or on("autoTrain")) and best or 1
 	for index = best, lowest, -1 do
 		local nearest, gap
 		for _, tree in ipairs(standingTrees(index)) do
@@ -870,7 +1279,8 @@ local function stepChop()
 		return on("autoChop") and isUp(tree)
 	end
 	STATE.detail = "Walking to " .. name .. " tree"
-	local reach = (tonumber(tree:GetAttribute("TrunkRadius")) or 3) + dice:NextNumber(3.5, 5)
+	-- Beside the roots, not on top of them. The axe reaches 12.
+	local reach = math.clamp((NAV.rootsOf(tree) or 5) + dice:NextNumber(1.2, 2.4), 5.5, 9.8)
 	if not walkTo(tree:GetPivot().Position, reach, 90, wanted) then
 		return true
 	end
@@ -897,7 +1307,7 @@ local function stepChop()
 		if #felled > 12 then
 			table.remove(felled, 1)
 		end
-		fruitDue = os.clock() + 3
+		fruitDue = os.clock() + 4
 	end
 	return true
 end
@@ -947,6 +1357,7 @@ local function incubators()
 	for index = 1, 4 do
 		local item = folder and folder:FindFirstChild("Incubator" .. index)
 		if item and item:GetAttribute("EggInside") == true and item:FindFirstChild("ControlPanel") then
+			NAV.home = item.ControlPanel:GetPivot().Position
 			table.insert(list, item)
 		end
 	end
@@ -969,23 +1380,74 @@ local function eggNeeds(item)
 	return math.max(0, goal - (tonumber(item:GetAttribute("EggXP")) or 0))
 end
 
+NAV.FEED = { "Best egg", "Closest to its next level", "Lowest egg", "Share between them", "Incubator 1", "Incubator 2", "Incubator 3", "Incubator 4" }
+function NAV.feedTarget(list)
+	-- An egg on the last level cannot grow any more.
+	local growing = {}
+	for _, item in ipairs(list) do
+		if eggNeeds(item) then
+			table.insert(growing, item)
+		end
+	end
+	if #growing > 0 then
+		list = growing
+	end
+	local slot = string.match(tostring(STATE.feedEgg), "^Incubator (%d)$")
+	local pick, top
+	for _, item in ipairs(list) do
+		if slot and item.Name == "Incubator" .. slot then
+			return item
+		end
+		local need = math.log10((eggNeeds(item) or 0) + 1) / 1000
+		local score = eggIndex(item) - need
+		if STATE.feedEgg == "Closest to its next level" then
+			score = -need
+		elseif STATE.feedEgg == "Lowest egg" then
+			score = -eggIndex(item) - need
+		elseif STATE.feedEgg == "Share between them" then
+			score = -(NAV.fedAt[item.Name] or 0)
+		end
+		if not top or score > top then
+			pick, top = item, score
+		end
+	end
+	return pick
+end
+
+-- Where home is, also while the game has your base unloaded.
+function NAV.homeSpot()
+	if not NAV.home then
+		pcall(function()
+			local frame = BaseLayout.frameFromAttributes(myPlot())
+			NAV.home = BaseLayout.point(frame, 0, 60, 0)
+		end)
+		elevate()
+	end
+	return NAV.home
+end
+
 local function panelPrompt(item)
 	return item.ControlPanel:FindFirstChild("EggPrompt", true)
 end
 
 local function walkHome(what, keepGoing)
+	STATE.detail = what
 	local list = incubators()
-	local target = list[1]
+	if #list == 0 then
+		-- On phones the game unloads your base while you are in the forest.
+		NAV.loadAround("home", NAV.homeSpot(), function()
+			return #incubators() > 0
+		end)
+		list = incubators()
+	end
+	local target = NAV.feedTarget(list)
 	if not target then
+		local spot = NAV.homeSpot()
+		if spot then
+			walkTo(spot, 10, 120, keepGoing)
+		end
 		return nil
 	end
-	-- Feed the egg that is furthest along.
-	for _, item in ipairs(list) do
-		if eggIndex(item) > eggIndex(target) then
-			target = item
-		end
-	end
-	STATE.detail = what
 	if walkTo(target.ControlPanel:GetPivot().Position, dice:NextNumber(6, 8), 120, keepGoing) then
 		return target
 	end
@@ -995,14 +1457,16 @@ end
 local lastFruitXP = 0
 local function stepFeed()
 	local tool = STATE.spareFruit()
-	if not tool then
+	if not tool or os.clock() < NAV.feedWait then
 		return false
 	end
 	local name = tostring(tool:GetAttribute("Fruit"))
-	local item = walkHome("Taking " .. name .. " to the egg", function()
-		return on("autoFeed")
-	end)
+	local item = walkHome("Taking " .. name .. " to the egg", NAV.wantsFruit)
 	if not item then
+		if #incubators() == 0 then
+			-- Nothing to feed right now. Do something else for a bit.
+			NAV.feedWait = os.clock() + 15
+		end
 		return true
 	end
 	tool = STATE.spareFruit()
@@ -1016,9 +1480,26 @@ local function stepFeed()
 	end
 	lastFruitXP = tonumber(tool:GetAttribute("XP")) or lastFruitXP
 	pause(0.2, 0.6)
-	if holdPrompt(panelPrompt(item)) then
+	local prompt = panelPrompt(item)
+	local waited = os.clock()
+	while prompt and string.find(prompt.ActionText, "Take", 1, true) and os.clock() - waited < 1.5 do
+		-- The button still says take: the game has not seen the fruit yet.
+		task.wait(0.1)
+	end
+	if prompt and not string.find(prompt.ActionText, "Take", 1, true) and holdPrompt(prompt, function()
+		return tool.Parent ~= LocalPlayer.Character and tool.Parent ~= LocalPlayer:FindFirstChildOfClass("Backpack")
+	end) then
 		STATE.detail = "Fed " .. name .. " to the egg"
 		STATE.fed = (STATE.fed or 0) + 1
+		NAV.fedAt[item.Name] = os.clock()
+		NAV.feedFails = 0
+	else
+		NAV.feedFails += 1
+		if NAV.feedFails >= 3 then
+			NAV.feedFails = 0
+			NAV.feedWait = os.clock() + 60
+			STATE.detail = "The egg did not take the fruit, trying again in a minute"
+		end
 	end
 	pause(0.9, 1.6)
 	return true
@@ -1042,6 +1523,10 @@ end
 
 local pickTries = setmetatable({}, { __mode = "k" })
 local function isMine(fruit)
+	-- Fruit you had in your hands and dropped, by dying or getting hit.
+	if NAV.uids[fruit:GetAttribute("FruitUid") or ""] then
+		return true
+	end
 	local owner = fruit:GetAttribute("OnlyFor")
 	if owner ~= nil then
 		return owner == LocalPlayer.UserId
@@ -1050,7 +1535,7 @@ local function isMine(fruit)
 		local from, when = fruit:GetAttribute("DropFrom"), fruit:GetAttribute("DropAt")
 		if typeof(from) == "Vector3" and type(when) == "number" then
 			for _, drop in ipairs(felled) do
-				if math.abs(when - drop.when) < 4 and flat(from, drop.at) < 30 then
+				if math.abs(when - drop.when) < 5 and flat(from, drop.at) < 30 then
 					myFruit[fruit] = true
 					break
 				end
@@ -1089,12 +1574,14 @@ local function stepPickUp()
 	end
 	STATE.detail = "Picking up " .. tostring(fruit:GetAttribute("Fruit") or fruit.Name)
 	local there = walkTo(spot, dice:NextNumber(3.5, 5.5), 60, function()
-		return fruit.Parent ~= nil and on("autoFeed")
+		return fruit.Parent ~= nil and NAV.wantsFruit()
 	end)
+	pickTries[fruit] = (pickTries[fruit] or 0) + 1
 	if there then
 		pause(0.15, 0.4)
-		pickTries[fruit] = (pickTries[fruit] or 0) + 1
-		holdPrompt(fruit:FindFirstChildWhichIsA("ProximityPrompt", true))
+		holdPrompt(fruit:FindFirstChildWhichIsA("ProximityPrompt", true), function()
+			return carrying() or fruit.Parent == nil
+		end)
 		fruitDue = 0
 		pause(0.3, 0.7)
 	end
@@ -1537,6 +2024,16 @@ local function stepQuests()
 end
 
 local runtime = { connections = {}, cleanups = {} }
+do
+	local function noteCarried()
+		local uid = LocalPlayer:GetAttribute("CarriedUid")
+		if uid ~= nil then
+			NAV.uids[uid] = true
+		end
+	end
+	noteCarried()
+	table.insert(runtime.connections, LocalPlayer:GetAttributeChangedSignal("CarriedUid"):Connect(noteCarried))
+end
 local function hubCleanup(fn)
 	table.insert(runtime.cleanups, fn)
 end
@@ -2292,8 +2789,71 @@ do
 
 	-- Mutation garden: plants a plain fruit and takes it out once it has rolled
 	-- a mutation that is good enough.
-	EXTRA.GARDEN = { "Any mutation", "Gold or better", "Diamond or better", "Rainbow or better" }
-	local gardenGoal = { ["Any mutation"] = 1.01, ["Gold or better"] = 2, ["Diamond or better"] = 4, ["Rainbow or better"] = 6 }
+	EXTRA.GARDEN = { "Any mutation" }
+	local gardenGoal = { ["Any mutation"] = 1.01, ["Never, I take it out"] = math.huge }
+	EXTRA.odds = {}
+	for _, mutation in ipairs(GameConfig.Mutations or {}) do
+		local chance, worth = tonumber(mutation.Chance) or 0, tonumber(mutation.XPMultiplier) or 1
+		if chance > 0 and worth > 1 and not mutation.Secret and not mutation.Limited then
+			local name = mutation.Name .. " or better"
+			gardenGoal[name] = worth
+			table.insert(EXTRA.GARDEN, name)
+			local odds = math.floor(1 / chance + 0.5)
+			table.insert(EXTRA.odds, string.format("%s 1 in %s (x%g)", mutation.Name, string.reverse((string.gsub(string.gsub(string.reverse(tostring(odds)), "(%d%d%d)", "%1,"), ",$", ""))), worth))
+		end
+	end
+	table.insert(EXTRA.GARDEN, "Never, I take it out")
+
+	-- What the menu says about your eggs, the garden and the zone.
+	local function short(value)
+		local ok, text = pcall(GameConfig.formatNumber, value)
+		elevate()
+		return ok and tostring(text) or tostring(math.floor(value))
+	end
+	local function pretty(mutation, giant)
+		local parts = {}
+		if mutation and mutation ~= "Normal" and mutation ~= "" then
+			table.insert(parts, (string.gsub(tostring(mutation), "%+", " + ")))
+		end
+		if (tonumber(giant) or 0) > 0 then
+			table.insert(parts, tostring(giant) .. "% giant")
+		end
+		return #parts > 0 and " (" .. table.concat(parts, ", ") .. ")" or ""
+	end
+	function EXTRA.describe()
+		local lines = {}
+		local list = incubators()
+		local target = NAV.feedTarget(list)
+		for _, item in ipairs(list) do
+			local ok, egg = pcall(GameConfig.egg, item:GetAttribute("EggTier"))
+			elevate()
+			local xp, goal = tonumber(item:GetAttribute("EggXP")) or 0, ok and type(egg) == "table" and tonumber(egg.XP)
+			table.insert(lines, string.format("%s: %s%s\n%s%s", (string.gsub(item.Name, "Incubator", "Incubator ")), ok and type(egg) == "table" and tostring(egg.Name) or "Egg", pretty(item:GetAttribute("EggMutation"), item:GetAttribute("EggGiant")), goal and string.format("%s / %s XP to the next egg", short(xp), short(goal)) or "Highest egg there is", item == target and "  ·  gets the next fruit" or ""))
+		end
+		if #lines > 0 then
+			STATE.eggText = table.concat(lines, "\n")
+		end
+		local plot = myPlot()
+		local garden = plot and plot:FindFirstChild("Garden", true)
+		if LocalPlayer:GetAttribute("GardenUnlocked") ~= true then
+			STATE.gardenText = "Not unlocked yet. It costs 50 time points."
+		elseif garden and garden:GetAttribute("Shown") ~= nil then
+			local shown = string.split(tostring(garden:GetAttribute("Shown")), "|")
+			local luck, speed = garden:FindFirstChild("SignLuck"), garden:FindFirstChild("SignSpeed")
+			local every, times = tonumber(speed and speed:GetAttribute("Now")) or 300, tonumber(luck and luck:GetAttribute("Now")) or 1
+			local left = (tonumber(garden:GetAttribute("NextRoll")) or 0) - Workspace:GetServerTimeNow()
+			local what = "Empty. It plants your best plain fruit next."
+			if (shown[1] or "") ~= "" then
+				local ok, worth = pcall(GameConfig.fruitXPMultiplier, shown[2])
+				elevate()
+				what = string.format("%s%s, worth x%g XP%s", shown[1], pretty(shown[2], shown[3]), ok and tonumber(worth) or 1, left > 0 and string.format("\nNext roll in %d:%02d", math.floor(left / 60), math.floor(left % 60)) or "")
+			end
+			STATE.gardenText = string.format("%s\nRolls every %g min  ·  Luck x%g", what, math.floor(every / 6 + 0.5) / 10, times)
+		end
+		local index = NAV.chosenZone() or bestZoneIndex()
+		local need = tonumber(Trees.recommendedForce(index)) or 0
+		STATE.zoneText = string.format("%d. %s  ·  %s\nMade for %s strength, you have %s", index, tostring(Trees.Zones[index].Name), tostring(Trees.Zones[index].Fruit), short(need), short(force()))
+	end
 	function EXTRA.stepGardenFruit()
 		if LocalPlayer:GetAttribute("GardenUnlocked") ~= true or resting("garden") then
 			return false
@@ -2315,9 +2875,8 @@ do
 			STATE.detail = "Taking the " .. tostring(shown[2]) .. " fruit out of the garden"
 		else
 			for _, fruit in ipairs(bagTools("Fruit")) do
-				if (fruit:GetAttribute("Mutation") or "Normal") == "Normal" and fruit:GetAttribute("GiantEggId") == nil and fruit:GetAttribute("Fruit") ~= "Chestnut" then
+				if (fruit:GetAttribute("Mutation") or "Normal") == "Normal" and fruit:GetAttribute("GiantEggId") == nil and fruit:GetAttribute("Fruit") ~= "Chestnut" and (not tool or (tonumber(fruit:GetAttribute("XP")) or 0) > (tonumber(tool:GetAttribute("XP")) or 0)) then
 					tool = fruit
-					break
 				end
 			end
 			if not tool then
@@ -2416,7 +2975,7 @@ local function stepBody()
 	if not rootPart() or not humanoidOf() then
 		return
 	end
-	if (on("autoFeed") or on("autoChop")) and stepCarry() then
+	if NAV.wantsFruit() and stepCarry() then
 		return
 	end
 	-- Events come first: they are gone again in a few minutes.
@@ -2435,7 +2994,7 @@ local function stepBody()
 	if on("autoGarden") and EXTRA.stepGardenFruit() then
 		return
 	end
-	if on("autoFeed") and (stepFeed() or stepPickUp()) then
+	if NAV.wantsFruit() and (stepPickUp() or stepFeed()) then
 		return
 	end
 	if stepShops() then
@@ -2464,7 +3023,18 @@ local function stepBody()
 	if on("autoTrain") and stepTrain() then
 		return
 	end
-	STATE.detail = on("autoChop") and "Waiting for new trees" or "Nothing to do with these switches"
+	if on("autoChop") then
+		-- Trees only grow back when the forest shuts, once every five minutes.
+		local forest = ReplicatedStorage.EggGame.Trees
+		local left = (tonumber(forest:GetAttribute("CurtainNextClose")) or 0) - Workspace:GetServerTimeNow()
+		if left > 0 and not curtainShut() then
+			STATE.detail = string.format("All trees here are chopped, new ones grow soon (%d:%02d)", math.floor(left / 60), math.floor(left % 60))
+		else
+			STATE.detail = "New trees are growing"
+		end
+	else
+		STATE.detail = "Nothing to do with these switches"
+	end
 end
 
 task.spawn(function()
@@ -2503,6 +3073,8 @@ task.spawn(function()
 			end
 		end
 		pcall(refreshBoard)
+		pcall(EXTRA.describe)
+		elevate()
 		if STATE._noted ~= STATE.detail then
 			STATE._noted = STATE.detail
 			-- Without the running count, or training fills the whole list.
@@ -2985,16 +3557,29 @@ local function installHub()
 	local chopInfo
 	do
 		local chopBox = section(chopTab, "Trees", "axe")
-		toggle(chopBox, "Auto Chop", "autoChop", "Walks to the best zone your strength can handle and chops the trees there. When those are down it trains, or drops back a zone if training is off.")
+		toggle(chopBox, "Auto Chop", "autoChop", "Chops trees, picks up the fruit, carries it home and feeds your egg. When the trees are down it trains, or drops back a zone if training is off.")
+		choice(chopBox, "Where To Chop", "Pick a zone, or let the hub use the best one for your strength. With a zone picked it only chops there. A zone above your strength takes much longer.", NAV.ZONES, function()
+			return STATE.chopZone
+		end, function(option)
+			STATE.chopZone = option
+		end)
 		toggle(chopBox, "Auto Train", "autoTrain", "Walks to your training log when there are no trees left. This raises your strength for the next zone.")
 		toggle(chopBox, "Mutated Trees First", "mutatedFirst", "Goes for mutated and giant trees in your best zone. Their fruit is worth more. Uses older zones too when a quest asks for mutated fruit.")
 		toggle(chopBox, "Pop Training Bubbles", "autoPops", "Pops the free multiplier bubbles while you train. Never the ones that cost Robux.")
-		chopInfo = info(chopBox, "This swing", "Waiting for a tree.")
+		chopInfo = info(chopBox, "Right now", "Waiting for a tree.")
 	end
 
+	local eggInfo, gardenInfo
 	do
+		local feedBox = section(eggTab, "Feeding", "apple")
+		toggle(feedBox, "Auto Feed", "autoFeed", "Feeds the fruit in your bag to your egg. Auto Chop already does this by itself.")
+		choice(feedBox, "Which Egg To Feed", "The best egg is the one furthest along. Share gives each egg a turn.", NAV.FEED, function()
+			return STATE.feedEgg
+		end, function(option)
+			STATE.feedEgg = option
+		end)
+		eggInfo = info(feedBox, "Your eggs", "Looking at your incubators.")
 		local eggBox = section(eggTab, "Pen", "egg")
-		toggle(eggBox, "Auto Feed", "autoFeed", "Picks up your fruit, carries it home and feeds it to the egg.")
 		toggle(eggBox, "Take And Place Eggs", "autoTake", "Moves an egg to your pen once its next level is more than 5 minutes away.")
 		toggle(eggBox, "Auto Hatch", "autoHatch", "Hatches an egg in your pen the moment it is ready.")
 		toggle(eggBox, "Equip Best Pets", "autoEquip", "Puts your highest earning pets out.")
@@ -3011,11 +3596,13 @@ local function installHub()
 		end)
 		local gardenBox = section(eggTab, "Mutation garden", "sprout")
 		toggle(gardenBox, "Auto Garden", "autoGarden", "Unlocks your garden for 50 time points, plants a plain fruit and takes it out once it has a good mutation.")
-		choice(gardenBox, "Take It Out At", nil, EXTRA.GARDEN, function()
+		choice(gardenBox, "Take It Out At", "Mutations add up while the fruit stays in, so you can wait for a rare one. Rare ones can take days.", EXTRA.GARDEN, function()
 			return STATE.gardenGoal
 		end, function(option)
 			STATE.gardenGoal = option
 		end)
+		gardenInfo = info(gardenBox, "In your garden", "Looking at your garden.")
+		info(gardenBox, "Chance on each roll, before luck", table.concat(EXTRA.odds, "\n"))
 		local primalBox = section(eggTab, "Primal Egg", "flame")
 		toggle(primalBox, "Make Primal Eggs", "autoPrimal", "Keeps your weakest fruit of each mutation instead of feeding it. With all 17 and 5,000 time points it makes the egg at the altar.")
 	end
@@ -3273,7 +3860,9 @@ local function installHub()
 				setTitle(overview, tostring(STATE.status or "Running"))
 				setInfo(overview, string.format("%s\n%s   +%s/s   ·   Strength %s\n%s   ·   Training Lv %s, next %s\nTime points %s   ·   Session %s", board.detail or "Running", board.cash or "$0", board.income or "$0", board.force or "0", board.zone or "", board.training or "1", board.trainPrice or "$0", board.points or "0", clockText(os.time() - sessionStarted)))
 				setInfo(activityInfo, #STATE.activity > 0 and table.concat(STATE.activity, "\n") or "Waiting for the next thing the hub does.")
-				setInfo(chopInfo, board.detail or "Waiting")
+				setInfo(chopInfo, (board.detail or "Waiting") .. (STATE.zoneText and "\n" .. STATE.zoneText or ""))
+				setInfo(eggInfo, STATE.eggText or "Looking at your incubators.")
+				setInfo(gardenInfo, STATE.gardenText or "Looking at your garden.")
 				setInfo(upInfo, string.format("Training Lv %s is next at %s.\nYou have %s and %s time points.", board.training or "1", board.trainPrice or "$0", board.cash or "$0", board.points or "0"))
 			end)
 			task.wait(1)
