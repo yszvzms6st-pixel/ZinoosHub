@@ -54,6 +54,7 @@ local STATE = {
 	autoPops = false,
 	autoIndex = false,
 	bestSkin = false,
+	autoCodes = false,
 	mutatedFirst = false,
 	autoGifts = false,
 	fullAuto = false,
@@ -71,6 +72,7 @@ local STATE = {
 	shopFirst = "Candy Cane Axe",
 	chopZone = "Best for my strength",
 	feedEgg = "Best egg",
+	trainTime = "Automatic",
 	treeKind = "Every tree",
 	treeGiant = "Any size",
 	primalTrees = false,
@@ -94,14 +96,14 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.13.0",
+	version = "1.14.0",
 }
 genv.ZinoosEggState = STATE
 
 -- Full Auto Farm runs all of these, whatever their own switches say. Anything
 -- that spends or sells something rare is left out on purpose.
 local FULL_AUTO = {}
-for _, key in ipairs({ "autoChop", "autoTrain", "autoFeed", "autoTake", "autoUpgrade", "autoHatch", "autoEquip", "autoDaily", "autoIndex", "autoQuests", "autoAxes", "autoTrails", "autoMounts", "autoPops", "mutatedFirst", "autoSpin", "autoGifts", "autoTitan", "autoGiantTree", "autoHoliday", "autoGoblin", "autoGarden", "antiAfk" }) do
+for _, key in ipairs({ "autoChop", "autoTrain", "autoFeed", "autoTake", "autoUpgrade", "autoHatch", "autoEquip", "autoDaily", "autoIndex", "autoQuests", "autoCodes", "autoAxes", "autoTrails", "autoMounts", "autoPops", "mutatedFirst", "autoSpin", "autoGifts", "autoTitan", "autoGiantTree", "autoHoliday", "autoGoblin", "autoGarden", "antiAfk" }) do
 	FULL_AUTO[key] = true
 end
 local function on(key)
@@ -117,6 +119,7 @@ local FLAG_KEYS = {
 	AutoDaily = "autoDaily",
 	AutoIndex = "autoIndex",
 	BestSkin = "bestSkin",
+	AutoCodes = "autoCodes",
 	AutoQuests = "autoQuests",
 	AutoTrain = "autoTrain",
 	AutoFeed = "autoFeed",
@@ -157,6 +160,7 @@ local TEXT_KEYS = {
 	ShopFirst = "shopFirst",
 	ChopZone = "chopZone",
 	FeedEgg = "feedEgg",
+	TrainTime = "trainTime",
 	TreeKind = "treeKind",
 	TreeGiant = "treeGiant",
 	KeepFruit = "keepFruit",
@@ -1475,7 +1479,8 @@ local function stepChop()
 			task.wait(0.08)
 			axe:Deactivate()
 		end
-		pause(0.36, 0.55)
+		-- The game lets an axe hit every 0.35s, its own Auto Swing every 0.38s.
+		pause(0.29, 0.37)
 	end
 	STATE.tree = nil
 	if not isUp(tree) and os.clock() - started < 60 then
@@ -1486,6 +1491,63 @@ local function stepChop()
 		fruitDue = os.clock() + 4
 	end
 	return true
+end
+
+-- Sharing the time between chopping and training. In a zone you only just
+-- reached, trees take so long that chopping alone never leaves time to get
+-- stronger. Every second away from the log is paid back with training.
+NAV.TRAIN_TIME = { "Automatic", "Only when no trees are left", "A quarter of the time", "Half of the time", "Most of the time" }
+NAV.trainOwed, NAV.trainSeen = 0, os.clock()
+function NAV.trainBoost()
+	local ends = tonumber(LocalPlayer:GetAttribute("TrainBoostEnds")) or 0
+	return ends > Workspace:GetServerTimeNow() and tonumber(LocalPlayer:GetAttribute("TrainBoost")) or 1
+end
+function NAV.trainShare()
+	local picked = STATE.trainTime
+	if picked == "A quarter of the time" then
+		return 0.25
+	elseif picked == "Half of the time" then
+		return 0.5
+	elseif picked == "Most of the time" then
+		return 0.75
+	elseif picked ~= "Automatic" then
+		return 0
+	end
+	-- A strength boost is running: do not spend it on walking about.
+	local boost = NAV.trainBoost()
+	if boost > 1 and nextZoneNeed() then
+		return boost >= 4 and 0.9 or 0.75
+	end
+	local zone = Trees.Zones[NAV.chosenZone() or bestZoneIndex()]
+	local health = zone and tonumber(zone.Health)
+	if not health or not nextZoneNeed() then
+		return 0
+	end
+	-- Seconds one tree of your zone takes at your strength.
+	local seconds = health / math.max(force() * 1.1, 1) * 0.42
+	return seconds > 15 and 0.5 or 0
+end
+function NAV.trainTurn()
+	local now = os.clock()
+	local passed = math.min(now - NAV.trainSeen, 120)
+	NAV.trainSeen = now
+	local share = NAV.trainShare()
+	if share <= 0 or not on("autoTrain") then
+		NAV.trainOwed = 0
+		NAV.trainNow = false
+		return false
+	end
+	if LocalPlayer:GetAttribute("Training") == true then
+		NAV.trainOwed = math.max(0, NAV.trainOwed - passed)
+	else
+		NAV.trainOwed = math.min(600, NAV.trainOwed + passed * share / (1 - share))
+	end
+	if NAV.trainOwed <= 0 then
+		NAV.trainNow = false
+	elseif NAV.trainOwed > 45 then
+		NAV.trainNow = true
+	end
+	return NAV.trainNow == true
 end
 
 -- Training: standing on the pad is all it takes. Stand beside the log, never
@@ -1877,6 +1939,10 @@ local function stepTakeEgg()
 	if findTool("EggTier") or penEggs() >= (tonumber(GameConfig.PenEggsMax) or 4) then
 		return false
 	end
+	-- Fruit you just brought home goes in first.
+	if on("autoFeed") and os.clock() >= (NAV.feedWait or 0) and STATE.spareFruit() then
+		return false
+	end
 	for _, item in ipairs(incubators()) do
 		if os.clock() >= (takeWait[item] or 0) and eggDone(item) then
 			local prompt = panelPrompt(item)
@@ -1887,13 +1953,20 @@ local function stepTakeEgg()
 				-- With fruit in hand the button feeds instead of taking.
 				equipAxe()
 				pause(0.4, 0.8)
-				if prompt and string.find(prompt.ActionText, "Take", 1, true) then
-					holdPrompt(prompt)
+				-- The button goes dead for about a second after a fruit, then says take.
+				local asked = os.clock()
+				while running() and prompt and os.clock() - asked < 4 and not (prompt.Enabled and string.find(prompt.ActionText, "Take", 1, true)) do
+					task.wait(0.1)
 				end
-				pause(0.8, 1.3)
+				if prompt and string.find(prompt.ActionText, "Take", 1, true) then
+					holdPrompt(prompt, function()
+						return findTool("EggTier") ~= nil
+					end)
+				end
+				pause(0.4, 0.8)
 				if not findTool("EggTier") then
-					-- Still in there: leave it alone for a while.
-					takeWait[item] = os.clock() + 90
+					-- Still in there: leave it alone for a bit.
+					takeWait[item] = os.clock() + 30
 				end
 			end
 			return true
@@ -2447,7 +2520,7 @@ function STATE.redeemCode(text)
 end
 
 -- Known codes, each worth a boost. Used or ended ones just say so.
-local CODES = { "CHOCOTRADE", "200FRUITS", "METEOR", "SANTA" }
+local CODES = { "CHOCOTRADE", "200FRUITS", "METEOR", "SANTA", "BOB" }
 function STATE.redeemAll()
 	local worked = 0
 	for _, code in ipairs(CODES) do
@@ -2458,6 +2531,40 @@ function STATE.redeemAll()
 	end
 	return worked > 0 and string.format("%d of %d codes worked", worked, #CODES) or "All of them are already used or ended"
 end
+
+-- One code at a time, while you train, and never on top of a running boost.
+NAV.codeAt, NAV.codeWait = 1, os.clock() + 20
+function NAV.stepCode()
+	local code = CODES[NAV.codeAt]
+	if not code or os.clock() < NAV.codeWait or LocalPlayer:GetAttribute("Training") ~= true or LocalPlayer:GetAttribute("TutorialStep") ~= nil then
+		return
+	end
+	if NAV.trainBoost() > 1 then
+		return
+	end
+	NAV.codeWait = os.clock() + dice:NextNumber(6, 12)
+	local said = STATE.redeemCode(code)
+	NAV.codeSaid = NAV.codeSaid or {}
+	NAV.codeSaid[code] = said
+	if string.find(said, "Not accepted", 1, true) and (NAV.codeTries or 0) < 2 then
+		NAV.codeTries = (NAV.codeTries or 0) + 1
+		return
+	end
+	NAV.codeTries = 0
+	NAV.codeAt += 1
+	if said == "Redeemed" then
+		noteActivity("Redeemed the code " .. code)
+	end
+end
+task.spawn(function()
+	while running() do
+		task.wait(2)
+		if on("autoCodes") then
+			pcall(NAV.stepCode)
+			elevate()
+		end
+	end
+end)
 
 local function pulseAntiAfk()
 	if not running() or not on("antiAfk") then
@@ -2601,7 +2708,8 @@ do
 			task.wait(0.08)
 			axe:Deactivate()
 		end
-		pause(0.36, 0.55)
+		-- The game lets an axe hit every 0.35s, its own Auto Swing every 0.38s.
+		pause(0.29, 0.37)
 	end
 	-- Titan: walk up, swing, and step out of the marked circles.
 	function EXTRA.titanStage()
@@ -3839,6 +3947,10 @@ local function stepBody()
 	if on("autoTrain") and LocalPlayer:GetAttribute("TutorialStep") == "Train" and stepTrain() then
 		return
 	end
+	local trainFirst = on("autoTrain") and NAV.trainTurn()
+	if trainFirst and stepTrain() then
+		return
+	end
 	if on("autoChop") and not NAV.bagStuck() and stepChop() then
 		return
 	end
@@ -3944,7 +4056,7 @@ local KEY_OPTIONS = { "RightControl", "RightShift", "LeftControl", "LeftAlt", "H
 local HIDE_KEYS = { "End", "Home", "Insert", "Delete", "PageDown", "F8", "F9" }
 local SIZE_OPTIONS = { "Compact", "Normal", "Large" }
 local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
-local RECOMMENDED = { autoSpin = true, autoGifts = true, autoTitan = true, autoGiantTree = true, autoHoliday = true, autoGoblin = true, autoAxes = true, autoTrails = true, autoMounts = true, autoPops = true, mutatedFirst = true, autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoIndex = true, autoQuests = true, antiAfk = true, notifications = true }
+local RECOMMENDED = { autoSpin = true, autoGifts = true, autoTitan = true, autoGiantTree = true, autoHoliday = true, autoGoblin = true, autoAxes = true, autoTrails = true, autoMounts = true, autoPops = true, mutatedFirst = true, autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoIndex = true, autoQuests = true, autoCodes = true, antiAfk = true, notifications = true }
 
 local function installHub()
 	local WindUI = loadWindUI()
@@ -4414,7 +4526,8 @@ local function installHub()
 		end)
 		pick(chopBox, "Trees To Chop", "Only chops trees with this mutation or a better one. It also looks in easier zones for them. When none are left it trains.", PICKS.KINDS, "treeKind")
 		pick(chopBox, "Giant Trees", "Only chops giant trees of this size and up. Goes together with Trees To Chop.", PICKS.GIANTS, "treeGiant")
-		toggle(chopBox, "Auto Train", "autoTrain", "Walks to your training log when there are no trees left. This raises your strength for the next zone.")
+		toggle(chopBox, "Auto Train", "autoTrain", "Walks to your training log and trains. This raises your strength for the next zone.")
+		pick(chopBox, "Training Time", "How much of the time goes into training. Automatic trains about half the time while trees in your zone are still slow to chop, then chops first once they fall fast. While a strength boost runs it trains even more.", NAV.TRAIN_TIME, "trainTime")
 		toggle(chopBox, "Mutated Trees First", "mutatedFirst", "Goes for mutated and giant trees in your best zone. Their fruit is worth more. Uses older zones too when a quest asks for mutated fruit.")
 		toggle(chopBox, "Pop Training Bubbles", "autoPops", "Pops the free multiplier bubbles while you train. Never the ones that cost Robux.")
 		chopInfo = info(chopBox, "Right now", "Waiting for a tree.")
@@ -4506,6 +4619,7 @@ local function installHub()
 		indexInfo = info(rewardBox, "Your index", "Looking at your index.")
 		toggle(rewardBox, "Auto Quests", "autoQuests", "Claims a quest as soon as the bar is full.")
 		info(rewardBox, "Comes with Auto Daily", "The free chest, the free Moon Egg and offline cash. Robux buttons are never pressed.")
+		toggle(rewardBox, "Auto Redeem Codes", "autoCodes", "Uses each known code once, one after another while you train, so no boost is wasted.")
 		button(rewardBox, "Redeem All Codes", "Tries every known code. Most give 2x strength and cash for 10 minutes, so use it while you farm.", "ticket", function()
 			task.spawn(function()
 				notify("Codes", STATE.redeemAll())
