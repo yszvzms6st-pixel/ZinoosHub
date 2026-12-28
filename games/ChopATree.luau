@@ -45,9 +45,12 @@ local STATE = {
 	autoQuests = true,
 	autoTrain = true,
 	autoFeed = true,
+	autoTake = true,
+	chocolateFirst = false,
+	autoSpin = false,
 	antiAfk = true,
 	notifications = true,
-	hideOnStart = false,
+	hideOnStart = true,
 	streamerMode = false,
 	hubSize = "Normal",
 	toggleKey = "RightControl",
@@ -56,7 +59,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.3.0",
+	version = "1.4.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -70,6 +73,9 @@ local FLAG_KEYS = {
 	AutoQuests = "autoQuests",
 	AutoTrain = "autoTrain",
 	AutoFeed = "autoFeed",
+	AutoTake = "autoTake",
+	ChocolateFirst = "chocolateFirst",
+	AutoSpin = "autoSpin",
 	AntiAfk = "antiAfk",
 	Notifications = "notifications",
 	HideOnStart = "hideOnStart",
@@ -120,7 +126,56 @@ local function saveConfig()
 		writefile(CONFIG_PATH, HttpService:JSONEncode(payload))
 	end)
 end
-readConfig()
+
+-- New players start with everything off and turn on what they want. Only
+-- toggles you turned on yourself come back the next time you execute.
+local FRESH_KEEP_ON = { notifications = true, hideOnStart = true }
+local FRESH_DEFAULTS = {}
+for _, key in pairs(FLAG_KEYS) do
+	FRESH_DEFAULTS[key] = STATE[key] == true
+end
+FRESH_DEFAULTS.hideOnStart = false
+local function freshOff()
+	for key in pairs(FRESH_DEFAULTS) do
+		STATE[key] = FRESH_KEEP_ON[key] == true
+	end
+end
+freshOff()
+do
+	local mark = CONFIG_PATH .. ".chosen"
+	local canRead = typeof(isfile) == "function" and typeof(readfile) == "function"
+	local hadMark = canRead and isfile(mark)
+	readConfig()
+	if not hadMark then
+		-- The menu starts closed, with its button at the top of the screen.
+		STATE.hideOnStart = true
+		-- Older versions saved every toggle on, picked or not. A file that
+		-- still matches those defaults starts off once.
+		local saved
+		if canRead and isfile(CONFIG_PATH) then
+			local ok, data = pcall(function()
+				return HttpService:JSONDecode(readfile(CONFIG_PATH))
+			end)
+			saved = ok and type(data) == "table" and data or nil
+		end
+		local picked = false
+		for flag, key in pairs(FLAG_KEYS) do
+			if saved and type(saved[flag]) == "boolean" and saved[flag] ~= FRESH_DEFAULTS[key] then
+				picked = true
+			end
+		end
+		if not picked then
+			freshOff()
+		elseif saved.AutoTake == nil then
+			-- Hatching never worked without this, so it follows Auto Hatch.
+			STATE.autoTake = STATE.autoHatch
+		end
+		saveConfig()
+		if typeof(writefile) == "function" then
+			pcall(writefile, mark, "1")
+		end
+	end
+end
 
 local remotes = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes")
 local Trees = require(ReplicatedStorage.EggGame.Trees)
@@ -233,67 +288,6 @@ local function standingTrees(index)
 	return list
 end
 
-local currentTree = nil
-local function pickTree()
-	if currentTree and currentTree.Parent and currentTree:GetAttribute("State") == "Standing" and (tonumber(currentTree:GetAttribute("Health")) or 0) > 0 then
-		return currentTree
-	end
-	currentTree = nil
-	local root = rootPart()
-	local bestIndex = bestZoneIndex()
-	for index = bestIndex, 1, -1 do
-		local list = standingTrees(index)
-		local nearest, dist
-		for _, tree in ipairs(list) do
-			local gap = root and (tree:GetPivot().Position - root.Position).Magnitude or 0
-			if not dist or gap < dist then
-				nearest, dist = tree, gap
-			end
-		end
-		if nearest then
-			currentTree = nearest
-			return nearest
-		end
-	end
-	return nil
-end
-
-local function standNear(tree)
-	local root = rootPart()
-	local character = LocalPlayer.Character
-	if not root or not character then
-		return false
-	end
-	local pivot = tree:GetPivot().Position
-	local flat = Vector3.new(root.Position.X - pivot.X, 0, root.Position.Z - pivot.Z)
-	if flat.Magnitude <= 9 then
-		return true
-	end
-	local dir = flat.Magnitude > 1 and flat.Unit or Vector3.new(0, 0, 1)
-	local radius = tonumber(tree:GetAttribute("TrunkRadius")) or 3
-	local stand = pivot + dir * (radius + 5)
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { character }
-	local hit = Workspace:Raycast(stand + Vector3.new(0, 30, 0), Vector3.new(0, -80, 0), params)
-	local feet = hit and hit.Position or Vector3.new(stand.X, pivot.Y + 3, stand.Z)
-	local hip = root.Size.Y / 2 + 2
-	character:PivotTo(CFrame.lookAt(feet + Vector3.new(0, hip, 0), Vector3.new(pivot.X, feet.Y + hip, pivot.Z)))
-	return true
-end
-
-local pauseChopUntil = 0
-
-local function standOn(part)
-	local character = LocalPlayer.Character
-	local root = rootPart()
-	if not character or not root or not part then
-		return
-	end
-	local pivot = part:GetPivot().Position
-	character:PivotTo(CFrame.new(pivot.X, pivot.Y + 4, pivot.Z + 3))
-end
-
 local function nextZoneNeed()
 	local have = force()
 	local count = type(Trees.Zones) == "table" and #Trees.Zones or 0
@@ -307,25 +301,316 @@ local function nextZoneNeed()
 	return nil, nil
 end
 
+-- Getting around ------------------------------------------------------------
+-- Everything is done on foot, one job at a time, with short pauses between
+-- jobs. The game's own Travel button is only used to get unstuck.
+local PathfindingService = game:GetService("PathfindingService")
+local GameZones = require(ReplicatedStorage.EggGame.Zones)
+local GameConfig = require(ReplicatedStorage.EggGame.Config)
+local BaseLayout = require(ReplicatedStorage.Shared.BaseLayout)
+local CurtainRules
+pcall(function()
+	CurtainRules = require(ReplicatedStorage.Shared.CurtainRules)
+end)
+elevate()
+
+local dice = Random.new()
+local function pause(low, high)
+	task.wait(dice:NextNumber(low, high))
+end
+
+local function flat(a, b)
+	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function humanoidOf()
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	return humanoid and humanoid.Health > 0 and humanoid or nil
+end
+
+local function curtainShut()
+	if not CurtainRules then
+		return false
+	end
+	local ok, shut = pcall(function()
+		return CurtainRules:IsShutFor(LocalPlayer)
+	end)
+	elevate()
+	return ok and shut == true
+end
+
+local function inForest(position)
+	local ok, inside = pcall(GameZones.isPvP, position)
+	elevate()
+	return ok and inside == true
+end
+
+local function carrying()
+	return LocalPlayer:GetAttribute("CarriedFruit") ~= nil
+end
+
+-- Turns a path into as few long straight legs as fit between the walls, so
+-- the character runs smoothly instead of steering at every little point.
+local function straighten(points)
+	if #points < 3 then
+		return points
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { LocalPlayer.Character }
+	params.RespectCanCollide = true
+	local lift = Vector3.new(0, 3, 0)
+	local legs = { points[1] }
+	local from = 1
+	while from < #points do
+		local to = from + 1
+		if points[to].Action ~= Enum.PathWaypointAction.Jump then
+			for ahead = from + 2, #points do
+				local point = points[ahead]
+				local line = point.Position - points[from].Position
+				if point.Action == Enum.PathWaypointAction.Jump or math.abs(line.Y) > 1.5 or line.Magnitude > 90 then
+					break
+				end
+				if not Workspace:Spherecast(points[from].Position + lift, 2, line, params) then
+					to = ahead
+				end
+			end
+		end
+		table.insert(legs, points[to])
+		from = to
+	end
+	return legs
+end
+
+-- Walks to goal. keepGoing() returning false ends it early.
+local stuckCount = 0
+local function walkTo(goal, near, timeout, keepGoing)
+	local deadline = os.clock() + timeout
+	while running() and os.clock() < deadline do
+		local root, humanoid = rootPart(), humanoidOf()
+		if not root or not humanoid then
+			return false
+		end
+		if flat(root.Position, goal) <= near then
+			return true
+		end
+		local points = {}
+		for _, radius in ipairs({ 2.5, 1.5 }) do
+			pcall(function()
+				local path = PathfindingService:CreatePath({ AgentRadius = radius, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 5 })
+				path:ComputeAsync(root.Position, goal)
+				if path.Status == Enum.PathStatus.Success then
+					points = path:GetWaypoints()
+				end
+			end)
+			if #points > 1 then
+				break
+			end
+		end
+		points = straighten(points)
+		local index = 2
+		local lastSpot, lastCheck = root.Position, os.clock()
+		while running() and os.clock() < deadline do
+			root, humanoid = rootPart(), humanoidOf()
+			if not root or not humanoid or (keepGoing and keepGoing() == false) then
+				if root and humanoid then
+					humanoid:MoveTo(root.Position)
+				end
+				return false
+			end
+			if flat(root.Position, goal) <= near then
+				humanoid:MoveTo(root.Position)
+				stuckCount = 0
+				return true
+			end
+			local point = points[index]
+			local passed = false
+			if point and points[index - 1] then
+				-- Running past a corner counts as reaching it: no turning back.
+				local leg = (point.Position - points[index - 1].Position) * Vector3.new(1, 0, 1)
+				local gone = (root.Position - point.Position) * Vector3.new(1, 0, 1)
+				passed = gone.Magnitude < 5 and gone:Dot(leg) > 0
+			end
+			if point and (passed or flat(root.Position, point.Position) < 1.8) then
+				index += 1
+				local following = points[index]
+				humanoid:MoveTo(following and following.Position or goal)
+			elseif point then
+				if point.Action == Enum.PathWaypointAction.Jump and flat(root.Position, point.Position) < 6 then
+					humanoid.Jump = true
+				end
+				humanoid:MoveTo(point.Position)
+			else
+				humanoid:MoveTo(goal)
+			end
+			if os.clock() - lastCheck > 1.2 then
+				if flat(root.Position, lastSpot) < 1.5 then
+					-- Back off to one side, then look for a new way round.
+					stuckCount += 1
+					humanoid.Jump = true
+					humanoid:MoveTo(root.Position - root.CFrame.LookVector * 5 + root.CFrame.RightVector * dice:NextNumber(-6, 6))
+					task.wait(0.6)
+					break
+				end
+				lastSpot, lastCheck = root.Position, os.clock()
+			end
+			task.wait()
+		end
+		if stuckCount >= 6 and not carrying() then
+			-- Wedged into something: use the game's own Base button.
+			stuckCount = 0
+			fire("Travel", "Base")
+			task.wait(2)
+			return false
+		end
+	end
+	return false
+end
+
+-- Holds a prompt for as long as a player would have to.
+local function holdPrompt(prompt)
+	if not prompt or not prompt.Enabled then
+		return false
+	end
+	prompt:InputHoldBegin()
+	task.wait(prompt.HoldDuration + dice:NextNumber(0.1, 0.35))
+	prompt:InputHoldEnd()
+	return true
+end
+
+local function findTool(attribute)
+	local character = LocalPlayer.Character
+	local held = character and character:FindFirstChildOfClass("Tool")
+	if held and held:GetAttribute(attribute) ~= nil then
+		return held, true
+	end
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	for _, tool in ipairs(backpack and backpack:GetChildren() or {}) do
+		if tool:IsA("Tool") and tool:GetAttribute(attribute) ~= nil then
+			return tool, false
+		end
+	end
+	return nil, false
+end
+
+local function takeOut(attribute)
+	local tool, held = findTool(attribute)
+	local humanoid = humanoidOf()
+	if tool and not held and humanoid then
+		humanoid:EquipTool(tool)
+		pause(0.25, 0.6)
+	end
+	return tool
+end
+
+-- Trees ----------------------------------------------------------------------
+local function isUp(tree)
+	local owner = tree:GetAttribute("OnlyFor")
+	return tree.Parent ~= nil
+		and tree:GetAttribute("State") == "Standing"
+		and (tonumber(tree:GetAttribute("Health")) or 0) > 0
+		and (owner == nil or owner == LocalPlayer.UserId)
+end
+
+local function pickTree()
+	local root = rootPart()
+	if not root then
+		return nil
+	end
+	local best = bestZoneIndex()
+	if STATE.chocolateFirst == true then
+		for index = best, 1, -1 do
+			for _, tree in ipairs(standingTrees(index)) do
+				if isUp(tree) and string.find(tostring(tree:GetAttribute("Mutation")), "Chocolate", 1, true) then
+					return tree
+				end
+			end
+		end
+	end
+	-- Older zones give a fraction of the XP, so with training on the time is
+	-- better spent getting stronger.
+	local lowest = STATE.autoTrain == true and best or 1
+	for index = best, lowest, -1 do
+		local nearest, gap
+		for _, tree in ipairs(standingTrees(index)) do
+			if isUp(tree) then
+				local distance = flat(tree:GetPivot().Position, root.Position)
+				if not gap or distance < gap then
+					nearest, gap = tree, distance
+				end
+			end
+		end
+		if nearest then
+			return nearest
+		end
+	end
+	return nil
+end
+
+-- Fruit drops with nobody's name on it once the tutorial is over, so yours
+-- is told apart by the tree you felled and the moment it fell.
+local felled = {}
+local myFruit = setmetatable({}, { __mode = "k" })
+local fruitDue = 0
+local function stepChop()
+	if curtainShut() then
+		return false
+	end
+	local tree = pickTree()
+	if not tree then
+		return false
+	end
+	local def = Trees.Zones[tonumber(tree:GetAttribute("Zone")) or 1]
+	local name = tostring(tree:GetAttribute("Fruit") or (def and def.Fruit) or "a")
+	local function wanted()
+		return STATE.autoChop == true and isUp(tree)
+	end
+	STATE.detail = "Walking to " .. name .. " tree"
+	local reach = (tonumber(tree:GetAttribute("TrunkRadius")) or 3) + dice:NextNumber(3.5, 5)
+	if not walkTo(tree:GetPivot().Position, reach, 90, wanted) then
+		return true
+	end
+	local spot = tree:GetPivot().Position
+	local axe = equipAxe()
+	pause(0.2, 0.5)
+	STATE.detail = string.format("Chopping %s (%s)", name, def and def.Name or "the forest")
+	local started = os.clock()
+	while running() and wanted() and os.clock() - started < 60 do
+		local root = rootPart()
+		if not root or flat(root.Position, tree:GetPivot().Position) > 12 then
+			break
+		end
+		axe = equipAxe()
+		if axe and axe.Parent == LocalPlayer.Character then
+			axe:Activate()
+			task.wait(0.08)
+			axe:Deactivate()
+		end
+		pause(0.36, 0.55)
+	end
+	if not isUp(tree) and os.clock() - started < 60 then
+		table.insert(felled, { at = spot, when = Workspace:GetServerTimeNow() })
+		if #felled > 12 then
+			table.remove(felled, 1)
+		end
+		fruitDue = os.clock() + 3
+	end
+	return true
+end
+
+-- Training: standing on the pad is all it takes. Stand beside the log, never
+-- in it, or the character gets wedged.
+local trainSide
 local function stepTrain()
 	local plot = myPlot()
 	local base = plot and plot:FindFirstChild("Base")
 	local training = base and base:FindFirstChild("Training")
-	local log = training and training:FindFirstChild("TrainingLog")
 	local spot = training and training:FindFirstChild("TrainingSpot")
-	local character = LocalPlayer.Character
-	if not log or not spot or not character or not spot:IsA("BasePart") then
-		STATE.detail = "Waiting for a tree to grow back"
-		return
-	end
-	equipAxe()
+	local pad = training and training:FindFirstChild("TrainingPad")
 	local root = rootPart()
-	if not root or (root.Position - spot.Position).Magnitude > 6 then
-		character:PivotTo(CFrame.lookAt(spot.Position + Vector3.new(0, 4, 0), log:GetPivot().Position))
-	end
-	local held = character:FindFirstChildOfClass("Tool")
-	if held and CollectionService:HasTag(held, "EggGameAxe") then
-		fire("TreeChop", log)
+	if not spot or not pad or not root then
+		return false
 	end
 	local need, name = nextZoneNeed()
 	if need then
@@ -333,91 +618,301 @@ local function stepTrain()
 	else
 		STATE.detail = "Training, every zone is already open"
 	end
+	local away = flat(root.Position, spot.Position)
+	if LocalPlayer:GetAttribute("Training") == true and away > 4.4 then
+		equipAxe()
+		return true
+	end
+	if away <= 4.4 then
+		fire("Travel", "Base")
+		task.wait(1.5)
+		return true
+	end
+	trainSide = trainSide or CFrame.new(pad.Size.X * 0.5 - dice:NextNumber(2.4, 3.2), 0, dice:NextNumber(-2, 2))
+	local goal = (pad.CFrame * trainSide).Position
+	walkTo(goal, 1.6, 40, function()
+		return STATE.autoTrain == true
+	end)
+	return true
 end
 
-local function heldFruit()
-	local character = LocalPlayer.Character
-	local held = character and character:FindFirstChildOfClass("Tool")
-	if held and type(held:GetAttribute("Fruit")) == "string" then
-		return held
-	end
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
-	for _, tool in ipairs(backpack and backpack:GetChildren() or {}) do
-		if tool:IsA("Tool") and type(tool:GetAttribute("Fruit")) == "string" then
-			if humanoid then
-				humanoid:EquipTool(tool)
-			end
-			return tool
+-- Fruit and eggs -------------------------------------------------------------
+local function incubators()
+	local plot = myPlot()
+	local folder = plot and plot:FindFirstChild("Incubators")
+	local list = {}
+	for index = 1, 4 do
+		local item = folder and folder:FindFirstChild("Incubator" .. index)
+		if item and item:GetAttribute("EggInside") == true and item:FindFirstChild("ControlPanel") then
+			table.insert(list, item)
 		end
+	end
+	return list
+end
+
+local function eggIndex(item)
+	local ok, index = pcall(GameConfig.eggIndex, item:GetAttribute("EggTier"))
+	elevate()
+	return ok and tonumber(index) or 1
+end
+
+local function eggNeeds(item)
+	local ok, egg = pcall(GameConfig.egg, item:GetAttribute("EggTier"))
+	elevate()
+	local goal = ok and type(egg) == "table" and tonumber(egg.XP)
+	if not goal then
+		return nil
+	end
+	return math.max(0, goal - (tonumber(item:GetAttribute("EggXP")) or 0))
+end
+
+local function panelPrompt(item)
+	return item.ControlPanel:FindFirstChild("EggPrompt", true)
+end
+
+local function walkHome(what, keepGoing)
+	local list = incubators()
+	local target = list[1]
+	if not target then
+		return nil
+	end
+	-- Feed the egg that is furthest along.
+	for _, item in ipairs(list) do
+		if eggIndex(item) > eggIndex(target) then
+			target = item
+		end
+	end
+	STATE.detail = what
+	if walkTo(target.ControlPanel:GetPivot().Position, dice:NextNumber(6, 8), 120, keepGoing) then
+		return target
 	end
 	return nil
 end
 
+local lastFruitXP = 0
+local function stepFeed()
+	local tool = findTool("Fruit")
+	if not tool then
+		return false
+	end
+	local name = tostring(tool:GetAttribute("Fruit"))
+	local item = walkHome("Taking " .. name .. " to the egg", function()
+		return STATE.autoFeed == true
+	end)
+	if not item then
+		return true
+	end
+	tool = takeOut("Fruit")
+	if not tool then
+		return true
+	end
+	lastFruitXP = tonumber(tool:GetAttribute("XP")) or lastFruitXP
+	pause(0.2, 0.6)
+	if holdPrompt(panelPrompt(item)) then
+		STATE.detail = "Fed " .. name .. " to the egg"
+		STATE.fed = (STATE.fed or 0) + 1
+	end
+	pause(0.9, 1.6)
+	return true
+end
+
+local function stepCarry()
+	if not carrying() then
+		return false
+	end
+	-- Leaving the forest turns the fruit into an item. Keep running through
+	-- that, and only stop if the fruit is really gone.
+	local lastSeen = os.clock()
+	walkHome("Carrying " .. tostring(LocalPlayer:GetAttribute("CarriedFruit")) .. " home", function()
+		if carrying() or findTool("Fruit") then
+			lastSeen = os.clock()
+		end
+		return os.clock() - lastSeen < 1.5
+	end)
+	return true
+end
+
+local pickTries = setmetatable({}, { __mode = "k" })
+local function isMine(fruit)
+	local owner = fruit:GetAttribute("OnlyFor")
+	if owner ~= nil then
+		return owner == LocalPlayer.UserId
+	end
+	if myFruit[fruit] == nil then
+		local from, when = fruit:GetAttribute("DropFrom"), fruit:GetAttribute("DropAt")
+		if typeof(from) == "Vector3" and type(when) == "number" then
+			for _, drop in ipairs(felled) do
+				if math.abs(when - drop.when) < 4 and flat(from, drop.at) < 30 then
+					myFruit[fruit] = true
+					break
+				end
+			end
+		end
+	end
+	return myFruit[fruit] == true
+end
+
 local function ownFruit()
 	local folder = Workspace:FindFirstChild("GroundFruits")
-	local root = rootPart()
-	local best, gap
+	local best, worth
 	for _, fruit in ipairs(folder and folder:GetChildren() or {}) do
-		if fruit:IsA("Model") and fruit:GetAttribute("OnlyFor") == LocalPlayer.UserId then
-			local distance = root and (fruit:GetPivot().Position - root.Position).Magnitude or 0
-			if not gap or distance < gap then
-				best, gap = fruit, distance
+		if fruit:IsA("Model") and (pickTries[fruit] or 0) < 4 and isMine(fruit) then
+			local xp = tonumber(fruit:GetAttribute("XP")) or 0
+			if not worth or xp > worth then
+				best, worth = fruit, xp
 			end
 		end
 	end
 	return best
 end
 
-local function stepFruit()
-	if os.clock() < pauseChopUntil then
-		return
-	end
-	local tool = heldFruit()
-	if tool then
-		local plot = myPlot()
-		local prompt = plot and plot:FindFirstChild("EggPrompt", true)
-		if prompt and prompt:IsA("ProximityPrompt") and typeof(fireproximityprompt) == "function" then
-			pauseChopUntil = os.clock() + 2
-			standOn(prompt)
-			fireproximityprompt(prompt)
-			STATE.detail = "Feeding " .. tostring(tool:GetAttribute("Fruit")) .. " to the egg"
-		end
-		return
-	end
+local function stepPickUp()
 	local fruit = ownFruit()
-	local prompt = fruit and fruit:FindFirstChildWhichIsA("ProximityPrompt", true)
-	if fruit and prompt and typeof(fireproximityprompt) == "function" then
-		pauseChopUntil = os.clock() + 1.6
-		standOn(fruit)
-		fireproximityprompt(prompt)
-		STATE.detail = "Picking up " .. tostring(fruit:GetAttribute("Fruit") or fruit.Name)
+	if not fruit then
+		if os.clock() < fruitDue then
+			STATE.detail = "Waiting for the fruit to drop"
+			return true
+		end
+		return false
 	end
+	local spot = fruit:GetPivot().Position
+	if curtainShut() and inForest(spot) then
+		return false
+	end
+	STATE.detail = "Picking up " .. tostring(fruit:GetAttribute("Fruit") or fruit.Name)
+	local there = walkTo(spot, dice:NextNumber(3.5, 5.5), 60, function()
+		return fruit.Parent ~= nil and STATE.autoFeed == true
+	end)
+	if there then
+		pause(0.15, 0.4)
+		pickTries[fruit] = (pickTries[fruit] or 0) + 1
+		holdPrompt(fruit:FindFirstChildWhichIsA("ProximityPrompt", true))
+		fruitDue = 0
+		pause(0.3, 0.7)
+	end
+	return true
 end
 
-local function stepChop()
-	if os.clock() < pauseChopUntil then
-		return
+-- Into the pen through the middle of the gate, never at the fence.
+local function walkIntoPen(keepGoing)
+	local plot = myPlot()
+	local ok, outside, gate, spot = pcall(function()
+		local pen = GameZones.pen(plot)
+		return BaseLayout.point(pen.frame, 0, pen.d1 - 6, 0), BaseLayout.point(pen.frame, 0, pen.d1 + 5, 0), BaseLayout.point(pen.frame, dice:NextNumber(-7, 7), pen.d1 + dice:NextNumber(11, 16), 0)
+	end)
+	elevate()
+	local root = rootPart()
+	if not ok or not root then
+		return false
 	end
-	local tree = pickTree()
-	if not tree then
-		if STATE.autoTrain == true then
-			stepTrain()
-		else
-			STATE.detail = "Waiting for a tree to grow back"
+	local okIn, inside = pcall(GameZones.isInPen, plot, root.Position)
+	elevate()
+	if not (okIn and inside) then
+		if not walkTo(outside, 2, 60, keepGoing) or not walkTo(gate, 2, 10, keepGoing) then
+			return false
 		end
-		return
 	end
-	local zone = tonumber(tree:GetAttribute("Zone")) or bestZoneIndex()
-	local def = Trees.Zones[zone]
-	STATE.detail = string.format("Chopping %s (%s, strength %s)", tree:GetAttribute("Fruit") or (def and def.Fruit) or "a tree", def and def.Name or ("zone " .. zone), tostring(math.floor(force())))
-	equipAxe()
-	standNear(tree)
-	local character = LocalPlayer.Character
-	local held = character and character:FindFirstChildOfClass("Tool")
-	if held and CollectionService:HasTag(held, "EggGameAxe") then
-		fire("TreeChop", tree)
+	walkTo(spot, 2.5, 6, keepGoing)
+	return true
+end
+
+local function penEggs()
+	local plot = myPlot()
+	local eggs = plot and plot:FindFirstChild("Eggs")
+	local count = 0
+	for _, egg in ipairs(eggs and eggs:GetChildren() or {}) do
+		if egg:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+			count += 1
+		end
 	end
+	return count
+end
+
+local placeWait = 0
+local function stepPlaceEgg()
+	if os.clock() < placeWait or not findTool("EggTier") or penEggs() >= (tonumber(GameConfig.PenEggsMax) or 4) then
+		return false
+	end
+	STATE.detail = "Putting the egg in the pen"
+	if not walkIntoPen(function()
+		return STATE.autoTake == true
+	end) then
+		return true
+	end
+	local tool = takeOut("EggTier")
+	if tool then
+		pause(0.2, 0.5)
+		tool:Activate()
+		pause(1, 1.5)
+		if tool.Parent == LocalPlayer.Character then
+			placeWait = os.clock() + 20
+		end
+	end
+	return true
+end
+
+-- Eggs also gain XP on their own, faster with every training upgrade.
+local eggPace = setmetatable({}, { __mode = "k" })
+local function paceOf(item)
+	local tier, xp, now = item:GetAttribute("EggTier"), tonumber(item:GetAttribute("EggXP")) or 0, os.clock()
+	local seen = eggPace[item]
+	if not seen or seen.tier ~= tier or xp < seen.xp then
+		eggPace[item] = { tier = tier, xp = xp, at = now }
+		return nil
+	end
+	return now - seen.at > 12 and (xp - seen.xp) / (now - seen.at) or nil
+end
+
+-- Takes an egg out once its next level is more than five minutes away.
+local EGG_PATIENCE = 300
+local function eggDone(item)
+	if LocalPlayer:GetAttribute("TutorialStep") == "Take" then
+		return true
+	end
+	local pace = paceOf(item)
+	if eggIndex(item) < 2 or not pace then
+		return false
+	end
+	local need = eggNeeds(item)
+	if not need then
+		return true
+	end
+	return need > math.max(pace * EGG_PATIENCE, lastFruitXP * 8, 1)
+end
+
+-- The tutorial locks the eggs on every step but its own "Take" one.
+local TUTORIAL_LOCKS = { Chop = true, Home = true, Feed = true, PlaceEgg = true, Hatch = true, PlacePet = true, Upgrade = true, Train = true }
+local takeWait = setmetatable({}, { __mode = "k" })
+local function stepTakeEgg()
+	if TUTORIAL_LOCKS[LocalPlayer:GetAttribute("TutorialStep") or ""] then
+		return false
+	end
+	if findTool("EggTier") or penEggs() >= (tonumber(GameConfig.PenEggsMax) or 4) then
+		return false
+	end
+	for _, item in ipairs(incubators()) do
+		if os.clock() >= (takeWait[item] or 0) and eggDone(item) then
+			local prompt = panelPrompt(item)
+			STATE.detail = "Taking the egg out"
+			if walkTo(item.ControlPanel:GetPivot().Position, dice:NextNumber(6, 8), 40, function()
+				return STATE.autoTake == true
+			end) then
+				-- With fruit in hand the button feeds instead of taking.
+				equipAxe()
+				pause(0.4, 0.8)
+				if prompt and string.find(prompt.ActionText, "Take", 1, true) then
+					holdPrompt(prompt)
+				end
+				pause(0.8, 1.3)
+				if not findTool("EggTier") then
+					-- Still in there: leave it alone for a while.
+					takeWait[item] = os.clock() + 90
+				end
+			end
+			return true
+		end
+	end
+	return false
 end
 
 local boughtAt = {}
@@ -440,6 +935,11 @@ end
 local function stepUpgrade()
 	local plot = myPlot()
 	if not plot then
+		return
+	end
+	if LocalPlayer:GetAttribute("TutorialStep") == "Upgrade" and os.clock() - (boughtAt.free or -10) > 8 then
+		boughtAt.free = os.clock()
+		fire("TrainUpgrade")
 		return
 	end
 	local training = plot:FindFirstChild("TrainingSign", true)
@@ -467,36 +967,33 @@ local function stepUpgrade()
 		markBuy("pen", "Upgraded the pen")
 		return
 	end
-	for _, sign in ipairs(plot:GetDescendants()) do
+end
+
+-- Garden signs are bought with time points, standing at the sign.
+local function stepGarden()
+	local plot = myPlot()
+	local garden = plot and plot:FindFirstChild("Garden", true)
+	for _, sign in ipairs(garden and garden:GetChildren() or {}) do
 		local kind = sign:GetAttribute("Kind")
-		if (kind == "Speed" or kind == "Luck") and sign:GetAttribute("Locked") ~= true and canSpend("garden" .. tostring(kind), sign:GetAttribute("Price")) then
-			local points = tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0
-			local price = tonumber(sign:GetAttribute("Price")) or 0
-			if points < price then
-				return
-			end
+		local price = tonumber(sign:GetAttribute("Price")) or -1
+		local points = tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0
+		if (kind == "Speed" or kind == "Luck") and sign:GetAttribute("Locked") ~= true and price > 0 and points >= price and os.clock() - (boughtAt["garden" .. kind] or -60) >= 60 then
+			boughtAt["garden" .. kind] = os.clock()
 			local nextLevel = (tonumber(sign:GetAttribute("Level")) or 0) + 1
 			local unlocking = sign:GetAttribute("Unlock") == true
-			local board = sign:FindFirstChild("Board") or sign
-			pauseChopUntil = os.clock() + 2.5
-			standOn(board)
+			STATE.detail = "Walking to the garden sign"
+			if not walkTo((sign:FindFirstChild("Board") or sign):GetPivot().Position, 6, 40) then
+				return true
+			end
 			invoke("Garden", "HoldBegin", unlocking and "Unlock" or kind, nextLevel)
-			task.wait(1.15)
-			if not running() then
-				return
+			pause(1.15, 1.4)
+			if running() and invoke("Garden", unlocking and "Unlock" or "Upgrade", kind, nextLevel) == true then
+				STATE.detail = string.format("Garden %s to level %d", kind, nextLevel)
 			end
-			local bought
-			if unlocking then
-				bought = invoke("Garden", "Unlock", kind, nextLevel)
-			else
-				bought = invoke("Garden", "Upgrade", kind, nextLevel)
-			end
-			if bought == true then
-				markBuy("garden" .. tostring(kind), string.format("Garden %s to level %d", tostring(kind), nextLevel))
-			end
-			return
+			return true
 		end
 	end
+	return false
 end
 
 local function stepHatch()
@@ -520,6 +1017,25 @@ local function stepEquip()
 		return
 	end
 	lastEquip = os.clock()
+	-- Only when the pets you own or the pen changed. Asking again every time
+	-- put "already in your pen" on the screen non-stop.
+	local ids = {}
+	for _, place in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+		for _, tool in ipairs(place:GetChildren()) do
+			if tool:IsA("Tool") and tool:GetAttribute("PetId") ~= nil then
+				table.insert(ids, tostring(tool:GetAttribute("PetId")))
+			end
+		end
+	end
+	if #ids == 0 then
+		return
+	end
+	table.sort(ids)
+	local now = table.concat(ids, ",") .. "|" .. tostring(LocalPlayer:GetAttribute("PenLimit"))
+	if now == STATE.petsSeen then
+		return
+	end
+	STATE.petsSeen = now
 	fire("EquipBestPets")
 end
 
@@ -566,6 +1082,7 @@ local function refreshBoard()
 	}
 end
 
+local questAt = {}
 local function stepQuests()
 	local raw = LocalPlayer:GetAttribute("Quests")
 	if type(raw) ~= "string" or raw == "" then
@@ -577,8 +1094,11 @@ local function stepQuests()
 	if not ok or type(list) ~= "table" then
 		return
 	end
+	-- "done" means finished and waiting to be claimed. Claimed quests leave
+	-- the list.
 	for _, quest in ipairs(list) do
-		if type(quest) == "table" and quest.done ~= true and (tonumber(quest.p) or 0) >= (tonumber(quest.g) or 1) then
+		if type(quest) == "table" and quest.id ~= nil and (quest.done == true or (tonumber(quest.p) or 0) >= (tonumber(quest.g) or 1)) and os.clock() - (questAt[quest.id] or -60) > 60 then
+			questAt[quest.id] = os.clock()
 			fire("ClaimQuest", quest.id)
 			STATE.detail = "Claimed quest " .. tostring(quest.id)
 			return
@@ -645,10 +1165,10 @@ local function jsonList(name)
 end
 
 local indexAt = {}
-local lastGift = 0
-local lastOffline = 0
+local lastGift = -1800
+local lastOffline = -900
 local function stepRewards()
-	if LocalPlayer:GetAttribute("FreeGiftClaimed") ~= true and os.clock() - lastGift > 15 then
+	if LocalPlayer:GetAttribute("FreeGiftClaimed") ~= true and os.clock() - lastGift > 1800 then
 		lastGift = os.clock()
 		fire("FreeGift", "claim")
 		noteActivity("Claiming the free gift")
@@ -657,16 +1177,16 @@ local function stepRewards()
 	for _, id in ipairs(jsonList("IndexClaimed")) do
 		claimed[tostring(id)] = true
 	end
-	for _, id in ipairs(jsonList("IndexFound")) do
+	for _, id in ipairs(LocalPlayer:GetAttribute("TutorialStep") == nil and jsonList("IndexFound") or {}) do
 		local key = tostring(id)
-		if key ~= "" and not claimed[key] and os.clock() - (indexAt[key] or 0) > 25 then
+		if key ~= "" and not claimed[key] and os.clock() - (indexAt[key] or -900) > 900 then
 			indexAt[key] = os.clock()
 			fire("ClaimIndex", key)
-			STATE.detail = "Claiming " .. key .. " from the index"
+			noteActivity("Claiming " .. key .. " from the index")
 			return
 		end
 	end
-	if os.clock() - lastOffline > 90 then
+	if os.clock() - lastOffline > 900 then
 		lastOffline = os.clock()
 		fire("OfflineEarnings", "claim")
 	end
@@ -744,46 +1264,90 @@ function STATE.hop(lowest)
 	return true
 end
 
-task.spawn(function()
-	while running() do
-		if STATE.autoChop == true then
-			local ok, err = pcall(stepChop)
-			if not ok then
-				STATE.detail = "Chop: " .. tostring(err)
-			end
+-- The game gives a free Christmas spin during the first 10 minutes of an hour.
+local lastSpin = -60
+local function stepSpin()
+	local spins = tonumber(LocalPlayer:GetAttribute("ChristmasSpins")) or 0
+	if spins > 0 and os.clock() - lastSpin > 20 then
+		lastSpin = os.clock()
+		local result = invoke("HolidaySpin", "spin")
+		if type(result) == "table" and result.ok then
+			noteActivity("Used a free Christmas spin")
 		end
-		task.wait(0.4)
+	end
+end
+
+-- The one thing that moves your character. Each job returns true if it did
+-- something, so only one of them ever runs at a time.
+local function stepBody()
+	if not rootPart() or not humanoidOf() then
+		return
+	end
+	if (STATE.autoFeed == true or STATE.autoChop == true) and stepCarry() then
+		return
+	end
+	if STATE.autoTake == true and (stepPlaceEgg() or stepTakeEgg()) then
+		return
+	end
+	if STATE.autoFeed == true and (stepFeed() or stepPickUp()) then
+		return
+	end
+	if STATE.autoUpgrade == true and stepGarden() then
+		return
+	end
+	if STATE.autoTrain == true and LocalPlayer:GetAttribute("TutorialStep") == "Train" and stepTrain() then
+		return
+	end
+	if STATE.autoChop == true and stepChop() then
+		return
+	end
+	if STATE.autoTrain == true and stepTrain() then
+		return
+	end
+	STATE.detail = STATE.autoChop == true and "Waiting for new trees" or "Nothing to do with these switches"
+end
+
+task.spawn(function()
+	elevate()
+	while running() do
+		local ok, err = pcall(stepBody)
+		elevate()
+		if not ok then
+			STATE.lastError = tostring(err)
+			STATE.detail = "Something went wrong, trying again"
+			task.wait(2)
+		end
+		pause(0.1, 0.3)
 	end
 end)
 
 task.spawn(function()
+	elevate()
 	while running() do
-		if STATE.autoUpgrade == true then
-			pcall(stepUpgrade)
+		for _, job in ipairs({
+			{ "autoUpgrade", stepUpgrade },
+			{ "autoHatch", stepHatch },
+			{ "autoEquip", stepEquip },
+			{ "autoDaily", stepDaily },
+			{ "autoQuests", stepQuests },
+			{ "autoSpin", stepSpin },
+			{ "autoDaily", stepRewards },
+		}) do
+			if STATE[job[1]] == true then
+				local ok, err = pcall(job[2])
+				elevate()
+				if not ok then
+					STATE.lastError = tostring(err)
+				end
+			end
 		end
-		if STATE.autoHatch == true then
-			pcall(stepHatch)
-		end
-		if STATE.autoEquip == true then
-			pcall(stepEquip)
-		end
-		if STATE.autoDaily == true then
-			pcall(stepDaily)
-		end
-		if STATE.autoQuests == true then
-			pcall(stepQuests)
-		end
-		if STATE.autoFeed == true then
-			pcall(stepFruit)
-		end
-		pcall(stepRewards)
 		pcall(refreshBoard)
 		if STATE._noted ~= STATE.detail then
 			STATE._noted = STATE.detail
 			noteActivity(STATE.detail)
 		end
 		STATE.status = "Running"
-		task.wait(2)
+		pause(1.6, 2.6)
 	end
 end)
 
@@ -820,7 +1384,7 @@ local KEY_OPTIONS = { "RightControl", "RightShift", "LeftControl", "LeftAlt", "H
 local HIDE_KEYS = { "End", "Home", "Insert", "Delete", "PageDown", "F8", "F9" }
 local SIZE_OPTIONS = { "Compact", "Normal", "Large" }
 local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
-local RECOMMENDED = { autoChop = true, autoTrain = true, autoFeed = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoQuests = true, antiAfk = true, notifications = true }
+local RECOMMENDED = { autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoQuests = true, antiAfk = true, notifications = true }
 
 local function installHub()
 	local WindUI = loadWindUI()
@@ -1222,6 +1786,7 @@ local function installHub()
 	local homeTab = Window:Tab({ Title = "Home", Icon = "house" })
 	local chopTab = Window:Tab({ Title = "Chop", Icon = "axe" })
 	local eggTab = Window:Tab({ Title = "Eggs", Icon = "egg" })
+	local eventTab = Window:Tab({ Title = "Events", Icon = "party-popper" })
 	local upTab = Window:Tab({ Title = "Upgrades", Icon = "trending-up" })
 	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
 	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
@@ -1232,7 +1797,7 @@ local function installHub()
 			Title = "Recommended Settings",
 			Icon = "sparkles",
 			Callback = function()
-				confirm("Use the recommended settings?", "Turns on chopping, cash upgrades, hatching, pets, the daily, quests and Anti AFK. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on chopping, training, feeding, eggs, hatching, pets, cash upgrades, the daily, quests and Anti AFK. Your look settings stay as they are.", function()
 					for key, value in pairs(RECOMMENDED) do
 						STATE[key] = value
 					end
@@ -1254,23 +1819,31 @@ local function installHub()
 	local chopInfo
 	do
 		local chopBox = section(chopTab, "Trees", "axe")
-		toggle(chopBox, "Auto Chop", "autoChop", "Walks to the highest zone your strength can fell and chops every standing tree there. Drops back a zone when those trees are down.")
-		toggle(chopBox, "Auto Train", "autoTrain", "When those trees are down, hits your training log. That is what raises strength. The next zone opens when you reach its number.")
+		toggle(chopBox, "Auto Chop", "autoChop", "Walks to the best zone your strength can handle and chops the trees there. When those are down it trains, or drops back a zone if training is off.")
+		toggle(chopBox, "Auto Train", "autoTrain", "Walks to your training log when there are no trees left. This raises your strength for the next zone.")
 		chopInfo = info(chopBox, "This swing", "Waiting for a tree.")
 	end
 
 	do
 		local eggBox = section(eggTab, "Pen", "egg")
+		toggle(eggBox, "Auto Feed", "autoFeed", "Picks up your fruit, carries it home and feeds it to the egg.")
+		toggle(eggBox, "Take And Place Eggs", "autoTake", "Moves an egg to your pen once its next level is more than 5 minutes away.")
 		toggle(eggBox, "Auto Hatch", "autoHatch", "Hatches an egg in your pen the moment it is ready.")
 		toggle(eggBox, "Equip Best Pets", "autoEquip", "Puts your highest earning pets out.")
-		toggle(eggBox, "Auto Feed", "autoFeed", "Picks up your fruit and feeds it to the egg. That is the zone quest on the screen.")
 		info(eggBox, "Hands off the eggs", "Ready eggs hatch on their own. The hub never steals an egg and never buys a Robux axe.")
+	end
+
+	do
+		local xmasBox = section(eventTab, "Christmas (ends January 7)", "tree-pine")
+		toggle(xmasBox, "Chocolate Trees First", "chocolateFirst", "Goes for Chocolate trees before any other. They drop the chocolate for the Christmas Shop.")
+		toggle(xmasBox, "Free Christmas Spins", "autoSpin", "Uses the spins the game gives you for free. Never buys any.")
+		info(xmasBox, "Christmas Shop", "The hub saves your chocolate. You pick what to buy.")
 	end
 
 	local upInfo
 	do
 		local upBox = section(upTab, "Cash and points", "dumbbell")
-		toggle(upBox, "Auto Upgrades", "autoUpgrade", "Buys training, the next incubator and the pen with cash. Garden speed is bought with time points, and only when you have enough.")
+		toggle(upBox, "Auto Upgrades", "autoUpgrade", "Buys training, the next incubator and the pen with cash, and garden signs with time points.")
 		upInfo = info(upBox, "Next buy", "Checking the signs on your plot.")
 	end
 
@@ -1278,7 +1851,7 @@ local function installHub()
 		local rewardBox = section(rewardTab, "Free stuff", "gift")
 		toggle(rewardBox, "Auto Daily", "autoDaily", "Claims the daily gift when the game will give it.")
 		toggle(rewardBox, "Auto Quests", "autoQuests", "Claims a quest as soon as the bar is full.")
-		info(rewardBox, "Also claimed for you", "The free chest, any index reward you have unlocked, and offline cash. Robux buttons are never pressed.")
+		info(rewardBox, "Comes with Auto Daily", "The free chest, any index reward you have unlocked, and offline cash. Robux buttons are never pressed.")
 		pcall(function()
 			rewardBox:Input({
 				Title = "Redeem A Code",
