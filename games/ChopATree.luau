@@ -52,6 +52,8 @@ local STATE = {
 	autoTrails = false,
 	autoMounts = false,
 	autoPops = false,
+	autoIndex = false,
+	bestSkin = false,
 	mutatedFirst = false,
 	autoGifts = false,
 	fullAuto = false,
@@ -92,14 +94,14 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.12.0",
+	version = "1.13.0",
 }
 genv.ZinoosEggState = STATE
 
 -- Full Auto Farm runs all of these, whatever their own switches say. Anything
 -- that spends or sells something rare is left out on purpose.
 local FULL_AUTO = {}
-for _, key in ipairs({ "autoChop", "autoTrain", "autoFeed", "autoTake", "autoUpgrade", "autoHatch", "autoEquip", "autoDaily", "autoQuests", "autoAxes", "autoTrails", "autoMounts", "autoPops", "mutatedFirst", "autoSpin", "autoGifts", "autoTitan", "autoGiantTree", "autoHoliday", "autoGoblin", "autoGarden", "antiAfk" }) do
+for _, key in ipairs({ "autoChop", "autoTrain", "autoFeed", "autoTake", "autoUpgrade", "autoHatch", "autoEquip", "autoDaily", "autoIndex", "autoQuests", "autoAxes", "autoTrails", "autoMounts", "autoPops", "mutatedFirst", "autoSpin", "autoGifts", "autoTitan", "autoGiantTree", "autoHoliday", "autoGoblin", "autoGarden", "antiAfk" }) do
 	FULL_AUTO[key] = true
 end
 local function on(key)
@@ -113,6 +115,8 @@ local FLAG_KEYS = {
 	AutoHatch = "autoHatch",
 	AutoEquip = "autoEquip",
 	AutoDaily = "autoDaily",
+	AutoIndex = "autoIndex",
+	BestSkin = "bestSkin",
 	AutoQuests = "autoQuests",
 	AutoTrain = "autoTrain",
 	AutoFeed = "autoFeed",
@@ -175,6 +179,10 @@ local function readConfig()
 			if type(saved[key]) == "boolean" then
 				STATE[field] = saved[key]
 			end
+		end
+		-- Index rewards used to be part of Auto Daily.
+		if saved.AutoIndex == nil then
+			STATE.autoIndex = STATE.autoDaily
 		end
 		-- Full Auto used to run everything whatever the other switches said.
 		-- Now it turns them on, so an older file gets them on once. Auto Feed
@@ -2326,7 +2334,88 @@ local function notify(title, message)
 end
 STATE.say = notify
 
+-- The index pays out per finished page (every pet of a rarity or zone), not per
+-- pet. A page gives cash and most give a base skin with faster hatching.
+function PICKS.indexPages()
+	local pages = {}
+	for _, tier in ipairs(GameConfig.Tiers or {}) do
+		table.insert(pages, { key = tier, name = tier, skin = tier, pets = GameConfig.PetPools[tier] or {} })
+	end
+	pcall(function()
+		local registry = require(ReplicatedStorage.EggGame.PetRegistry)
+		for _, zone in pairs(registry.zones()) do
+			table.insert(pages, { key = registry.indexKey(zone), name = Trees.Zones[zone] and Trees.Zones[zone].Name or "Zone " .. tostring(zone), pets = registry.zonePets(zone) })
+		end
+		local titans = {}
+		for _, titan in pairs(registry.Titans or {}) do
+			table.insert(titans, titan.Species)
+		end
+		table.insert(pages, { key = "Titans", name = "Titans", skin = "Titan", pets = titans })
+	end)
+	elevate()
+	local function set(name)
+		local list = {}
+		for _, id in ipairs(jsonList(name)) do
+			list[tostring(id)] = true
+		end
+		return list
+	end
+	local found, claimed, skins = set("IndexFound"), set("IndexClaimed"), set("BaseSkinsUnlocked")
+	local bonus = GameConfig.BaseSkins and GameConfig.BaseSkins.HatchBonus or {}
+	for _, page in ipairs(pages) do
+		page.have, page.missing = 0, {}
+		for _, pet in ipairs(page.pets) do
+			if found[pet] then
+				page.have += 1
+			else
+				table.insert(page.missing, pet)
+			end
+		end
+		page.full = #page.pets > 0 and #page.missing == 0
+		page.bonus = page.skin and tonumber(bonus[page.skin]) or 0
+		page.owned = page.bonus > 0 and skins[page.skin] == true
+		page.done = page.key == "Titans" and (claimed.Titans == true or page.owned) or claimed[page.key] == true and (page.owned or page.bonus == 0)
+	end
+	return pages, bonus, skins
+end
 local indexAt = {}
+local function stepIndex()
+	if LocalPlayer:GetAttribute("TutorialStep") ~= nil then
+		return
+	end
+	for _, page in ipairs((PICKS.indexPages())) do
+		if page.full and not page.done and os.clock() - (indexAt[page.key] or -300) > 300 then
+			indexAt[page.key] = os.clock()
+			fire("ClaimIndex", page.key)
+			task.wait(1.5)
+			for _, id in ipairs(jsonList("IndexClaimed")) do
+				if id == page.key then
+					notify("Index reward claimed", page.name .. " page finished" .. (page.bonus > 0 and string.format(", base skin with +%d%% hatch speed", math.floor(page.bonus * 100 + 0.5)) or ""))
+				end
+			end
+			return
+		end
+	end
+end
+local skinAt = -60
+local function stepSkin()
+	if os.clock() - skinAt < 60 or LocalPlayer:GetAttribute("TutorialStep") ~= nil then
+		return
+	end
+	skinAt = os.clock()
+	local _, bonus, skins = PICKS.indexPages()
+	local worn = tostring(LocalPlayer:GetAttribute("BaseSkin") or "")
+	local best, top = nil, tonumber(bonus[worn]) or 0
+	for key in pairs(skins) do
+		if (tonumber(bonus[key]) or 0) > top then
+			best, top = key, tonumber(bonus[key])
+		end
+	end
+	if best then
+		fire("BaseSkin", "Wear", best)
+		noteActivity("Put on the " .. best .. " base skin")
+	end
+end
 local lastGift = -1800
 local lastOffline = -900
 local function stepRewards()
@@ -2334,19 +2423,6 @@ local function stepRewards()
 		lastGift = os.clock()
 		fire("FreeGift", "claim")
 		noteActivity("Claiming the free gift")
-	end
-	local claimed = {}
-	for _, id in ipairs(jsonList("IndexClaimed")) do
-		claimed[tostring(id)] = true
-	end
-	for _, id in ipairs(LocalPlayer:GetAttribute("TutorialStep") == nil and jsonList("IndexFound") or {}) do
-		local key = tostring(id)
-		if key ~= "" and not claimed[key] and os.clock() - (indexAt[key] or -900) > 900 then
-			indexAt[key] = os.clock()
-			fire("ClaimIndex", key)
-			noteActivity("Claiming " .. key .. " from the index")
-			return
-		end
 	end
 	if os.clock() - lastOffline > 900 then
 		lastOffline = os.clock()
@@ -3154,6 +3230,23 @@ do
 			end
 			STATE.gardenText = string.format("%s\nRolls every %g min  ·  Luck x%g", what, math.floor(every / 6 + 0.5) / 10, times)
 		end
+		-- Started pages that are not finished, closest first.
+		local open, finished = {}, 0
+		for _, page in ipairs((PICKS.indexPages())) do
+			if page.full then
+				finished += 1
+			elseif page.have > 0 then
+				table.insert(open, page)
+			end
+		end
+		table.sort(open, function(a, b)
+			return #a.missing < #b.missing
+		end)
+		local indexLines = { string.format("Pages finished: %d", finished) }
+		for at = 1, math.min(3, #open) do
+			table.insert(indexLines, string.format("%s %d/%d, still needs %s", open[at].name, open[at].have, #open[at].pets, table.concat(open[at].missing, ", ")))
+		end
+		STATE.indexText = table.concat(indexLines, "\n")
 		local index = NAV.chosenZone() or bestZoneIndex()
 		local need = tonumber(Trees.recommendedForce(index)) or 0
 		STATE.zoneText = string.format("%d. %s  ·  %s\nMade for %s strength, you have %s", index, tostring(Trees.Zones[index].Name), tostring(Trees.Zones[index].Fruit), short(need), short(force()))
@@ -3792,6 +3885,8 @@ task.spawn(function()
 			{ "autoDaily", stepDaily },
 			{ "autoQuests", stepQuests },
 			{ "autoDaily", stepRewards },
+			{ "autoIndex", stepIndex },
+			{ "bestSkin", stepSkin },
 			{ "autoDaily", stepMoonEgg },
 			{ "autoGifts", stepGifts },
 		}) do
@@ -3849,7 +3944,7 @@ local KEY_OPTIONS = { "RightControl", "RightShift", "LeftControl", "LeftAlt", "H
 local HIDE_KEYS = { "End", "Home", "Insert", "Delete", "PageDown", "F8", "F9" }
 local SIZE_OPTIONS = { "Compact", "Normal", "Large" }
 local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
-local RECOMMENDED = { autoSpin = true, autoGifts = true, autoTitan = true, autoGiantTree = true, autoHoliday = true, autoGoblin = true, autoAxes = true, autoTrails = true, autoMounts = true, autoPops = true, mutatedFirst = true, autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoQuests = true, antiAfk = true, notifications = true }
+local RECOMMENDED = { autoSpin = true, autoGifts = true, autoTitan = true, autoGiantTree = true, autoHoliday = true, autoGoblin = true, autoAxes = true, autoTrails = true, autoMounts = true, autoPops = true, mutatedFirst = true, autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoIndex = true, autoQuests = true, antiAfk = true, notifications = true }
 
 local function installHub()
 	local WindUI = loadWindUI()
@@ -4402,11 +4497,15 @@ local function installHub()
 		pick(boostBox, "Mounts To Buy", "Skips mounts below this rarity, so you can save up.", PICKS.MOUNTS, "mountTier")
 	end
 
+	local indexInfo
 	do
 		local rewardBox = section(rewardTab, "Free stuff", "gift")
 		toggle(rewardBox, "Auto Daily", "autoDaily", "Claims the daily gift when the game will give it.")
+		toggle(rewardBox, "Auto Claim Index", "autoIndex", "Claims the cash and base skin the moment you have found every pet on an index page.")
+		toggle(rewardBox, "Wear Best Base Skin", "bestSkin", "Puts on the base skin with the fastest hatching you own. This changes how your base looks.")
+		indexInfo = info(rewardBox, "Your index", "Looking at your index.")
 		toggle(rewardBox, "Auto Quests", "autoQuests", "Claims a quest as soon as the bar is full.")
-		info(rewardBox, "Comes with Auto Daily", "The free chest, the free Moon Egg, any index reward you have unlocked, and offline cash. Robux buttons are never pressed.")
+		info(rewardBox, "Comes with Auto Daily", "The free chest, the free Moon Egg and offline cash. Robux buttons are never pressed.")
 		button(rewardBox, "Redeem All Codes", "Tries every known code. Most give 2x strength and cash for 10 minutes, so use it while you farm.", "ticket", function()
 			task.spawn(function()
 				notify("Codes", STATE.redeemAll())
@@ -4598,6 +4697,7 @@ local function installHub()
 				setInfo(activityInfo, #STATE.activity > 0 and table.concat(STATE.activity, "\n") or "Waiting for the next thing the hub does.")
 				setInfo(chopInfo, (board.detail or "Waiting") .. (STATE.zoneText and "\n" .. STATE.zoneText or ""))
 				setInfo(eggInfo, STATE.eggText or "Looking at your incubators.")
+				setInfo(indexInfo, STATE.indexText or "Looking at your index.")
 				setInfo(gardenInfo, STATE.gardenText or "Looking at your garden.")
 				setInfo(upInfo, string.format("Training Lv %s is next at %s.\nYou have %s and %s time points.", board.training or "1", board.trainPrice or "$0", board.cash or "$0", board.points or "0"))
 			end)
