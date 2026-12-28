@@ -66,6 +66,7 @@ local STATE = {
 	gardenGoal = "Gold or better",
 	sellTier = "Common",
 	travelMode = "Walk",
+	shopFirst = "Candy Cane Axe",
 	chopZone = "Best for my strength",
 	feedEgg = "Best egg",
 	treeKind = "Every tree",
@@ -91,7 +92,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.10.1",
+	version = "1.11.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -149,6 +150,7 @@ local TEXT_KEYS = {
 	GardenGoal = "gardenGoal",
 	SellTier = "sellTier",
 	TravelMode = "travelMode",
+	ShopFirst = "shopFirst",
 	ChopZone = "chopZone",
 	FeedEgg = "feedEgg",
 	TreeKind = "treeKind",
@@ -1828,7 +1830,16 @@ local function eggDone(item)
 	if not need then
 		return true
 	end
-	return need > math.max(pace * EGG_PATIENCE, lastFruitXP * 8, 1)
+	-- Right after a restart nothing has been fed yet, so go by what the fruit
+	-- in your zone is worth. Otherwise good eggs come out too early.
+	local fruitXP = lastFruitXP
+	if on("autoChop") or on("autoFeed") then
+		local zone = Trees.Zones[NAV.chosenZone() or bestZoneIndex()]
+		local ok, fruit = pcall(GameConfig.fruit, zone and zone.Fruit)
+		elevate()
+		fruitXP = math.max(fruitXP, ok and type(fruit) == "table" and tonumber(fruit.XP) or 0)
+	end
+	return need > math.max(pace * EGG_PATIENCE, fruitXP * 8, 1)
 end
 
 -- The tutorial locks the eggs on every step but its own "Take" one.
@@ -2870,7 +2881,11 @@ do
 		if type(state) ~= "table" or state.Active ~= true or type(state.Owned) ~= "table" then
 			return false
 		end
+		local order = {}
 		for _, item in ipairs(EXTRA.SHOP) do
+			table.insert(order, item.Name == STATE.shopFirst and 1 or #order + 1, item)
+		end
+		for _, item in ipairs(order) do
 			local key = item.Kind .. ":" .. item.Key
 			if prices[key] and not state.Owned[key] then
 				if chocolate < prices[key] then
@@ -4316,7 +4331,12 @@ local function installHub()
 		toggle(xmasBox, "Christmas Trees And Gifts", "autoHoliday", "Chops the Christmas trees, picks up lost gifts and puts them in your pen.")
 		toggle(xmasBox, "Open Holiday Gifts", "autoGifts", "Opens the gifts in your pen when their timer runs out. Never pays to skip it.")
 		toggle(xmasBox, "Goblin", "autoGoblin", "Gives the goblin a key when you have one and collects 12 hours later. Never pays to skip it.")
-		toggle(xmasBox, "Christmas Shop", "autoChristmasShop", "Spends chocolate on the Candy Cane Axe, then the reindeer, then the base skin. Never Robux.")
+		toggle(xmasBox, "Christmas Shop", "autoChristmasShop", "Spends chocolate on the axe, the reindeer and the base skin. Never Robux.")
+		choice(xmasBox, "Buy This First", "The axe costs 100 chocolate and gives 2.1x strength. The reindeer costs 250 and gives 4x, more than any mount you can buy with cash.", { "Candy Cane Axe", "Christmas Reindeer" }, function()
+			return STATE.shopFirst
+		end, function(option)
+			STATE.shopFirst = option
+		end)
 	end
 
 	local upInfo
