@@ -91,7 +91,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.10.0",
+	version = "1.10.1",
 }
 genv.ZinoosEggState = STATE
 
@@ -1967,6 +1967,13 @@ end
 -- them multiplies strength. Nothing here can spend Robux.
 local SharedConfig = require(ReplicatedStorage.Shared.Config)
 local Mounts = require(ReplicatedStorage.EggGame.Mounts)
+local QuestBook = { ById = {} }
+do
+	local ok, book = pcall(require, ReplicatedStorage.EggGame:FindFirstChild("Quests"))
+	if ok and type(book) == "table" and type(book.ById) == "table" then
+		QuestBook = book
+	end
+end
 elevate()
 
 local function shopReady(key)
@@ -2000,6 +2007,41 @@ local function nextTrail()
 		end
 	end
 	return pick
+end
+
+-- A better trail skips the cheaper ones, but a quest can still ask for one.
+-- Only three quests are open at a time, so a skipped trail blocks the rest.
+function PICKS.questTrail()
+	local owned = jsonList("Trails")
+	for _, quest in ipairs(on("autoQuests") and jsonList("Quests") or {}) do
+		local key = type(quest) == "table" and quest.done ~= true and string.match(tostring(quest.id), "^Trail(%a+)$")
+		if key and not table.find(owned, key) then
+			for _, trail in ipairs(SharedConfig.Trails) do
+				-- Small change only, so it never eats what you save for the next one.
+				if trail.Key == key and (tonumber(trail.Price) or math.huge) <= cash() * 0.2 then
+					return trail
+				end
+			end
+		end
+	end
+	return nil
+end
+
+-- True when feeding this fruit finishes one of your quests.
+function PICKS.questFruit(mutation, giant)
+	local parts = string.split(tostring(mutation or ""), "+")
+	for _, quest in ipairs(on("autoQuests") and jsonList("Quests") or {}) do
+		local entry = type(quest) == "table" and quest.done ~= true and QuestBook.ById[quest.id]
+		if entry and entry.Kind == "FedGiant" and (tonumber(giant) or 0) >= (tonumber(entry.MinGiant) or math.huge) then
+			return true
+		end
+		for _, wanted in ipairs(entry and entry.Kind == "FedMutation" and entry.Mutations or {}) do
+			if table.find(parts, wanted) then
+				return true
+			end
+		end
+	end
+	return false
 end
 
 PICKS.MOUNTS, PICKS.mountRank = { "Any" }, {}
@@ -2052,6 +2094,9 @@ local function stepShops()
 	end
 	if on("autoTrails") and shopReady("trail") then
 		local trail = nextTrail()
+		local forQuest = trail == nil
+		trail = trail or PICKS.questTrail()
+		local look = LocalPlayer:GetAttribute("TrailLook")
 		local shop = Workspace:FindFirstChild("TrailShop")
 		local pad = shop and shop:GetAttribute("Pad")
 		if trail and typeof(pad) == "Vector3" then
@@ -2059,7 +2104,11 @@ local function stepShops()
 				fire("Trail", "buy", trail.Key)
 				pause(1, 1.5)
 				if table.find(jsonList("Trails"), trail.Key) then
-					STATE.say("Bought a trail", trail.Key .. ", " .. GameConfig.trailForce(trail.Key) .. "x training")
+					STATE.say("Bought a trail", forQuest and trail.Key .. ", for your quest" or trail.Key .. ", " .. GameConfig.trailForce(trail.Key) .. "x training")
+					if forQuest and type(look) == "string" and look ~= "" and LocalPlayer:GetAttribute("TrailLook") ~= look then
+						-- Put the one you were wearing back on.
+						fire("Trail", "wear", look)
+					end
 				end
 			end
 			return true
@@ -3075,7 +3124,9 @@ do
 		if (shown[1] or "") ~= "" then
 			local ok, worth = pcall(GameConfig.fruitXPMultiplier, shown[2])
 			elevate()
-			if not ok or (tonumber(worth) or 1) < (gardenGoal[STATE.gardenGoal] or 2) then
+			local goal = gardenGoal[STATE.gardenGoal] or 2
+			-- A fruit that finishes a quest comes out early, unless you take it out yourself.
+			if not ok or (tonumber(worth) or 1) < goal and (goal == math.huge or not PICKS.questFruit(shown[2], shown[3])) then
 				return false
 			end
 			STATE.detail = "Taking the " .. tostring(shown[2]) .. " fruit out of the garden"
