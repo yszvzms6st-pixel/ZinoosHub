@@ -68,6 +68,18 @@ local STATE = {
 	travelMode = "Walk",
 	chopZone = "Best for my strength",
 	feedEgg = "Best egg",
+	treeKind = "Every tree",
+	treeGiant = "Any size",
+	primalTrees = false,
+	keepFruit = "Feed everything",
+	keepGiant = "Do not keep",
+	takePlain = "When growing gets slow",
+	takeMutated = "Same as plain eggs",
+	takeCount = "Any number",
+	mountTier = "Any",
+	statusCard = false,
+	fpsBoost = false,
+	disable3d = false,
 	antiAfk = true,
 	notifications = true,
 	hideOnStart = true,
@@ -79,7 +91,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.8.0",
+	version = "1.9.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -125,6 +137,10 @@ local FLAG_KEYS = {
 	Notifications = "notifications",
 	HideOnStart = "hideOnStart",
 	StreamerMode = "streamerMode",
+	PrimalTrees = "primalTrees",
+	StatusCard = "statusCard",
+	FpsBoost = "fpsBoost",
+	Disable3d = "disable3d",
 }
 local TEXT_KEYS = {
 	HubSize = "hubSize",
@@ -135,6 +151,14 @@ local TEXT_KEYS = {
 	TravelMode = "travelMode",
 	ChopZone = "chopZone",
 	FeedEgg = "feedEgg",
+	TreeKind = "treeKind",
+	TreeGiant = "treeGiant",
+	KeepFruit = "keepFruit",
+	KeepGiant = "keepGiant",
+	TakePlain = "takePlain",
+	TakeMutated = "takeMutated",
+	TakeCount = "takeCount",
+	MountTier = "mountTier",
 }
 
 local function readConfig()
@@ -889,7 +913,7 @@ function NAV.overGround(from, goal)
 		end
 		return top
 	end
-	local looked, found, rested = 0, false, os.clock()
+	local looked, found, rested, budget = 0, false, os.clock(), 0.006
 	while #heap > 0 and looked < 15000 do
 		local entry = pop()
 		local cx, cz, key = entry[2], entry[3], entry[4]
@@ -900,9 +924,10 @@ function NAV.overGround(from, goal)
 		if not done[key] then
 			done[key] = true
 			looked += 1
-			if os.clock() - rested > 0.006 then
-				-- Spread over a few frames, so the game does not hitch.
-				task.wait()
+			if os.clock() - rested > budget then
+				-- Spread over a few frames, so the game does not hitch. A slow
+				-- phone gets a bigger share, or it would stand still for ages.
+				budget = math.clamp(task.wait() * 0.3, 0.006, 0.04)
 				rested = os.clock()
 			end
 			for dx = -1, 1 do
@@ -1188,6 +1213,108 @@ local function mutationWorth(tree)
 	return (tonumber(worth) or 1) * (1 + giant / 100)
 end
 
+-- Your picks: which trees to chop, which fruit to keep, when an egg comes out.
+local PICKS = { worth = {}, KINDS = { "Every tree", "Mutated or giant" }, KEEP = { "Feed everything", "Mutated or giant" } }
+PICKS.GIANTS = { "Any size", "Every giant", "150% or bigger", "200% or bigger", "300% or bigger", "500% or bigger", "800% or bigger" }
+PICKS.KEEP_GIANTS = { "Do not keep", "Every giant", "150% or bigger", "200% or bigger", "300% or bigger", "500% or bigger", "800% or bigger" }
+PICKS.COUNTS = { "Any number", "1 or more", "2 or more", "3 or more", "4 or more", "5 or more", "6 or more", "8 or more", "10 or more", "12 or more", "15 or more" }
+PICKS.EGGS = { "When growing gets slow" }
+PICKS.eggLevel = {}
+do
+	local list = {}
+	for _, mutation in ipairs(GameConfig.Mutations or {}) do
+		local worth = tonumber(mutation.XPMultiplier) or 1
+		if worth > 1 then
+			table.insert(list, { name = mutation.Name .. " or better", worth = worth })
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.worth < b.worth
+	end)
+	for _, entry in ipairs(list) do
+		PICKS.worth[entry.name] = entry.worth
+		table.insert(PICKS.KINDS, entry.name)
+		table.insert(PICKS.KEEP, entry.name)
+	end
+	for index, egg in ipairs(GameConfig.Eggs or {}) do
+		if index > 1 then
+			local name = tostring(egg.Name) .. " or better"
+			PICKS.eggLevel[name] = index
+			table.insert(PICKS.EGGS, name)
+		end
+	end
+	table.insert(PICKS.EGGS, "Never, I take it out")
+	PICKS.MUTATED_EGGS = table.clone(PICKS.EGGS)
+	table.insert(PICKS.MUTATED_EGGS, 1, "Same as plain eggs")
+end
+
+function PICKS.parts(mutation)
+	local ok, parts = pcall(GameConfig.mutationParts, mutation)
+	elevate()
+	local list = {}
+	for _, part in pairs(ok and type(parts) == "table" and parts or {}) do
+		if part ~= "Normal" and part ~= "" then
+			table.insert(list, part)
+		end
+	end
+	return list
+end
+
+-- Does this mutation and size match a pick like "Gold or better"?
+function PICKS.kindFits(pick, mutation, giant)
+	if pick == "Mutated or giant" then
+		return (mutation or "Normal") ~= "Normal" or (tonumber(giant) or 0) > 0
+	end
+	local need = PICKS.worth[pick]
+	if not need then
+		return false
+	end
+	local ok, worth = pcall(GameConfig.fruitXPMultiplier, mutation)
+	elevate()
+	return ok and (tonumber(worth) or 1) >= need
+end
+function PICKS.giantFits(pick, giant)
+	giant = tonumber(giant) or 0
+	return giant > 0 and giant >= (tonumber(string.match(tostring(pick), "^(%d+)%%")) or 1)
+end
+
+function PICKS.anyTree()
+	return STATE.treeKind == "Every tree" and STATE.treeGiant == "Any size"
+end
+function PICKS.tree(tree)
+	local mutation, giant = tree:GetAttribute("Mutation"), tree:GetAttribute("Giant")
+	return (STATE.treeKind == "Every tree" or PICKS.kindFits(STATE.treeKind, mutation, giant))
+		and (STATE.treeGiant == "Any size" or PICKS.giantFits(STATE.treeGiant, giant))
+end
+
+function PICKS.keeps(tool)
+	local mutation, giant = tool:GetAttribute("Mutation"), tool:GetAttribute("Giant")
+	return (STATE.keepFruit ~= "Feed everything" and PICKS.kindFits(STATE.keepFruit, mutation, giant))
+		or (STATE.keepGiant ~= "Do not keep" and PICKS.giantFits(STATE.keepGiant, giant))
+end
+
+-- When an egg comes out: nil means the usual rule, false means leave it in.
+function PICKS.egg(level, mutation, giant)
+	local count = #PICKS.parts(mutation) + ((tonumber(giant) or 0) > 0 and 1 or 0)
+	local pick = STATE.takePlain
+	if count > 0 then
+		if count < (tonumber(string.match(tostring(STATE.takeCount), "^(%d+)")) or 0) then
+			return false
+		end
+		if STATE.takeMutated ~= "Same as plain eggs" then
+			pick = STATE.takeMutated
+		end
+	end
+	if pick == "Never, I take it out" then
+		return false
+	end
+	local goal = PICKS.eggLevel[pick]
+	if goal then
+		return level >= goal
+	end
+	return nil
+end
+
 -- Some quests ask for mutated fruit. Any zone will do for those.
 local function wantsMutation()
 	local ok, list = pcall(function()
@@ -1218,11 +1345,26 @@ local function pickTree()
 			end
 		end
 	end
+	if STATE.primalTrees == true and STATE.primalMissing then
+		local missing = STATE.primalMissing()
+		for index = next(missing) and best or 0, chosen or 1, -1 do
+			for _, tree in ipairs(standingTrees(index)) do
+				if isUp(tree) then
+					for _, part in ipairs(PICKS.parts(tree:GetAttribute("Mutation"))) do
+						if missing[part] then
+							return tree
+						end
+					end
+				end
+			end
+		end
+	end
+	local picky = not PICKS.anyTree()
 	if on("mutatedFirst") then
 		for index = best, not chosen and wantsMutation() and 1 or best, -1 do
 			local pick, top
 			for _, tree in ipairs(standingTrees(index)) do
-				if isUp(tree) then
+				if isUp(tree) and (not picky or PICKS.tree(tree)) then
 					local worth = mutationWorth(tree)
 					if worth > 1 and (not top or worth > top) then
 						pick, top = tree, worth
@@ -1237,11 +1379,11 @@ local function pickTree()
 	-- Older zones give a fraction of the XP, so with training on the time is
 	-- better spent getting stronger. A zone that will not load yet does once
 	-- you chop your way closer to it.
-	local lowest = loaded and (chosen or on("autoTrain")) and best or 1
+	local lowest = loaded and (chosen or (on("autoTrain") and not picky)) and best or chosen or 1
 	for index = best, lowest, -1 do
 		local nearest, gap
 		for _, tree in ipairs(standingTrees(index)) do
-			if isUp(tree) then
+			if isUp(tree) and (not picky or PICKS.tree(tree)) then
 				local distance = flat(tree:GetPivot().Position, root.Position)
 				if not gap or distance < gap then
 					nearest, gap = tree, distance
@@ -1288,6 +1430,7 @@ local function stepChop()
 	local axe = equipAxe()
 	pause(0.2, 0.5)
 	STATE.detail = string.format("Chopping %s (%s)", name, def and def.Name or "the forest")
+	STATE.tree = tree
 	local started = os.clock()
 	while running() and wanted() and os.clock() - started < 60 do
 		local root = rootPart()
@@ -1302,6 +1445,7 @@ local function stepChop()
 		end
 		pause(0.36, 0.55)
 	end
+	STATE.tree = nil
 	if not isUp(tree) and os.clock() - started < 60 then
 		table.insert(felled, { at = spot, when = Workspace:GetServerTimeNow() })
 		if #felled > 12 then
@@ -1665,6 +1809,10 @@ local function eggDone(item)
 		return true
 	end
 	local pace = paceOf(item)
+	local picked = PICKS.egg(eggIndex(item), item:GetAttribute("EggMutation"), item:GetAttribute("EggGiant"))
+	if picked ~= nil then
+		return picked
+	end
 	if eggIndex(item) < 2 or not pace then
 		return false
 	end
@@ -1846,7 +1994,19 @@ local function nextTrail()
 	return pick
 end
 
+PICKS.MOUNTS, PICKS.mountRank = { "Any" }, {}
+for _, mount in ipairs(Mounts.List) do
+	if mount.Source == "Shop" and mount.Tier and not PICKS.mountRank[mount.Tier] then
+		PICKS.mountRank[mount.Tier] = #PICKS.MOUNTS
+		if #PICKS.MOUNTS > 1 or mount.Tier ~= "Common" then
+			table.insert(PICKS.MOUNTS, mount.Tier .. " or better")
+		else
+			PICKS.mountRank[mount.Tier] = 0
+		end
+	end
+end
 local function nextMount()
+	local lowest = PICKS.mountRank[string.match(tostring(STATE.mountTier), "^(%a+) or better$") or ""] or 0
 	local shop = Workspace.Lobby:FindFirstChild("MountShop")
 	local have = tonumber(LocalPlayer:GetAttribute("MountBonus")) or 1
 	local owned = "," .. tostring(LocalPlayer:GetAttribute("MountsOwned") or "") .. ","
@@ -1859,7 +2019,7 @@ local function nextMount()
 			end
 		end
 		local price = mount and tonumber(mount.Price)
-		if price and price > 0 and price <= cash() and mount.Bonus > have and not string.find(owned, "," .. key .. ",", 1, true) and (not pick or mount.Bonus > pick.Bonus) then
+		if price and price > 0 and price <= cash() and (PICKS.mountRank[mount.Tier] or 0) >= lowest and mount.Bonus > have and not string.find(owned, "," .. key .. ",", 1, true) and (not pick or mount.Bonus > pick.Bonus) then
 			pick = mount
 		end
 	end
@@ -2743,7 +2903,24 @@ do
 	end
 	-- Fruit to feed: anything not being kept for the Primal Egg.
 	function EXTRA.spareFruit()
-		local tools = bagTools("Fruit")
+		local tools, saved = {}, {}
+		for _, tool in ipairs(bagTools("Fruit")) do
+			table.insert(PICKS.keeps(tool) and saved or tools, tool)
+		end
+		STATE.keptFruit = #saved
+		-- A full bag cannot take the next fruit: feed the weakest one you keep.
+		if #tools == 0 and #saved > 0 then
+			local ok, max = pcall(GameConfig.inventoryMax, LocalPlayer, "Fruits")
+			elevate()
+			max = ok and tonumber(max) or type(GameConfig.InventoryMax) == "table" and tonumber(GameConfig.InventoryMax.Fruits) or 200
+			if #saved >= max - 2 then
+				table.sort(saved, function(a, b)
+					return (tonumber(a:GetAttribute("XP")) or 0) < (tonumber(b:GetAttribute("XP")) or 0)
+				end)
+				return saved[1]
+			end
+			return nil
+		end
 		if not (on("autoPrimal") and Registry and Registry.PrimalEgg) then
 			return tools[1]
 		end
@@ -2758,6 +2935,17 @@ do
 			end
 		end
 		return nil
+	end
+	-- The mutations the Primal Egg still needs and no fruit in your bag has.
+	function STATE.primalMissing()
+		local missing = {}
+		local filled = EXTRA.primalFruit()
+		for _, slot in ipairs(Registry and Registry.PrimalEgg and Registry.PrimalEgg.Mutations or {}) do
+			if not filled[slot] then
+				missing[slot] = true
+			end
+		end
+		return missing
 	end
 	function EXTRA.stepPrimal()
 		local pad = lobbyPad("PrimalAltar")
@@ -2820,6 +3008,7 @@ do
 		end
 		return #parts > 0 and " (" .. table.concat(parts, ", ") .. ")" or ""
 	end
+	EXTRA.short, EXTRA.pretty = short, pretty
 	function EXTRA.describe()
 		local lines = {}
 		local list = incubators()
@@ -2828,7 +3017,16 @@ do
 			local ok, egg = pcall(GameConfig.egg, item:GetAttribute("EggTier"))
 			elevate()
 			local xp, goal = tonumber(item:GetAttribute("EggXP")) or 0, ok and type(egg) == "table" and tonumber(egg.XP)
+			if item == target then
+				STATE.cardText = string.format("%s %s%s", ok and type(egg) == "table" and tostring(egg.Name) or "Egg", goal and math.floor(xp / goal * 100) .. "%" or "max", "  ·  fed " .. (STATE.fed or 0))
+			end
 			table.insert(lines, string.format("%s: %s%s\n%s%s", (string.gsub(item.Name, "Incubator", "Incubator ")), ok and type(egg) == "table" and tostring(egg.Name) or "Egg", pretty(item:GetAttribute("EggMutation"), item:GetAttribute("EggGiant")), goal and string.format("%s / %s XP to the next egg", short(xp), short(goal)) or "Highest egg there is", item == target and "  ·  gets the next fruit" or ""))
+			if on("autoTake") and PICKS.egg(eggIndex(item), item:GetAttribute("EggMutation"), item:GetAttribute("EggGiant")) == false then
+				lines[#lines] ..= "  ·  stays in for now"
+			end
+		end
+		if (STATE.keptFruit or 0) > 0 then
+			table.insert(lines, string.format("Fruit kept in your bag: %d", STATE.keptFruit))
 		end
 		if #lines > 0 then
 			STATE.eggText = table.concat(lines, "\n")
@@ -2969,6 +3167,426 @@ end
 
 STATE.spareFruit = EXTRA.spareFruit
 
+-- AFK Black Screen + Potato Mode (shared Zinoos version).
+-- Black screen: stops drawing the world (GPU rests, PC runs cool) and covers
+-- the game with black and a live summary. It sits just under the hub menu, so
+-- the menu still opens on top. Potato: lowest graphics, plain materials, no
+-- decals, flat water, no shadows, fog, glow, particles or lights; all of it is
+-- remembered and put back when turned off.
+-- Its own function: these locals were pushing the script over the 200-local
+-- limit, so some executors refused to run it at all.
+function EXTRA.setupPerformance()
+	local perfRun = game:GetService("RunService")
+	local perfLighting = game:GetService("Lighting")
+	local perfWorkspace = game:GetService("Workspace")
+	local perfPlayers = game:GetService("Players")
+	local perfCore = game:GetService("CoreGui")
+	local perfStarted = os.clock()
+	local afkScreen = nil
+
+	local function perfShort(value)
+		if type(value) ~= "number" then
+			return tostring(value)
+		end
+		local suffixes = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td" }
+		local index = 1
+		local number = math.abs(value)
+		while number >= 1000 and index < #suffixes do
+			number /= 1000
+			index += 1
+		end
+		if index == #suffixes and number >= 1000 then
+			return string.format("%.2e", value)
+		end
+		local text = number >= 100 and string.format("%.0f", number) or string.format("%.2f", number):gsub("%.?0+$", "")
+		return (value < 0 and "-" or "") .. text .. suffixes[index]
+	end
+
+	local function perfLines()
+		local status = tostring(STATE.status or "Running")
+		if STATE.detail and tostring(STATE.detail) ~= "" then
+			status ..= "  ·  " .. tostring(STATE.detail)
+		end
+		local stats = {}
+		local board = perfPlayers.LocalPlayer and perfPlayers.LocalPlayer:FindFirstChild("leaderstats")
+		if board then
+			for _, value in ipairs(board:GetChildren()) do
+				if value:IsA("ValueBase") and #stats < 3 then
+					local ok, raw = pcall(function()
+						return value.Value
+					end)
+					if ok then
+						table.insert(stats, value.Name .. " " .. perfShort(tonumber(raw) or raw))
+					end
+				end
+			end
+		end
+		local seconds = math.floor(os.clock() - perfStarted)
+		local uptime = string.format("Running %d:%02d:%02d", seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+		return { status, table.concat(stats, "   ·   "), uptime }
+	end
+
+	local function perfParent()
+		local ok, hidden = pcall(function()
+			return typeof(gethui) == "function" and gethui() or nil
+		end)
+		return ok and hidden or perfCore
+	end
+
+	-- Just under the hub's menu (WindUI), wherever it lives.
+	local function perfOrder(parent)
+		local wind = parent:FindFirstChild("WindUI") or perfCore:FindFirstChild("WindUI", true)
+		if wind and wind:IsA("ScreenGui") then
+			return wind.DisplayOrder - 1
+		end
+		return 0
+	end
+
+	local function destroyScreen()
+		if afkScreen then
+			local gui = afkScreen
+			afkScreen = nil
+			pcall(function()
+				gui:Destroy()
+			end)
+		end
+	end
+
+	local function buildScreen()
+		local parent = perfParent()
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ZinoosAfkScreen"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		gui.DisplayOrder = perfOrder(parent)
+		local back = Instance.new("Frame")
+		back.Size = UDim2.fromScale(1, 1)
+		back.BackgroundColor3 = Color3.new(0, 0, 0)
+		back.BorderSizePixel = 0
+		back.Active = true
+		back.Parent = gui
+		local function label(y, size, color, bold)
+			local text = Instance.new("TextLabel")
+			text.BackgroundTransparency = 1
+			text.AnchorPoint = Vector2.new(0.5, 0.5)
+			text.Position = UDim2.fromScale(0.5, y)
+			text.Size = UDim2.new(0.9, 0, 0, size + 8)
+			text.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+			text.TextSize = size
+			text.TextColor3 = color
+			text.TextWrapped = true
+			text.Text = ""
+			text.Parent = back
+			return text
+		end
+		label(0.38, 30, Color3.fromRGB(162, 75, 255), true).Text = "ZINOOS HUB"
+		label(0.43, 13, Color3.fromRGB(150, 150, 160), true).Text = "AFK MODE  ·  THE HUB IS STILL RUNNING"
+		local rows = {
+			label(0.50, 18, Color3.fromRGB(235, 235, 245)),
+			label(0.55, 17, Color3.fromRGB(195, 195, 210)),
+			label(0.60, 15, Color3.fromRGB(150, 150, 165)),
+		}
+		label(0.68, 13, Color3.fromRGB(115, 115, 130)).Text = "Open the hub to turn off AFK Black Screen."
+		gui.Parent = parent
+		afkScreen = gui
+		task.spawn(function()
+			while afkScreen == gui and gui.Parent and running() do
+				local ok, lines = pcall(perfLines)
+				if ok then
+					for index, row in ipairs(rows) do
+						row.Text = lines[index] or ""
+					end
+				end
+				-- The menu may be built after the black screen: stay under it.
+				pcall(function()
+					local order = perfOrder(gui.Parent)
+					if gui.DisplayOrder ~= order then
+						gui.DisplayOrder = order
+					end
+				end)
+				task.wait(1)
+			end
+		end)
+	end
+
+	function STATE.apply3d()
+		local on = STATE.disable3d == true and running()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(not on)
+		end)
+		if on and not (afkScreen and afkScreen.Parent) then
+			pcall(buildScreen)
+		elseif not on then
+			destroyScreen()
+		end
+	end
+
+	local POTATO_EFFECTS = {
+		ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true, Sparkles = true,
+		PointLight = true, SpotLight = true, SurfaceLight = true,
+		BloomEffect = true, BlurEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true, ColorCorrectionEffect = true,
+	}
+	local potato = nil
+
+	local function potatoOne(profile, instance)
+		if potato ~= profile then
+			return
+		end
+		local class = instance.ClassName
+		if POTATO_EFFECTS[class] then
+			local ok, enabled = pcall(function()
+				return instance.Enabled
+			end)
+			if ok and enabled then
+				profile.enabled[instance] = true
+				pcall(function()
+					instance.Enabled = false
+				end)
+			end
+		elseif instance:IsA("BasePart") then
+			if profile.parts[instance] == nil then
+				local ok, saved = pcall(function()
+					return { instance.Material, instance.Reflectance, instance.CastShadow }
+				end)
+				if ok then
+					profile.parts[instance] = saved
+					pcall(function()
+						instance.Material = Enum.Material.SmoothPlastic
+						instance.Reflectance = 0
+						instance.CastShadow = false
+					end)
+				end
+			end
+		elseif class == "Decal" or class == "Texture" then
+			if profile.decals[instance] == nil then
+				profile.decals[instance] = instance.Transparency
+				pcall(function()
+					instance.Transparency = 1
+				end)
+			end
+		elseif class == "Atmosphere" then
+			if profile.atmosphere[instance] == nil then
+				profile.atmosphere[instance] = { instance.Density, instance.Haze, instance.Glare }
+				pcall(function()
+					instance.Density = 0
+					instance.Haze = 0
+					instance.Glare = 0
+				end)
+			end
+		end
+	end
+
+	function STATE.applyFpsBoost()
+		if STATE.fpsBoost == true and running() then
+			if potato then
+				return
+			end
+			local weak = { __mode = "k" }
+			local profile = {
+				enabled = setmetatable({}, weak),
+				parts = setmetatable({}, weak),
+				decals = setmetatable({}, weak),
+				atmosphere = setmetatable({}, weak),
+				connections = {},
+			}
+			potato = profile
+			pcall(function()
+				profile.quality = settings().Rendering.QualityLevel
+				settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+			end)
+			pcall(function()
+				profile.shadows = perfLighting.GlobalShadows
+				perfLighting.GlobalShadows = false
+			end)
+			pcall(function()
+				local terrain = perfWorkspace.Terrain
+				profile.water = { terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance }
+				terrain.WaterWaveSize = 0
+				terrain.WaterWaveSpeed = 0
+				terrain.WaterReflectance = 0
+			end)
+			for _, root in ipairs({ perfWorkspace, perfLighting }) do
+				table.insert(profile.connections, root.DescendantAdded:Connect(function(instance)
+					task.defer(potatoOne, profile, instance)
+				end))
+			end
+			task.spawn(function()
+				local stack = { perfWorkspace, perfLighting }
+				local done = 0
+				while #stack > 0 and potato == profile do
+					local current = table.remove(stack)
+					local ok, children = pcall(current.GetChildren, current)
+					if ok then
+						for _, child in ipairs(children) do
+							stack[#stack + 1] = child
+							potatoOne(profile, child)
+							done += 1
+							if done % 400 == 0 then
+								perfRun.Heartbeat:Wait()
+							end
+						end
+					end
+				end
+			end)
+		elseif potato then
+			local profile = potato
+			potato = nil
+			for _, connection in ipairs(profile.connections) do
+				pcall(function()
+					connection:Disconnect()
+				end)
+			end
+			pcall(function()
+				if profile.quality then
+					settings().Rendering.QualityLevel = profile.quality
+				end
+				if profile.shadows ~= nil then
+					perfLighting.GlobalShadows = profile.shadows
+				end
+				if profile.water then
+					local terrain = perfWorkspace.Terrain
+					terrain.WaterWaveSize = profile.water[1]
+					terrain.WaterWaveSpeed = profile.water[2]
+					terrain.WaterReflectance = profile.water[3]
+				end
+			end)
+			task.spawn(function()
+				local done = 0
+				local function step()
+					done += 1
+					if done % 400 == 0 then
+						perfRun.Heartbeat:Wait()
+					end
+				end
+				for instance in pairs(profile.enabled) do
+					pcall(function()
+						instance.Enabled = true
+					end)
+					step()
+				end
+				for part, saved in pairs(profile.parts) do
+					pcall(function()
+						part.Material = saved[1]
+						part.Reflectance = saved[2]
+						part.CastShadow = saved[3]
+					end)
+					step()
+				end
+				for decal, transparency in pairs(profile.decals) do
+					pcall(function()
+						decal.Transparency = transparency
+					end)
+					step()
+				end
+				for atmosphere, saved in pairs(profile.atmosphere) do
+					pcall(function()
+						atmosphere.Density = saved[1]
+						atmosphere.Haze = saved[2]
+						atmosphere.Glare = saved[3]
+					end)
+				end
+			end)
+		end
+	end
+
+	hubCleanup(function()
+		pcall(function()
+			perfRun:Set3dRenderingEnabled(true)
+		end)
+		destroyScreen()
+		STATE.fpsBoost = false
+		STATE.applyFpsBoost()
+	end)
+end
+EXTRA.setupPerformance()
+
+-- A small card at the top of the screen: what the hub does right now, the
+-- health of the tree and how your egg is doing. Drag it where you like.
+function EXTRA.applyCard()
+	if EXTRA.card then
+		pcall(EXTRA.card.Destroy, EXTRA.card)
+		EXTRA.card = nil
+	end
+	if STATE.statusCard ~= true or not running() then
+		return
+	end
+	local ok, parent = pcall(gethui)
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "ZinoosStatusCard"
+	gui.ResetOnSpawn = false
+	local box = Instance.new("Frame")
+	box.AnchorPoint = Vector2.new(0.5, 0)
+	box.Position = EXTRA.cardSpot or UDim2.new(0.5, 0, 0, 46)
+	box.Size = UDim2.fromOffset(250, 54)
+	box.BackgroundColor3 = Color3.fromHex("#0d0b14")
+	box.BackgroundTransparency = 0.12
+	box.BorderSizePixel = 0
+	box.Active = true
+	box.Parent = gui
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 12)
+	corner.Parent = box
+	local edge = Instance.new("UIStroke")
+	edge.Color = Color3.fromHex("#8268FF")
+	edge.Thickness = 1.5
+	edge.Parent = box
+	pcall(function()
+		local drag = Instance.new("UIDragDetector")
+		drag.Parent = box
+		drag.DragEnd:Connect(function()
+			EXTRA.cardSpot = box.Position
+		end)
+	end)
+	local function line(y, size, color, font)
+		local text = Instance.new("TextLabel")
+		text.BackgroundTransparency = 1
+		text.Position = UDim2.fromOffset(12, y)
+		text.Size = UDim2.new(1, -24, 0, 18)
+		text.Font = font
+		text.TextSize = size
+		text.TextColor3 = color
+		text.TextXAlignment = Enum.TextXAlignment.Left
+		text.TextTruncate = Enum.TextTruncate.AtEnd
+		text.Text = ""
+		text.Parent = box
+		return text
+	end
+	local top = line(8, 14, Color3.fromHex("#F5F7FB"), Enum.Font.GothamBold)
+	local under = line(28, 12, Color3.fromHex("#b4a7ff"), Enum.Font.GothamMedium)
+	gui.Parent = ok and parent or game:GetService("CoreGui")
+	EXTRA.card = gui
+	task.spawn(function()
+		while EXTRA.card == gui and running() do
+			pcall(function()
+				gui.Enabled = not (STATE.recording and STATE.recording.hidden)
+				top.Text = tostring(STATE.detail or "Running")
+				local tree = STATE.tree
+				if tree and tree.Parent then
+					local mutation, giant = tree:GetAttribute("Mutation"), tree:GetAttribute("Giant")
+					under.Text = string.format("Tree %s / %s%s", EXTRA.short(math.max(0, tonumber(tree:GetAttribute("Health")) or 0)), EXTRA.short(tonumber(tree:GetAttribute("MaxHealth")) or 0), EXTRA.pretty(mutation, giant))
+				else
+					under.Text = STATE.cardText or string.format("Fruit fed: %d", STATE.fed or 0)
+				end
+			end)
+			task.wait(0.25)
+		end
+	end)
+end
+hubCleanup(function()
+	if EXTRA.card then
+		EXTRA.card:Destroy()
+		EXTRA.card = nil
+	end
+end)
+STATE.applyCard = EXTRA.applyCard
+task.spawn(function()
+	elevate()
+	STATE.apply3d()
+	STATE.applyFpsBoost()
+	EXTRA.applyCard()
+end)
+
 -- The one thing that moves your character. Each job returns true if it did
 -- something, so only one of them ever runs at a time.
 local function stepBody()
@@ -3027,7 +3645,9 @@ local function stepBody()
 		-- Trees only grow back when the forest shuts, once every five minutes.
 		local forest = ReplicatedStorage.EggGame.Trees
 		local left = (tonumber(forest:GetAttribute("CurtainNextClose")) or 0) - Workspace:GetServerTimeNow()
-		if left > 0 and not curtainShut() then
+		if left > 0 and not curtainShut() and not PICKS.anyTree() then
+			STATE.detail = string.format("No tree matches your picks, new ones grow soon (%d:%02d)", math.floor(left / 60), math.floor(left % 60))
+		elseif left > 0 and not curtainShut() then
 			STATE.detail = string.format("All trees here are chopped, new ones grow soon (%d:%02d)", math.floor(left / 60), math.floor(left % 60))
 		else
 			STATE.detail = "New trees are growing"
@@ -3454,6 +4074,11 @@ local function installHub()
 					end
 					STATE[key] = value
 					saveConfig()
+					local apply = key == "disable3d" and STATE.apply3d or key == "fpsBoost" and STATE.applyFpsBoost or key == "statusCard" and STATE.applyCard
+					if apply then
+						apply()
+						elevate()
+					end
 				end,
 			})
 		end)
@@ -3499,6 +4124,13 @@ local function installHub()
 					saveConfig()
 				end,
 			})
+		end)
+	end
+	local function pick(parent, title, desc, options, key)
+		choice(parent, title, desc, options, function()
+			return STATE[key]
+		end, function(option)
+			STATE[key] = option
 		end)
 	end
 	local function confirm(title, content, onYes)
@@ -3563,6 +4195,8 @@ local function installHub()
 		end, function(option)
 			STATE.chopZone = option
 		end)
+		pick(chopBox, "Trees To Chop", "Only chops trees with this mutation or a better one. It also looks in easier zones for them. When none are left it trains.", PICKS.KINDS, "treeKind")
+		pick(chopBox, "Giant Trees", "Only chops giant trees of this size and up. Goes together with Trees To Chop.", PICKS.GIANTS, "treeGiant")
 		toggle(chopBox, "Auto Train", "autoTrain", "Walks to your training log when there are no trees left. This raises your strength for the next zone.")
 		toggle(chopBox, "Mutated Trees First", "mutatedFirst", "Goes for mutated and giant trees in your best zone. Their fruit is worth more. Uses older zones too when a quest asks for mutated fruit.")
 		toggle(chopBox, "Pop Training Bubbles", "autoPops", "Pops the free multiplier bubbles while you train. Never the ones that cost Robux.")
@@ -3578,9 +4212,14 @@ local function installHub()
 		end, function(option)
 			STATE.feedEgg = option
 		end)
+		pick(feedBox, "Fruit To Keep", "Fruit this good stays in your bag and is never fed. When the bag is full it feeds the weakest one.", PICKS.KEEP, "keepFruit")
+		pick(feedBox, "Giant Fruit To Keep", "Giant fruit of this size and up stays in your bag.", PICKS.KEEP_GIANTS, "keepGiant")
 		eggInfo = info(feedBox, "Your eggs", "Looking at your incubators.")
 		local eggBox = section(eggTab, "Pen", "egg")
-		toggle(eggBox, "Take And Place Eggs", "autoTake", "Moves an egg to your pen once its next level is more than 5 minutes away.")
+		toggle(eggBox, "Take And Place Eggs", "autoTake", "Moves a finished egg to your pen. The choices below say when it is finished.")
+		pick(eggBox, "Take Out Plain Eggs", "Slow means its next level is more than 5 minutes away. Or pick the egg you want and it stays in until then.", PICKS.EGGS, "takePlain")
+		pick(eggBox, "Take Out Mutated Eggs", "The same for eggs with a mutation or giant size, so a good one can keep growing.", PICKS.MUTATED_EGGS, "takeMutated")
+		pick(eggBox, "Mutations Needed First", "A mutated egg stays in until it has this many. Giant counts as one.", PICKS.COUNTS, "takeCount")
 		toggle(eggBox, "Auto Hatch", "autoHatch", "Hatches an egg in your pen the moment it is ready.")
 		toggle(eggBox, "Equip Best Pets", "autoEquip", "Puts your highest earning pets out.")
 		info(eggBox, "Hands off the eggs", "Ready eggs hatch on their own. The hub never steals an egg and never buys a Robux axe.")
@@ -3605,6 +4244,7 @@ local function installHub()
 		info(gardenBox, "Chance on each roll, before luck", table.concat(EXTRA.odds, "\n"))
 		local primalBox = section(eggTab, "Primal Egg", "flame")
 		toggle(primalBox, "Make Primal Eggs", "autoPrimal", "Keeps your weakest fruit of each mutation instead of feeding it. With all 17 and 5,000 time points it makes the egg at the altar.")
+		toggle(primalBox, "Chop For The Primal Egg", "primalTrees", "Chops trees with a mutation you still need first. Use it together with Make Primal Eggs.")
 	end
 
 	do
@@ -3632,6 +4272,7 @@ local function installHub()
 		toggle(boostBox, "Buy Axes", "autoAxes", "Buys the next axe with time points. Each one makes you stronger, up to 2.75x.")
 		toggle(boostBox, "Buy Trails", "autoTrails", "Buys the best trail you can afford with cash. Trails speed up training.")
 		toggle(boostBox, "Buy Mounts", "autoMounts", "Buys and rides a better mount when the shop has one you can afford with cash.")
+		pick(boostBox, "Mounts To Buy", "Skips mounts below this rarity, so you can save up.", PICKS.MOUNTS, "mountTier")
 	end
 
 	do
@@ -3664,6 +4305,8 @@ local function installHub()
 	do
 		local clientBox = section(playerTab, "Performance & AFK", "cpu")
 		toggle(clientBox, "Anti AFK", "antiAfk", "Stops Roblox's 20 minute kick while you leave this running.")
+		toggle(clientBox, "Potato Mode", "fpsBoost", "For phones and slow PCs. Lowest graphics for a smoother game. Turn off to get it all back.")
+		toggle(clientBox, "AFK Black Screen", "disable3d", "Black screen with your stats while you AFK, so your device runs cool. The hub still opens on top.")
 		local moveBox = section(playerTab, "Getting around", "footprints")
 		choice(moveBox, "Walk Or Teleport", "Walk goes everywhere on foot. Teleport presses the game's own Base and Farm buttons when that is quicker.", { "Walk", "Teleport" }, function()
 			return STATE.travelMode
@@ -3735,6 +4378,7 @@ local function installHub()
 			STATE.toggleKey = option
 			pcall(Window.SetToggleKey, Window, Enum.KeyCode[option])
 		end)
+		toggle(lookBox, "Status Card", "statusCard", "A small card on your screen with what the hub is doing, the tree's health and your egg. Drag it where you like.")
 		toggle(lookBox, "Start Hidden", "hideOnStart", "Loads with the menu closed. The Zinoos button and the open key still bring it up.")
 		toggle(lookBox, "Streamer Mode", "streamerMode", "Hides your name on this menu. Turn it off and on again after a reload to apply.")
 		choice(lookBox, "Hide Everything Key (PC)", "For recording. Hides the whole hub, the Zinoos button and notifications. Press again to bring it back. Phone: tap the top-right corner 3 times.", HIDE_KEYS, function()
