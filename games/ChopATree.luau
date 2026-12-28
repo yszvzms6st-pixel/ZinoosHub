@@ -92,7 +92,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.11.0",
+	version = "1.12.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -103,7 +103,7 @@ for _, key in ipairs({ "autoChop", "autoTrain", "autoFeed", "autoTake", "autoUpg
 	FULL_AUTO[key] = true
 end
 local function on(key)
-	return STATE[key] == true or (STATE.fullAuto == true and FULL_AUTO[key] == true)
+	return STATE[key] == true
 end
 
 local CONFIG_PATH = "ZinoosHub/ChopATree_" .. tostring(LocalPlayer.UserId) .. ".json"
@@ -176,6 +176,18 @@ local function readConfig()
 				STATE[field] = saved[key]
 			end
 		end
+		-- Full Auto used to run everything whatever the other switches said.
+		-- Now it turns them on, so an older file gets them on once. Auto Feed
+		-- stays off if the player picked their own switches and left it off.
+		if saved.FullAuto == true and saved.FullAutoSplit ~= true then
+			local picked = false
+			for key in pairs(FULL_AUTO) do
+				picked = picked or (key ~= "antiAfk" and STATE[key] == true)
+			end
+			for key in pairs(FULL_AUTO) do
+				STATE[key] = STATE[key] == true or key ~= "autoFeed" or not picked
+			end
+		end
 		for key, field in pairs(TEXT_KEYS) do
 			if type(saved[key]) == "string" and saved[key] ~= "" then
 				STATE[field] = saved[key]
@@ -195,7 +207,7 @@ do
 		if typeof(writefile) ~= "function" then
 			return
 		end
-		local payload = {}
+		local payload = { FullAutoSplit = true }
 		for key, field in pairs(FLAG_KEYS) do
 			payload[key] = STATE[field] == true
 		end
@@ -437,6 +449,7 @@ function NAV.zoneLoaded(index)
 end
 
 -- Chopping is no use without the fruit, so Auto Chop brings it home as well.
+-- Only Auto Feed gives it to an egg.
 function NAV.wantsFruit()
 	return on("autoFeed") or on("autoChop")
 end
@@ -1182,12 +1195,13 @@ end
 local function findTool(attribute)
 	local character = LocalPlayer.Character
 	local held = character and character:FindFirstChildOfClass("Tool")
-	if held and held:GetAttribute(attribute) ~= nil then
+	-- Anything with the game's padlock on it is left alone.
+	if held and held:GetAttribute(attribute) ~= nil and held:GetAttribute("Locked") ~= true then
 		return held, true
 	end
 	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
 	for _, tool in ipairs(backpack and backpack:GetChildren() or {}) do
-		if tool:IsA("Tool") and tool:GetAttribute(attribute) ~= nil then
+		if tool:IsA("Tool") and tool:GetAttribute(attribute) ~= nil and tool:GetAttribute("Locked") ~= true then
 			return tool, false
 		end
 	end
@@ -1615,7 +1629,10 @@ local function stepFeed()
 		return false
 	end
 	local name = tostring(tool:GetAttribute("Fruit"))
-	local item = walkHome("Taking " .. name .. " to the egg", NAV.wantsFruit)
+	local function wanted()
+		return on("autoFeed") and tool:GetAttribute("Locked") ~= true
+	end
+	local item = walkHome("Taking " .. name .. " to the egg", wanted)
 	if not item then
 		if #incubators() == 0 then
 			-- Nothing to feed right now. Do something else for a bit.
@@ -1625,7 +1642,7 @@ local function stepFeed()
 	end
 	tool = STATE.spareFruit()
 	local humanoid = humanoidOf()
-	if not tool or not humanoid then
+	if not tool or not humanoid or not wanted() then
 		return true
 	end
 	if tool.Parent ~= LocalPlayer.Character then
@@ -2973,19 +2990,36 @@ do
 		end
 		return filled, count, #slots
 	end
-	-- Fruit to feed: anything not being kept for the Primal Egg.
-	function EXTRA.spareFruit()
-		local tools, saved = {}, {}
-		for _, tool in ipairs(bagTools("Fruit")) do
-			table.insert(PICKS.keeps(tool) and saved or tools, tool)
+	function EXTRA.fruitRoom()
+		local ok, max = pcall(GameConfig.inventoryMax, LocalPlayer, "Fruits")
+		elevate()
+		return ok and tonumber(max) or type(GameConfig.InventoryMax) == "table" and tonumber(GameConfig.InventoryMax.Fruits) or 200
+	end
+	-- A bag full of fruit the hub may not feed: chopping more would waste it.
+	function NAV.bagStuck()
+		if #bagTools("Fruit") < EXTRA.fruitRoom() - 1 or on("autoFeed") and STATE.spareFruit() then
+			return false
 		end
-		STATE.keptFruit = #saved
+		if not NAV.saidFull then
+			NAV.saidFull = true
+			STATE.say("Your fruit bag is full", on("autoFeed") and "Everything in it is locked or kept, so chopping waits" or "Auto Feed is off, so chopping waits")
+		end
+		return true
+	end
+	-- Fruit to feed: anything not locked, kept, or saved for the Primal Egg.
+	function EXTRA.spareFruit()
+		local tools, saved, locked = {}, {}, 0
+		for _, tool in ipairs(bagTools("Fruit")) do
+			if tool:GetAttribute("Locked") == true then
+				locked += 1
+			else
+				table.insert(PICKS.keeps(tool) and saved or tools, tool)
+			end
+		end
+		STATE.keptFruit = #saved + locked
 		-- A full bag cannot take the next fruit: feed the weakest one you keep.
 		if #tools == 0 and #saved > 0 then
-			local ok, max = pcall(GameConfig.inventoryMax, LocalPlayer, "Fruits")
-			elevate()
-			max = ok and tonumber(max) or type(GameConfig.InventoryMax) == "table" and tonumber(GameConfig.InventoryMax.Fruits) or 200
-			if #saved >= max - 2 then
+			if #saved + locked >= EXTRA.fruitRoom() - 2 then
 				table.sort(saved, function(a, b)
 					return (tonumber(a:GetAttribute("XP")) or 0) < (tonumber(b:GetAttribute("XP")) or 0)
 				end)
@@ -3092,13 +3126,13 @@ do
 			if item == target then
 				STATE.cardText = string.format("%s %s%s", ok and type(egg) == "table" and tostring(egg.Name) or "Egg", goal and math.floor(xp / goal * 100) .. "%" or "max", "  ·  fed " .. (STATE.fed or 0))
 			end
-			table.insert(lines, string.format("%s: %s%s\n%s%s", (string.gsub(item.Name, "Incubator", "Incubator ")), ok and type(egg) == "table" and tostring(egg.Name) or "Egg", pretty(item:GetAttribute("EggMutation"), item:GetAttribute("EggGiant")), goal and string.format("%s / %s XP to the next egg", short(xp), short(goal)) or "Highest egg there is", item == target and "  ·  gets the next fruit" or ""))
+			table.insert(lines, string.format("%s: %s%s\n%s%s", (string.gsub(item.Name, "Incubator", "Incubator ")), ok and type(egg) == "table" and tostring(egg.Name) or "Egg", pretty(item:GetAttribute("EggMutation"), item:GetAttribute("EggGiant")), goal and string.format("%s / %s XP to the next egg", short(xp), short(goal)) or "Highest egg there is", item == target and (on("autoFeed") and "  ·  gets the next fruit" or "  ·  Auto Feed is off") or ""))
 			if on("autoTake") and PICKS.egg(eggIndex(item), item:GetAttribute("EggMutation"), item:GetAttribute("EggGiant")) == false then
 				lines[#lines] ..= "  ·  stays in for now"
 			end
 		end
 		if (STATE.keptFruit or 0) > 0 then
-			table.insert(lines, string.format("Fruit kept in your bag: %d", STATE.keptFruit))
+			table.insert(lines, string.format("Fruit kept or locked in your bag: %d", STATE.keptFruit))
 		end
 		if #lines > 0 then
 			STATE.eggText = table.concat(lines, "\n")
@@ -3147,7 +3181,7 @@ do
 			STATE.detail = "Taking the " .. tostring(shown[2]) .. " fruit out of the garden"
 		else
 			for _, fruit in ipairs(bagTools("Fruit")) do
-				if (fruit:GetAttribute("Mutation") or "Normal") == "Normal" and fruit:GetAttribute("GiantEggId") == nil and fruit:GetAttribute("Fruit") ~= "Chestnut" and (not tool or (tonumber(fruit:GetAttribute("XP")) or 0) > (tonumber(tool:GetAttribute("XP")) or 0)) then
+				if (fruit:GetAttribute("Mutation") or "Normal") == "Normal" and fruit:GetAttribute("GiantEggId") == nil and fruit:GetAttribute("Fruit") ~= "Chestnut" and fruit:GetAttribute("Locked") ~= true and not PICKS.keeps(fruit) and (not tool or (tonumber(fruit:GetAttribute("XP")) or 0) > (tonumber(tool:GetAttribute("XP")) or 0)) then
 					tool = fruit
 				end
 			end
@@ -3686,7 +3720,10 @@ local function stepBody()
 	if on("autoGarden") and EXTRA.stepGardenFruit() then
 		return
 	end
-	if NAV.wantsFruit() and (stepPickUp() or stepFeed()) then
+	if NAV.wantsFruit() and stepPickUp() then
+		return
+	end
+	if on("autoFeed") and stepFeed() then
 		return
 	end
 	if stepShops() then
@@ -3709,7 +3746,7 @@ local function stepBody()
 	if on("autoTrain") and LocalPlayer:GetAttribute("TutorialStep") == "Train" and stepTrain() then
 		return
 	end
-	if on("autoChop") and stepChop() then
+	if on("autoChop") and not NAV.bagStuck() and stepChop() then
 		return
 	end
 	if on("autoTrain") and stepTrain() then
@@ -4147,7 +4184,21 @@ local function installHub()
 						return
 					end
 					STATE[key] = value
+					if key == "fullAuto" then
+						-- The other switches show what it runs, so any of them can be turned off.
+						for name in pairs(FULL_AUTO) do
+							if value or name ~= "antiAfk" then
+								STATE[name] = value
+							end
+						end
+						saveConfig()
+						rebuildMenu()
+						return
+					end
 					saveConfig()
+					if (key == "autoChop" or key == "autoFeed") and STATE.autoChop and not STATE.autoFeed then
+						notify("Auto Feed is off", "Fruit you chop stays in your bag")
+					end
 					local apply = key == "disable3d" and STATE.apply3d or key == "fpsBoost" and STATE.applyFpsBoost or key == "statusCard" and STATE.applyCard
 					if apply then
 						apply()
@@ -4248,12 +4299,9 @@ local function installHub()
 			end,
 		},
 	})
-	toggle(homeTab, "Full Auto Farm", "fullAuto", "One switch for everything: events first, then eggs and fruit, shops, chopping and training. It never sells pets, spends chocolate or uses up rare fruit.")
-	button(homeTab, "Start / Stop Chopping", "Turns Auto Chop on or off. Stopping also turns off Full Auto Farm", "power", function()
+	toggle(homeTab, "Full Auto Farm", "fullAuto", "Turns on everything: events, eggs and fruit, shops, chopping and training. Switch off anything you don't want and it stays off. It never sells pets or spends chocolate.")
+	button(homeTab, "Start / Stop Chopping", "Turns Auto Chop on or off", "power", function()
 		STATE.autoChop = not on("autoChop")
-		if not STATE.autoChop then
-			STATE.fullAuto = false
-		end
 		saveConfig()
 		notify(STATE.autoChop and "Auto Chop on" or "Auto Chop off", "")
 		rebuildMenu()
@@ -4263,7 +4311,7 @@ local function installHub()
 	local chopInfo
 	do
 		local chopBox = section(chopTab, "Trees", "axe")
-		toggle(chopBox, "Auto Chop", "autoChop", "Chops trees, picks up the fruit, carries it home and feeds your egg. When the trees are down it trains, or drops back a zone if training is off.")
+		toggle(chopBox, "Auto Chop", "autoChop", "Chops trees, picks up the fruit and carries it home. Turn on Auto Feed too if you want it fed to your egg. When the trees are down it trains, or drops back a zone if training is off.")
 		choice(chopBox, "Where To Chop", "Pick a zone, or let the hub use the best one for your strength. With a zone picked it only chops there. A zone above your strength takes much longer.", NAV.ZONES, function()
 			return STATE.chopZone
 		end, function(option)
@@ -4280,7 +4328,7 @@ local function installHub()
 	local eggInfo, gardenInfo
 	do
 		local feedBox = section(eggTab, "Feeding", "apple")
-		toggle(feedBox, "Auto Feed", "autoFeed", "Feeds the fruit in your bag to your egg. Auto Chop already does this by itself.")
+		toggle(feedBox, "Auto Feed", "autoFeed", "Feeds the fruit in your bag to your egg. When this is off, no fruit is ever fed. Fruit you locked in your bag is never fed.")
 		choice(feedBox, "Which Egg To Feed", "The best egg is the one furthest along. Share gives each egg a turn.", NAV.FEED, function()
 			return STATE.feedEgg
 		end, function(option)
@@ -4578,3 +4626,9 @@ if running() then
 		warn("[Zinoos hub] " .. tostring(err))
 	end
 end
+
+task.delay(8, function()
+	if running() and STATE.autoChop and not STATE.autoFeed then
+		STATE.say("Auto Feed is off", "Fruit stays in your bag. Turn it on in Eggs to feed your egg")
+	end
+end)
