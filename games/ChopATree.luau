@@ -54,6 +54,17 @@ local STATE = {
 	autoPops = false,
 	mutatedFirst = false,
 	autoGifts = false,
+	fullAuto = false,
+	autoTitan = false,
+	autoGiantTree = false,
+	autoHoliday = false,
+	autoGoblin = false,
+	autoChristmasShop = false,
+	autoPrimal = false,
+	autoGarden = false,
+	autoSell = false,
+	gardenGoal = "Gold or better",
+	sellTier = "Common",
 	antiAfk = true,
 	notifications = true,
 	hideOnStart = true,
@@ -65,9 +76,19 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.5.0",
+	version = "1.6.0",
 }
 genv.ZinoosEggState = STATE
+
+-- Full Auto Farm runs all of these, whatever their own switches say. Anything
+-- that spends or sells something rare is left out on purpose.
+local FULL_AUTO = {}
+for _, key in ipairs({ "autoChop", "autoTrain", "autoFeed", "autoTake", "autoUpgrade", "autoHatch", "autoEquip", "autoDaily", "autoQuests", "autoAxes", "autoTrails", "autoMounts", "autoPops", "mutatedFirst", "autoSpin", "autoGifts", "autoTitan", "autoGiantTree", "autoHoliday", "autoGoblin", "autoGarden", "antiAfk" }) do
+	FULL_AUTO[key] = true
+end
+local function on(key)
+	return STATE[key] == true or (STATE.fullAuto == true and FULL_AUTO[key] == true)
+end
 
 local CONFIG_PATH = "ZinoosHub/ChopATree_" .. tostring(LocalPlayer.UserId) .. ".json"
 local FLAG_KEYS = {
@@ -88,6 +109,15 @@ local FLAG_KEYS = {
 	AutoPops = "autoPops",
 	MutatedFirst = "mutatedFirst",
 	AutoGifts = "autoGifts",
+	FullAuto = "fullAuto",
+	AutoTitan = "autoTitan",
+	AutoGiantTree = "autoGiantTree",
+	AutoHoliday = "autoHoliday",
+	AutoGoblin = "autoGoblin",
+	AutoChristmasShop = "autoChristmasShop",
+	AutoPrimal = "autoPrimal",
+	AutoGarden = "autoGarden",
+	AutoSell = "autoSell",
 	AntiAfk = "antiAfk",
 	Notifications = "notifications",
 	HideOnStart = "hideOnStart",
@@ -97,6 +127,8 @@ local TEXT_KEYS = {
 	HubSize = "hubSize",
 	ToggleKey = "toggleKey",
 	WindTheme = "windTheme",
+	GardenGoal = "gardenGoal",
+	SellTier = "sellTier",
 }
 
 local function readConfig()
@@ -617,7 +649,7 @@ local function walkTo(goal, near, timeout, keepGoing)
 			end
 			task.wait()
 		end
-		if stuckCount >= 6 and not carrying() then
+		if stuckCount >= 6 and not carrying() and LocalPlayer:GetAttribute("CarriedGift") == nil then
 			-- Wedged into something: use the game's own Base button.
 			stuckCount = 0
 			fire("Travel", "Base")
@@ -711,7 +743,7 @@ local function pickTree()
 			end
 		end
 	end
-	if STATE.mutatedFirst == true then
+	if on("mutatedFirst") then
 		for index = best, wantsMutation() and 1 or best, -1 do
 			local pick, top
 			for _, tree in ipairs(standingTrees(index)) do
@@ -729,7 +761,7 @@ local function pickTree()
 	end
 	-- Older zones give a fraction of the XP, so with training on the time is
 	-- better spent getting stronger.
-	local lowest = STATE.autoTrain == true and best or 1
+	local lowest = on("autoTrain") and best or 1
 	for index = best, lowest, -1 do
 		local nearest, gap
 		for _, tree in ipairs(standingTrees(index)) do
@@ -768,7 +800,7 @@ local function stepChop()
 	local def = Trees.Zones[tonumber(tree:GetAttribute("Zone")) or 1]
 	local name = tostring(tree:GetAttribute("Fruit") or (def and def.Fruit) or "a")
 	local function wanted()
-		return STATE.autoChop == true and isUp(tree)
+		return on("autoChop") and isUp(tree)
 	end
 	STATE.detail = "Walking to " .. name .. " tree"
 	local reach = (tonumber(tree:GetAttribute("TrunkRadius")) or 3) + dice:NextNumber(3.5, 5)
@@ -835,7 +867,7 @@ local function stepTrain()
 	trainSide = trainSide or CFrame.new(pad.Size.X * 0.5 - dice:NextNumber(2.4, 3.2), 0, dice:NextNumber(-2, 2))
 	local goal = (pad.CFrame * trainSide).Position
 	walkTo(goal, 1.6, 40, function()
-		return STATE.autoTrain == true
+		return on("autoTrain")
 	end)
 	return true
 end
@@ -895,20 +927,25 @@ end
 
 local lastFruitXP = 0
 local function stepFeed()
-	local tool = findTool("Fruit")
+	local tool = STATE.spareFruit()
 	if not tool then
 		return false
 	end
 	local name = tostring(tool:GetAttribute("Fruit"))
 	local item = walkHome("Taking " .. name .. " to the egg", function()
-		return STATE.autoFeed == true
+		return on("autoFeed")
 	end)
 	if not item then
 		return true
 	end
-	tool = takeOut("Fruit")
-	if not tool then
+	tool = STATE.spareFruit()
+	local humanoid = humanoidOf()
+	if not tool or not humanoid then
 		return true
+	end
+	if tool.Parent ~= LocalPlayer.Character then
+		humanoid:EquipTool(tool)
+		pause(0.25, 0.6)
 	end
 	lastFruitXP = tonumber(tool:GetAttribute("XP")) or lastFruitXP
 	pause(0.2, 0.6)
@@ -985,7 +1022,7 @@ local function stepPickUp()
 	end
 	STATE.detail = "Picking up " .. tostring(fruit:GetAttribute("Fruit") or fruit.Name)
 	local there = walkTo(spot, dice:NextNumber(3.5, 5.5), 60, function()
-		return fruit.Parent ~= nil and STATE.autoFeed == true
+		return fruit.Parent ~= nil and on("autoFeed")
 	end)
 	if there then
 		pause(0.15, 0.4)
@@ -1039,7 +1076,7 @@ local function stepPlaceEgg()
 	end
 	STATE.detail = "Putting the egg in the pen"
 	if not walkIntoPen(function()
-		return STATE.autoTake == true
+		return on("autoTake")
 	end) then
 		return true
 	end
@@ -1099,7 +1136,7 @@ local function stepTakeEgg()
 			local prompt = panelPrompt(item)
 			STATE.detail = "Taking the egg out"
 			if walkTo(item.ControlPanel:GetPivot().Position, dice:NextNumber(6, 8), 40, function()
-				return STATE.autoTake == true
+				return on("autoTake")
 			end) then
 				-- With fruit in hand the button feeds instead of taking.
 				equipAxe()
@@ -1192,8 +1229,8 @@ local function stepGarden()
 		local kind = sign:GetAttribute("Kind")
 		local price = tonumber(sign:GetAttribute("Price")) or -1
 		local points = tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0
-		local axe = STATE.autoAxes == true and GameConfig.Axes.List[(tonumber(LocalPlayer:GetAttribute("AxeLevel")) or 0) + 1]
-		if axe and axe.Price <= price * 4 then
+		local axe = on("autoAxes") and GameConfig.Axes.List[(tonumber(LocalPlayer:GetAttribute("AxeLevel")) or 0) + 1]
+		if axe and axe.Price <= price * 4 and not (on("autoGarden") and sign:GetAttribute("Unlock") == true) then
 			-- Axes are the better use of points early on.
 			price = -1
 		end
@@ -1230,7 +1267,7 @@ local function visitShop(key, position, flag, what)
 	boughtAt[key] = os.clock()
 	STATE.detail = "Walking to buy the " .. what
 	if not walkTo(position, 8, 60, function()
-		return STATE[flag] == true
+		return on(flag)
 	end) then
 		return false
 	end
@@ -1279,7 +1316,7 @@ local function stepShops()
 	if LocalPlayer:GetAttribute("TutorialStep") ~= nil then
 		return false
 	end
-	if STATE.autoAxes == true and shopReady("axe") then
+	if on("autoAxes") and shopReady("axe") then
 		local level = tonumber(LocalPlayer:GetAttribute("AxeLevel")) or 0
 		local axe = GameConfig.Axes.List[level + 1]
 		local shop = Workspace.Lobby:FindFirstChild("AxeShop")
@@ -1291,7 +1328,7 @@ local function stepShops()
 			return true
 		end
 	end
-	if STATE.autoTrails == true and shopReady("trail") then
+	if on("autoTrails") and shopReady("trail") then
 		local trail = nextTrail()
 		local shop = Workspace:FindFirstChild("TrailShop")
 		local pad = shop and shop:GetAttribute("Pad")
@@ -1306,7 +1343,7 @@ local function stepShops()
 			return true
 		end
 	end
-	if STATE.autoMounts == true and shopReady("mount") then
+	if on("autoMounts") and shopReady("mount") then
 		local mount, shop = nextMount()
 		if mount then
 			if visitShop("mount", shop:GetPivot().Position, "autoMounts", mount.DisplayName) and invoke("MountShop", "Buy", mount.Key) == true then
@@ -1538,7 +1575,7 @@ function STATE.redeemAll()
 end
 
 local function pulseAntiAfk()
-	if not running() or STATE.antiAfk ~= true then
+	if not running() or not on("antiAfk") then
 		return
 	end
 	pcall(function()
@@ -1597,19 +1634,6 @@ function STATE.hop(lowest)
 	return true
 end
 
--- The game gives a free Christmas spin during the first 10 minutes of an hour.
-local lastSpin = -60
-local function stepSpin()
-	local spins = tonumber(LocalPlayer:GetAttribute("HolidaySpins")) or 0
-	if spins > 0 and os.clock() - lastSpin > 20 then
-		lastSpin = os.clock()
-		local result = invoke("HolidaySpin", "spin")
-		if type(result) == "table" and result.ok then
-			noteActivity("Used a free Christmas spin")
-		end
-	end
-end
-
 -- Opens your own holiday gifts once their timer is up. Never the paid button.
 local CollectionService = game:GetService("CollectionService")
 local giftAt = {}
@@ -1641,9 +1665,9 @@ end
 -- Bubbles that pop up while you train multiply that hit. Only the free ones:
 -- a paid bubble comes with an item name.
 table.insert(runtime.connections, remotes:WaitForChild("TrainPop").OnClientEvent:Connect(function(kind, id, _, paid)
-	if kind == "Show" and paid == nil and STATE.autoPops == true and running() then
+	if kind == "Show" and paid == nil and on("autoPops") and running() then
 		task.delay(dice:NextNumber(0.6, 1.8), function()
-			if running() and STATE.autoPops == true then
+			if running() and on("autoPops") then
 				fire("TrainPop", id)
 				STATE.pops = (STATE.pops or 0) + 1
 			end
@@ -1651,37 +1675,722 @@ table.insert(runtime.connections, remotes:WaitForChild("TrainPop").OnClientEvent
 	end
 end))
 
+-- Events and extras ----------------------------------------------------------
+-- Kept in one table: Luau allows 200 locals in a file and the hub is long.
+local EXTRA = {}
+do
+	local TitanAttacks, GiantTree
+	pcall(function()
+		TitanAttacks = require(ReplicatedStorage.Shared.TitanAttacks)
+	end)
+	pcall(function()
+		GiantTree = require(ReplicatedStorage.Shared.GiantTree)
+	end)
+	elevate()
+	local waitUntil = {}
+	local function resting(key)
+		return os.clock() < (waitUntil[key] or 0)
+	end
+	local function rest(key, seconds)
+		waitUntil[key] = os.clock() + seconds
+	end
+	local function serverNow()
+		return Workspace:GetServerTimeNow()
+	end
+	local function lobbyPad(name)
+		local shop = Workspace.Lobby:FindFirstChild(name)
+		local pad = shop and shop:GetAttribute("Pad")
+		return typeof(pad) == "Vector3" and pad or nil
+	end
+	local function swing()
+		local axe = equipAxe()
+		if axe and axe.Parent == LocalPlayer.Character then
+			axe:Activate()
+			task.wait(0.08)
+			axe:Deactivate()
+		end
+		pause(0.36, 0.55)
+	end
+	-- Titan: walk up, swing, and step out of the marked circles.
+	function EXTRA.titanStage()
+		local egg = ReplicatedStorage:FindFirstChild("GiantEgg")
+		if not egg or not TitanAttacks then
+			return ""
+		end
+		local ok, stage = pcall(TitanAttacks.stageOf, egg, serverNow())
+		elevate()
+		return ok and tostring(stage) or "", egg
+	end
+	-- Everything about to land, as circles to stay out of.
+	local function titanDanger(attack)
+		local circles = {}
+		for _, list in ipairs({ { attack and attack.slams, "at", 14 }, { attack and attack.boulders, "landAt", 7 } }) do
+			for _, hit in ipairs(type(list[1]) == "table" and list[1] or {}) do
+				local left = (tonumber(hit[list[2]]) or 0) - serverNow()
+				if left > -0.15 and left < 2.5 and tonumber(hit.x) and tonumber(hit.z) then
+					table.insert(circles, { at = Vector3.new(hit.x, 0, hit.z), radius = list[3] + 2.5 })
+				end
+			end
+		end
+		return circles
+	end
+	local function clearOf(circles, point)
+		for _, circle in ipairs(circles) do
+			if flat(point, circle.at) < circle.radius then
+				return false
+			end
+		end
+		return true
+	end
+	-- The nearest safe spot, close enough to keep hitting if there is one.
+	local function titanSpot(circles, position)
+		local centre = TitanAttacks.SPOT
+		for _, distance in ipairs({ 20, 30, 38 }) do
+			local best, gap
+			for step = 0, 35 do
+				local angle = math.rad(step * 10)
+				local point = centre + Vector3.new(math.cos(angle), 0, math.sin(angle)) * distance
+				local away = flat(point, position)
+				if clearOf(circles, point) and (not gap or away < gap) then
+					best, gap = point, away
+				end
+			end
+			if best then
+				return best
+			end
+		end
+		return position
+	end
+	local function titanWave(attack, position)
+		for index in ipairs(attack and type(attack.quakes) == "table" and attack.quakes or {}) do
+			local at = TitanAttacks.ringReaches(attack, index, flat(position, TitanAttacks.SPOT))
+			local left = at and at - serverNow()
+			if left and left > 0 and left < 0.22 then
+				return true
+			end
+		end
+		return false
+	end
+	function EXTRA.stepTitan()
+		local stage, egg = EXTRA.titanStage()
+		if stage ~= "Film" and stage ~= "Fight" and stage ~= "Kneel" then
+			return false
+		end
+		local spot = TitanAttacks.SPOT
+		STATE.detail = "Walking to the Titan"
+		if not walkTo(spot, 21, 60, function()
+			return on("autoTitan")
+		end) then
+			return true
+		end
+		local started, nextSwing = os.clock(), 0
+		while running() and on("autoTitan") and os.clock() - started < 45 do
+			stage = EXTRA.titanStage()
+			local root, humanoid = rootPart(), humanoidOf()
+			if not root or not humanoid or (stage ~= "Film" and stage ~= "Fight" and stage ~= "Kneel") then
+				break
+			end
+			local gap = flat(root.Position, spot)
+			if gap > 48 then
+				break
+			end
+			local attack = TitanAttacks.decode(egg:GetAttribute("TitanAttack"))
+			local circles = titanDanger(attack)
+			if titanWave(attack, root.Position) and humanoid.FloorMaterial ~= Enum.Material.Air then
+				humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+				STATE.jumps = (STATE.jumps or 0) + 1
+			end
+			if gap > 22 or not clearOf(circles, root.Position) then
+				humanoid:MoveTo(titanSpot(circles, root.Position))
+			end
+			STATE.detail = stage == "Film" and "Waiting for the Titan fight" or "Hitting the Titan"
+			if stage ~= "Film" and gap <= 24 and os.clock() >= nextSwing then
+				local axe = equipAxe()
+				if axe and axe.Parent == LocalPlayer.Character then
+					axe:Activate()
+					task.delay(0.08, axe.Deactivate, axe)
+				end
+				nextSwing = os.clock() + dice:NextNumber(0.42, 0.6)
+			end
+			task.wait(0.05)
+		end
+		return true
+	end
+
+	-- Giant Tree in the lobby: chop it, then stay for what it drops.
+	function EXTRA.treeStage()
+		local folder = GiantTree and ReplicatedStorage:FindFirstChild(GiantTree.FolderName)
+		local starts = folder and folder:GetAttribute("StartAt")
+		if type(starts) ~= "number" then
+			return ""
+		end
+		local now = serverNow()
+		local function past(name)
+			local at = folder:GetAttribute(name)
+			return type(at) == "number" and at <= now and now - at
+		end
+		if past("AbortAt") then
+			return ""
+		end
+		local fell = past("FallAt")
+		if fell then
+			return fell < 45 and "Drops" or ""
+		end
+		if past("PausedAt") then
+			return "Wait"
+		end
+		return now >= starts and "Chop" or starts - now < 30 and "Wait" or ""
+	end
+	function EXTRA.stepGiantTree()
+		local stage = EXTRA.treeStage()
+		if stage == "" then
+			return false
+		end
+		STATE.detail = "Walking to the Giant Tree"
+		local reach = GiantTree.TrunkRadius + dice:NextNumber(6, 9)
+		if not walkTo(GiantTree.Center, reach, 60, function()
+			return on("autoGiantTree")
+		end) then
+			return true
+		end
+		local started = os.clock()
+		while running() and on("autoGiantTree") and os.clock() - started < 45 do
+			stage = EXTRA.treeStage()
+			local root = rootPart()
+			if stage == "" or not root or flat(root.Position, GiantTree.Center) > 34 then
+				break
+			end
+			if stage == "Chop" then
+				STATE.detail = string.format("Chopping the Giant Tree (%s chops)", tostring(LocalPlayer:GetAttribute("TreeChops") or 0))
+				swing()
+			else
+				STATE.detail = stage == "Drops" and "Picking up what the Giant Tree dropped" or "Waiting for the Giant Tree"
+				task.wait(0.5)
+			end
+		end
+		return true
+	end
+	local treeRemote = remotes:FindFirstChild("GiantTree")
+	if treeRemote and treeRemote:IsA("RemoteEvent") then
+		table.insert(runtime.connections, treeRemote.OnClientEvent:Connect(function(kind)
+			if kind ~= "Present" or not running() or not on("autoGiantTree") then
+				return
+			end
+			task.spawn(function()
+				-- The game shows a card with a Claim button once the tree is down.
+				local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+				local shown = gui and gui:WaitForChild("TreePresentCard", 60)
+				pause(2.5, 4)
+				-- The same thing its button sends. Not claimed twice if you were faster.
+				if shown and shown.Parent then
+					fire("GiantTree", "ClaimPresent")
+					pcall(shown.Destroy, shown)
+				end
+				noteActivity("Claimed the Giant Tree present")
+			end)
+		end))
+	end
+
+	-- Christmas trees and lost gifts, on the hour while the event is on.
+	local giftTries = setmetatable({}, { __mode = "k" })
+	local function lostGift()
+		local folder = Workspace:FindFirstChild("MyHolidayGifts")
+		local root = rootPart()
+		local best, gap
+		for _, gift in ipairs(folder and folder:GetChildren() or {}) do
+			local prompt = gift:FindFirstChild("Carry", true)
+			if gift:IsA("Model") and prompt and (giftTries[gift] or 0) < 3 then
+				local spot = gift:GetPivot().Position
+				local away = flat(root.Position, spot)
+				if not (curtainShut() and inForest(spot)) and (not gap or away < gap) then
+					best, gap = gift, away
+				end
+			end
+		end
+		return best
+	end
+	local function holidayTree()
+		local root = rootPart()
+		local best, gap
+		for _, tree in ipairs(CollectionService:GetTagged("HolidayTree")) do
+			if tree:IsA("Model") and tree:IsDescendantOf(Workspace) and tree:GetAttribute("FellAt") == nil then
+				local spot = tree:GetPivot().Position
+				local away = flat(root.Position, spot)
+				if not (curtainShut() and inForest(spot)) and (not gap or away < gap) then
+					best, gap = tree, away
+				end
+			end
+		end
+		return best
+	end
+	local function penGifts()
+		local count = 0
+		for _, gift in ipairs(CollectionService:GetTagged("PenGift")) do
+			if gift:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+				count += 1
+			end
+		end
+		return count
+	end
+	local function wanted()
+		return on("autoHoliday")
+	end
+	function EXTRA.stepHoliday()
+		if LocalPlayer:GetAttribute("TutorialStep") ~= nil then
+			return false
+		end
+		if LocalPlayer:GetAttribute("CarriedGift") ~= nil then
+			-- It goes in your bag as soon as you are out of the forest.
+			STATE.detail = "Carrying a gift out of the trees"
+			walkIntoPen(wanted)
+			return true
+		end
+		if findTool("HolidayGiftId") and penGifts() < 6 and not resting("placeGift") then
+			STATE.detail = "Putting a gift in the pen"
+			if walkIntoPen(wanted) then
+				local tool = takeOut("HolidayGiftId")
+				if tool then
+					pause(0.2, 0.5)
+					tool:Activate()
+					pause(1, 1.5)
+					if tool.Parent == LocalPlayer.Character then
+						rest("placeGift", 20)
+					end
+				end
+			end
+			return true
+		end
+		local gift = lostGift()
+		if gift then
+			STATE.detail = "Walking to a lost gift"
+			-- Counts as a try either way, so one it cannot reach is left alone.
+			giftTries[gift] = (giftTries[gift] or 0) + 1
+			if walkTo(gift:GetPivot().Position, dice:NextNumber(4, 6), 40, function()
+				return on("autoHoliday") and gift.Parent ~= nil
+			end) then
+				pause(0.15, 0.4)
+				holdPrompt(gift:FindFirstChild("Carry", true))
+				pause(0.5, 0.9)
+			end
+			return true
+		end
+		local tree = not resting("holidayTree") and holidayTree()
+		if tree then
+			local function up()
+				return on("autoHoliday") and tree.Parent ~= nil and tree:GetAttribute("FellAt") == nil
+			end
+			STATE.detail = "Walking to a Christmas tree"
+			if walkTo(tree:GetPivot().Position, (tonumber(tree:GetAttribute("Radius")) or 3) + dice:NextNumber(4, 6), 40, up) then
+				STATE.detail = "Chopping a Christmas tree"
+				local started = os.clock()
+				while running() and up() and LocalPlayer:GetAttribute("CarriedGift") == nil and os.clock() - started < 60 do
+					swing()
+				end
+			end
+			if up() then
+				-- Out of reach or not falling: get on with something else.
+				rest("holidayTree", 60)
+			end
+			return true
+		end
+		return false
+	end
+
+	-- The wheel only answers when you stand near it.
+	function EXTRA.stepWheel()
+		local spins = tonumber(LocalPlayer:GetAttribute("HolidaySpins")) or 0
+		local pad = lobbyPad("HolidaySpin")
+		if spins < 1 or not pad or resting("wheel") then
+			return false
+		end
+		STATE.detail = "Walking to the Lucky Wheel"
+		if not walkTo(pad, 8, 60, function()
+			return on("autoSpin")
+		end) then
+			rest("wheel", 30)
+			return true
+		end
+		for _ = 1, math.min(spins, 20) do
+			pause(0.5, 1.1)
+			if not running() or not on("autoSpin") then
+				break
+			end
+			local result = invoke("HolidaySpin", "spin", 1)
+			if type(result) ~= "table" or not result.ok then
+				STATE.wheelSaid = type(result) == "table" and tostring(result.why) or "nothing"
+				rest("wheel", 120)
+				break
+			end
+			STATE.spun = (STATE.spun or 0) + 1
+			noteActivity("Used a free wheel spin")
+			pause(4, 5)
+		end
+		return true
+	end
+
+	-- The goblin works on a key for 12 hours. Only ever gives a key you have or
+	-- collects when he is done: the button in between costs Robux.
+	function EXTRA.stepGoblin()
+		local goblin = Workspace.Lobby:FindFirstChild("HolidayGoblin")
+		local ready = LocalPlayer:GetAttribute("GoblinReadyAt")
+		local action
+		if type(ready) == "number" then
+			action = ready + 2 <= serverNow() and "Collect" or nil
+		elseif (tonumber(LocalPlayer:GetAttribute("HolidayKeys")) or 0) > 0 or findTool("HolidayKey") then
+			action = "Give"
+		end
+		if not goblin or not action or resting("goblin") then
+			return false
+		end
+		rest("goblin", 60)
+		STATE.detail = "Walking to the goblin"
+		local prompt = goblin:FindFirstChild("GoblinPrompt", true)
+		local at = prompt and prompt.Parent
+		local spot = at and (at:IsA("Attachment") and at.WorldPosition or at:IsA("BasePart") and at.Position) or goblin:GetPivot().Position
+		if walkTo(spot, 8, 60, function()
+			return on("autoGoblin")
+		end) then
+			pause(0.6, 1)
+			fire("HolidayGoblin", action)
+			noteActivity(action == "Give" and "Gave the goblin a key" or "Collected from the goblin")
+			pause(1, 2)
+		end
+		return true
+	end
+
+	-- Christmas Shop: chocolate only. The Robux pet there is never touched.
+	EXTRA.SHOP = {
+		{ Kind = "Axe", Key = "Christmas", Name = "Candy Cane Axe" },
+		{ Kind = "Mount", Key = "ChristmasReindeer", Name = "Christmas Reindeer" },
+		{ Kind = "BaseSkin", Key = "Christmas", Name = "Christmas Base" },
+	}
+	function EXTRA.stepChristmasShop()
+		local rules = GameConfig.Christmas
+		local chocolate = tonumber(LocalPlayer:GetAttribute("Chocolate")) or 0
+		local pad = lobbyPad("ChristmasShop")
+		local cheapest = math.huge
+		local prices = {}
+		for _, item in ipairs(type(rules) == "table" and rules.Shop or {}) do
+			prices[item.Kind .. ":" .. item.Key] = tonumber(item.Price)
+			cheapest = math.min(cheapest, tonumber(item.Price) or math.huge)
+		end
+		if not pad or chocolate < cheapest or resting("christmasShop") then
+			return false
+		end
+		rest("christmasShop", 120)
+		local state = invoke("ChristmasShop", "state")
+		if type(state) ~= "table" or state.Active ~= true or type(state.Owned) ~= "table" then
+			return false
+		end
+		for _, item in ipairs(EXTRA.SHOP) do
+			local key = item.Kind .. ":" .. item.Key
+			if prices[key] and not state.Owned[key] then
+				if chocolate < prices[key] then
+					-- Save up for this one before anything after it.
+					return false
+				end
+				STATE.detail = "Walking to the Christmas Shop"
+				if walkTo(pad, 8, 60, function()
+					return on("autoChristmasShop")
+				end) then
+					pause(0.5, 1)
+					local result = invoke("ChristmasShop", "buy", item.Kind, item.Key)
+					if type(result) == "table" and result.Ok then
+						STATE.say("Christmas Shop", "Bought the " .. item.Name)
+						pause(0.8, 1.4)
+						local axe = GameConfig.Axes.List[tonumber(LocalPlayer:GetAttribute("AxeLevel")) or 0]
+						local special = GameConfig.Axes.Special and GameConfig.Axes.Special[item.Key]
+						if item.Kind == "Axe" and special and special.Bonus > (axe and axe.Bonus or 1) then
+							invoke("AxeShop", "EquipSpecial", item.Key)
+						end
+					end
+				end
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Primal Egg: one fruit for each of the 17 mutations, plus time points.
+	-- Returns which fruit fills which slot, always using the weakest that fits.
+	local Registry
+	pcall(function()
+		Registry = require(ReplicatedStorage.EggGame.PetRegistry)
+	end)
+	elevate()
+	local function bagTools(attribute)
+		local list = {}
+		for _, place in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+			for _, tool in ipairs(place:GetChildren()) do
+				if tool:IsA("Tool") and tool:GetAttribute(attribute) ~= nil then
+					table.insert(list, tool)
+				end
+			end
+		end
+		return list
+	end
+	function EXTRA.primalFruit(tools)
+		local slots = Registry and Registry.PrimalEgg and Registry.PrimalEgg.Mutations or {}
+		local options = {}
+		for _, tool in ipairs(tools or bagTools("Fruit")) do
+			if tool:GetAttribute("Secured") == true and tool:GetAttribute("Locked") ~= true and tool:GetAttribute("GiantEggId") == nil and tool:GetAttribute("Fruit") ~= "Chestnut" then
+				local ok, parts = pcall(GameConfig.mutationParts, tool:GetAttribute("Mutation"))
+				local has = {}
+				for _, part in pairs(ok and type(parts) == "table" and parts or {}) do
+					has[part] = true
+				end
+				if not has.Glitched then
+					table.insert(options, { tool = tool, has = has, xp = tonumber(tool:GetAttribute("XP")) or 0 })
+				end
+			end
+		end
+		elevate()
+		table.sort(options, function(a, b)
+			return a.xp < b.xp
+		end)
+		local owner, filled = {}, {}
+		local function fill(slot, tried)
+			for _, option in ipairs(options) do
+				if option.has[slot] and not tried[option] then
+					tried[option] = true
+					if not owner[option] or fill(owner[option], tried) then
+						owner[option] = slot
+						filled[slot] = option.tool
+						return true
+					end
+				end
+			end
+			return false
+		end
+		local count = 0
+		for _, slot in ipairs(slots) do
+			if fill(slot, {}) then
+				count += 1
+			end
+		end
+		return filled, count, #slots
+	end
+	-- Fruit to feed: anything not being kept for the Primal Egg.
+	function EXTRA.spareFruit()
+		local tools = bagTools("Fruit")
+		if not (on("autoPrimal") and Registry and Registry.PrimalEgg) then
+			return tools[1]
+		end
+		local kept = {}
+		local filled = EXTRA.primalFruit(tools)
+		for _, tool in pairs(filled) do
+			kept[tool] = true
+		end
+		for _, tool in ipairs(tools) do
+			if not kept[tool] then
+				return tool
+			end
+		end
+		return nil
+	end
+	function EXTRA.stepPrimal()
+		local pad = lobbyPad("PrimalAltar")
+		local egg = Registry and Registry.PrimalEgg
+		if not pad or not egg or resting("primal") then
+			return false
+		end
+		rest("primal", 30)
+		local filled, count, need = EXTRA.primalFruit()
+		STATE.primal = string.format("%d of %d mutations, %s of %s time points", count, need, tostring(LocalPlayer:GetAttribute("TimePoints") or 0), tostring(egg.Points))
+		if need == 0 or count < need or (tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0) < egg.Points then
+			return false
+		end
+		STATE.detail = "Walking to the Primal Altar"
+		if walkTo(pad, 8, 90, function()
+			return on("autoPrimal")
+		end) then
+			pause(0.8, 1.5)
+			local result = invoke("PrimalAltar", "craft", filled)
+			if type(result) == "table" and result.ok then
+				STATE.say("Primal Egg", "Made one and put it in your bag")
+			else
+				STATE.say("Primal Altar said no", type(result) == "table" and tostring(result.why) or "Trying again later")
+				rest("primal", 300)
+			end
+		end
+		return true
+	end
+
+	-- Mutation garden: plants a plain fruit and takes it out once it has rolled
+	-- a mutation that is good enough.
+	EXTRA.GARDEN = { "Any mutation", "Gold or better", "Diamond or better", "Rainbow or better" }
+	local gardenGoal = { ["Any mutation"] = 1.01, ["Gold or better"] = 2, ["Diamond or better"] = 4, ["Rainbow or better"] = 6 }
+	function EXTRA.stepGardenFruit()
+		if LocalPlayer:GetAttribute("GardenUnlocked") ~= true or resting("garden") then
+			return false
+		end
+		local plot = myPlot()
+		local garden = plot and plot:FindFirstChild("Garden", true)
+		local prompt = garden and garden:FindFirstChild("GardenPrompt", true)
+		if not prompt or not prompt:IsA("ProximityPrompt") then
+			return false
+		end
+		local shown = string.split(tostring(garden:GetAttribute("Shown") or ""), "|")
+		local tool
+		if (shown[1] or "") ~= "" then
+			local ok, worth = pcall(GameConfig.fruitXPMultiplier, shown[2])
+			elevate()
+			if not ok or (tonumber(worth) or 1) < (gardenGoal[STATE.gardenGoal] or 2) then
+				return false
+			end
+			STATE.detail = "Taking the " .. tostring(shown[2]) .. " fruit out of the garden"
+		else
+			for _, fruit in ipairs(bagTools("Fruit")) do
+				if (fruit:GetAttribute("Mutation") or "Normal") == "Normal" and fruit:GetAttribute("GiantEggId") == nil and fruit:GetAttribute("Fruit") ~= "Chestnut" then
+					tool = fruit
+					break
+				end
+			end
+			if not tool then
+				return false
+			end
+			STATE.detail = "Planting a fruit in the garden"
+		end
+		local at = prompt.Parent
+		local spot = at:IsA("Attachment") and at.WorldPosition or at:IsA("BasePart") and at.Position or garden:GetPivot().Position
+		if walkTo(spot, 7, 60, function()
+			return on("autoGarden")
+		end) then
+			local humanoid = humanoidOf()
+			if tool and humanoid then
+				humanoid:EquipTool(tool)
+			else
+				equipAxe()
+			end
+			pause(0.7, 1.1)
+			local action = tool and "Plant" or "Take"
+			if string.find(prompt.ActionText, action, 1, true) and holdPrompt(prompt) then
+				noteActivity(tool and "Planted a fruit in the garden" or "Took a mutated fruit from the garden")
+				pause(0.8, 1.3)
+				rest("garden", 5)
+				return true
+			end
+		end
+		rest("garden", 60)
+		return true
+	end
+
+	-- Selling: only plain pets in your bag that earn less than every pet you
+	-- have out, up to the rarity you picked.
+	EXTRA.SELL = { "Common", "Uncommon", "Rare", "Epic" }
+	function EXTRA.weakPets()
+		local out = jsonList("PenPets")
+		local limit = tonumber(LocalPlayer:GetAttribute("PenLimit")) or math.huge
+		if #out < limit then
+			return {}
+		end
+		local lowest = math.huge
+		for _, pet in ipairs(out) do
+			lowest = math.min(lowest, tonumber(pet.Income) or 0)
+		end
+		local top = table.find(EXTRA.SELL, STATE.sellTier) or 1
+		local ids = {}
+		for _, tool in ipairs(bagTools("PetId")) do
+			local tier = table.find(EXTRA.SELL, tool:GetAttribute("PetTier"))
+			local income = tonumber(tool:GetAttribute("PetIncome"))
+			local species = tool:GetAttribute("PetSpecies")
+			local ok, special = pcall(function()
+				return SharedConfig.isGiantEggPet(species) or Registry.isGen2(species) or Registry.isTitan(species)
+			end)
+			if ok and not special and tier and tier <= top and income and income < lowest and (tool:GetAttribute("PetMutation") or "Normal") == "Normal" and (tonumber(tool:GetAttribute("PetGiant")) or 0) == 0 and tool:GetAttribute("Locked") ~= true and tool:GetAttribute("Favorite") ~= true and type(tool:GetAttribute("PetId")) == "string" then
+				table.insert(ids, tool:GetAttribute("PetId"))
+			end
+		end
+		elevate()
+		return ids
+	end
+	function EXTRA.stepSell()
+		local pad = lobbyPad("SellShop") or (GameConfig.SellShop and GameConfig.SellShop.Spot.Position)
+		if not pad or resting("sell") or LocalPlayer:GetAttribute("TutorialStep") ~= nil then
+			return false
+		end
+		local ids = EXTRA.weakPets()
+		local quest = false
+		for _, entry in ipairs(jsonList("Quests")) do
+			quest = quest or (type(entry) == "table" and entry.id == "Sell" and entry.done ~= true)
+		end
+		-- Not worth the walk for one pet, unless a quest asks for it.
+		if #ids < (quest and 1 or 5) then
+			return false
+		end
+		rest("sell", 60)
+		STATE.detail = "Walking to sell weak pets"
+		if walkTo(pad, 8, 60, function()
+			return on("autoSell")
+		end) then
+			pause(0.6, 1.1)
+			ids = EXTRA.weakPets()
+			if #ids > 0 then
+				fire("SellPets", ids)
+				noteActivity("Sold " .. #ids .. (#ids == 1 and " weak pet" or " weak pets"))
+			end
+		end
+		return true
+	end
+end
+
+STATE.spareFruit = EXTRA.spareFruit
+
 -- The one thing that moves your character. Each job returns true if it did
 -- something, so only one of them ever runs at a time.
 local function stepBody()
 	if not rootPart() or not humanoidOf() then
 		return
 	end
-	if (STATE.autoFeed == true or STATE.autoChop == true) and stepCarry() then
+	if (on("autoFeed") or on("autoChop")) and stepCarry() then
 		return
 	end
-	if STATE.autoTake == true and (stepPlaceEgg() or stepTakeEgg()) then
+	-- Events come first: they are gone again in a few minutes.
+	if on("autoTitan") and EXTRA.stepTitan() then
 		return
 	end
-	if STATE.autoFeed == true and (stepFeed() or stepPickUp()) then
+	if on("autoGiantTree") and EXTRA.stepGiantTree() then
+		return
+	end
+	if on("autoHoliday") and EXTRA.stepHoliday() then
+		return
+	end
+	if on("autoTake") and (stepPlaceEgg() or stepTakeEgg()) then
+		return
+	end
+	if on("autoGarden") and EXTRA.stepGardenFruit() then
+		return
+	end
+	if on("autoFeed") and (stepFeed() or stepPickUp()) then
 		return
 	end
 	if stepShops() then
 		return
 	end
-	if STATE.autoUpgrade == true and stepGarden() then
+	if (on("autoUpgrade") or on("autoGarden")) and stepGarden() then
 		return
 	end
-	if STATE.autoTrain == true and LocalPlayer:GetAttribute("TutorialStep") == "Train" and stepTrain() then
+	for _, job in ipairs({
+		{ "autoSpin", EXTRA.stepWheel },
+		{ "autoGoblin", EXTRA.stepGoblin },
+		{ "autoChristmasShop", EXTRA.stepChristmasShop },
+		{ "autoPrimal", EXTRA.stepPrimal },
+		{ "autoSell", EXTRA.stepSell },
+	}) do
+		if on(job[1]) and job[2]() then
+			return
+		end
+	end
+	if on("autoTrain") and LocalPlayer:GetAttribute("TutorialStep") == "Train" and stepTrain() then
 		return
 	end
-	if STATE.autoChop == true and stepChop() then
+	if on("autoChop") and stepChop() then
 		return
 	end
-	if STATE.autoTrain == true and stepTrain() then
+	if on("autoTrain") and stepTrain() then
 		return
 	end
-	STATE.detail = STATE.autoChop == true and "Waiting for new trees" or "Nothing to do with these switches"
+	STATE.detail = on("autoChop") and "Waiting for new trees" or "Nothing to do with these switches"
 end
 
 task.spawn(function()
@@ -1707,12 +2416,11 @@ task.spawn(function()
 			{ "autoEquip", stepEquip },
 			{ "autoDaily", stepDaily },
 			{ "autoQuests", stepQuests },
-			{ "autoSpin", stepSpin },
 			{ "autoDaily", stepRewards },
 			{ "autoDaily", stepMoonEgg },
 			{ "autoGifts", stepGifts },
 		}) do
-			if STATE[job[1]] == true then
+			if on(job[1]) then
 				local ok, err = pcall(job[2])
 				elevate()
 				if not ok then
@@ -1723,7 +2431,8 @@ task.spawn(function()
 		pcall(refreshBoard)
 		if STATE._noted ~= STATE.detail then
 			STATE._noted = STATE.detail
-			noteActivity(STATE.detail)
+			-- Without the running count, or training fills the whole list.
+			noteActivity((string.gsub(STATE.detail, " %(.-%)$", "")))
 		end
 		STATE.status = "Running"
 		pause(1.6, 2.6)
@@ -1763,7 +2472,7 @@ local KEY_OPTIONS = { "RightControl", "RightShift", "LeftControl", "LeftAlt", "H
 local HIDE_KEYS = { "End", "Home", "Insert", "Delete", "PageDown", "F8", "F9" }
 local SIZE_OPTIONS = { "Compact", "Normal", "Large" }
 local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
-local RECOMMENDED = { autoAxes = true, autoTrails = true, autoMounts = true, autoPops = true, mutatedFirst = true, autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoQuests = true, antiAfk = true, notifications = true }
+local RECOMMENDED = { autoSpin = true, autoGifts = true, autoTitan = true, autoGiantTree = true, autoHoliday = true, autoGoblin = true, autoAxes = true, autoTrails = true, autoMounts = true, autoPops = true, mutatedFirst = true, autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoQuests = true, antiAfk = true, notifications = true }
 
 local function installHub()
 	local WindUI = loadWindUI()
@@ -2176,7 +2885,7 @@ local function installHub()
 			Title = "Recommended Settings",
 			Icon = "sparkles",
 			Callback = function()
-				confirm("Use the recommended settings?", "Turns on chopping, training, feeding, eggs, hatching, pets, cash upgrades, the daily, quests and Anti AFK. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on chopping, training, feeding, eggs, hatching, pets, upgrades, boosts, events, the daily, quests and Anti AFK. Your look settings stay as they are.", function()
 					for key, value in pairs(RECOMMENDED) do
 						STATE[key] = value
 					end
@@ -2187,8 +2896,12 @@ local function installHub()
 			end,
 		},
 	})
-	button(homeTab, "Start / Stop Chopping", "Turns Auto Chop on or off", "power", function()
-		STATE.autoChop = STATE.autoChop ~= true
+	toggle(homeTab, "Full Auto Farm", "fullAuto", "One switch for everything: events first, then eggs and fruit, shops, chopping and training. It never sells pets, spends chocolate or uses up rare fruit.")
+	button(homeTab, "Start / Stop Chopping", "Turns Auto Chop on or off. Stopping also turns off Full Auto Farm", "power", function()
+		STATE.autoChop = not on("autoChop")
+		if not STATE.autoChop then
+			STATE.fullAuto = false
+		end
 		saveConfig()
 		notify(STATE.autoChop and "Auto Chop on" or "Auto Chop off", "")
 		rebuildMenu()
@@ -2215,11 +2928,35 @@ local function installHub()
 	end
 
 	do
+		local petBox = section(eggTab, "Sell weak pets", "coins")
+		toggle(petBox, "Sell Weak Pets", "autoSell", "Sells plain pets in your bag that earn less than every pet you have out. Mutated, giant and special pets are always kept. Sold pets are gone for good.")
+		choice(petBox, "Sell Up To", "The rarest kind it may sell.", EXTRA.SELL, function()
+			return STATE.sellTier
+		end, function(option)
+			STATE.sellTier = option
+		end)
+		local gardenBox = section(eggTab, "Mutation garden", "sprout")
+		toggle(gardenBox, "Auto Garden", "autoGarden", "Unlocks your garden for 50 time points, plants a plain fruit and takes it out once it has a good mutation.")
+		choice(gardenBox, "Take It Out At", nil, EXTRA.GARDEN, function()
+			return STATE.gardenGoal
+		end, function(option)
+			STATE.gardenGoal = option
+		end)
+		local primalBox = section(eggTab, "Primal Egg", "flame")
+		toggle(primalBox, "Make Primal Eggs", "autoPrimal", "Keeps your weakest fruit of each mutation instead of feeding it. With all 17 and 5,000 time points it makes the egg at the altar.")
+	end
+
+	do
+		local bossBox = section(eventTab, "Bosses", "swords")
+		toggle(bossBox, "Fight The Titan", "autoTitan", "Walks to the Titan when it appears, hits it with your axe and steps out of its attacks.")
+		toggle(bossBox, "Chop The Giant Tree", "autoGiantTree", "Chops the Giant Tree in the lobby, stays for the drops and claims the present.")
 		local xmasBox = section(eventTab, "Christmas (ends January 7)", "tree-pine")
 		toggle(xmasBox, "Chocolate Trees First", "chocolateFirst", "Goes for Chocolate trees before any other. They drop the chocolate for the Christmas Shop.")
-		toggle(xmasBox, "Free Christmas Spins", "autoSpin", "Uses the spins the game gives you for free. Never buys any.")
+		toggle(xmasBox, "Free Christmas Spins", "autoSpin", "Walks to the Lucky Wheel and uses the spins you got for free. Never buys any.")
+		toggle(xmasBox, "Christmas Trees And Gifts", "autoHoliday", "Chops the Christmas trees, picks up lost gifts and puts them in your pen.")
 		toggle(xmasBox, "Open Holiday Gifts", "autoGifts", "Opens the gifts in your pen when their timer runs out. Never pays to skip it.")
-		info(xmasBox, "Christmas Shop", "The hub saves your chocolate. You pick what to buy.")
+		toggle(xmasBox, "Goblin", "autoGoblin", "Gives the goblin a key when you have one and collects 12 hours later. Never pays to skip it.")
+		toggle(xmasBox, "Christmas Shop", "autoChristmasShop", "Spends chocolate on the Candy Cane Axe, then the reindeer, then the base skin. Never Robux.")
 	end
 
 	local upInfo
