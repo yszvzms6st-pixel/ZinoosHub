@@ -7668,15 +7668,28 @@ do
 	end
 
 	-- The drive out -----------------------------------------------------------------
+	-- Asking the game to load a far spot can hang for good, whatever time limit it
+	-- gets, so it runs on its own and is only waited for this long.
+	function hall.loadSpot(point, seconds)
+		local done = false
+		task.spawn(function()
+			pcall(function()
+				LocalPlayer:RequestStreamAroundAsync(point, seconds)
+			end)
+			done = true
+		end)
+		local asked = os.clock()
+		while not done and running() and os.clock() - asked < seconds do
+			task.wait(0.1)
+		end
+	end
 	-- Puts you on the ground at a point far away, once that bit of the map has loaded.
 	local function standAt(point)
 		local root, humanoid, character = rootPart()
 		if not root then
 			return false
 		end
-		pcall(function()
-			LocalPlayer:RequestStreamAroundAsync(point, 6)
-		end)
+		hall.loadSpot(point, 6)
 		local params = RaycastParams.new()
 		params.FilterType = Enum.RaycastFilterType.Exclude
 		params.FilterDescendantsInstances = { character }
@@ -7727,9 +7740,7 @@ do
 			return false, "couldn't get to the tunnel"
 		end
 		-- The other half has to load before it lets you across.
-		pcall(function()
-			LocalPlayer:RequestStreamAroundAsync(pivot + Vector3.new(tunnel.Offset.X, 0, tunnel.Offset.Z) * way, 6)
-		end)
+		hall.loadSpot(pivot + Vector3.new(tunnel.Offset.X, 0, tunnel.Offset.Z) * way, 6)
 		local root, humanoid = rootPart()
 		local started = os.clock()
 		while root and running() and inDesert() ~= toDesert and os.clock() - started < 25 do
@@ -14405,7 +14416,7 @@ if savedIsForcedOff(freshSaved) or (not freshHadMark and freshSaved == nil) then
 		pcall(writefile, freshMark, "1")
 	end
 end
-STATE.version = "1.8.0"
+STATE.version = "1.8.1"
 
 if running() then
 	elevate()

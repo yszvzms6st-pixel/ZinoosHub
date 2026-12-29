@@ -96,7 +96,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.15.0",
+	version = "1.15.1",
 }
 genv.ZinoosEggState = STATE
 
@@ -311,8 +311,19 @@ local function invoke(name, ...)
 	if not item or not item:IsA("RemoteFunction") then
 		return nil
 	end
-	local results = { pcall(item.InvokeServer, item, ...) }
+	-- Never wait for good on an answer that does not come.
+	local args, results = table.pack(...), nil
+	task.spawn(function()
+		results = { pcall(item.InvokeServer, item, table.unpack(args, 1, args.n)) }
+	end)
+	local asked = os.clock()
+	while not results and running() and os.clock() - asked < 20 do
+		task.wait()
+	end
 	elevate()
+	if not results then
+		return nil, "no answer"
+	end
 	if not results[1] then
 		return nil, results[2]
 	end
@@ -444,11 +455,20 @@ function NAV.loadAround(key, spot, ready, every)
 	if not spot or os.clock() - (NAV.asked[key] or -60) < (every or 15) then
 		return false
 	end
+	-- This request can hang for good, whatever time limit it gets, so it runs on
+	-- its own. With several hanging, walking closer is the only way left.
+	if (NAV.streaming or 0) >= 3 and os.clock() - (NAV.streamAt or 0) < 60 then
+		return false
+	end
 	NAV.asked[key] = os.clock()
-	pcall(function()
-		LocalPlayer:RequestStreamAroundAsync(spot, 5)
+	NAV.streamAt = os.clock()
+	NAV.streaming = (NAV.streaming or 0) + 1
+	task.spawn(function()
+		pcall(function()
+			LocalPlayer:RequestStreamAroundAsync(spot, 5)
+		end)
+		NAV.streaming -= 1
 	end)
-	elevate()
 	local waited = os.clock()
 	while running() and not ready() and os.clock() - waited < 3 do
 		task.wait(0.1)
@@ -1572,6 +1592,13 @@ function NAV.trainShare()
 		return 0
 	end
 	local boost = NAV.trainBoost()
+	-- The next zone is minutes away and its fruit is worth far more: go for it.
+	local wait = NAV.zoneWait()
+	if wait and wait <= 1200 then
+		return 0.95
+	elseif wait == false and boost <= 1 then
+		return 0.5
+	end
 	-- A few more fruit and an egg levels up. Better pets pay for far more
 	-- strength than the log gives in that time, so chop first.
 	local fruit = NAV.fruitLeft()
@@ -1591,10 +1618,43 @@ function NAV.trainShare()
 	local seconds = health / math.max(force() * 1.1, 1) * 0.42
 	return seconds > 15 and 0.5 or 0
 end
+-- Strength a second at the log, without boosts, from what you really gained.
+NAV.gained, NAV.gainTime = 0, 0
+function NAV.noteGain(passed)
+	local have = force()
+	local before = NAV.forceSeen
+	NAV.forceSeen = have
+	if before and have >= before and passed < 5 and LocalPlayer:GetAttribute("Training") == true then
+		NAV.gained += (have - before) / math.max(NAV.trainBoost(), 1)
+		NAV.gainTime += passed
+		if NAV.gainTime > 90 then
+			NAV.gained, NAV.gainTime = NAV.gained / 2, NAV.gainTime / 2
+		end
+	end
+end
+-- Seconds of training until the next zone, if its fruit is at least twice as good.
+function NAV.zoneWait()
+	local need = nextZoneNeed()
+	if not need or NAV.chosenZone() then
+		return nil
+	end
+	local zone = Trees.Zones[bestZoneIndex() + 1]
+	local ok, fruit = pcall(GameConfig.fruit, zone and zone.Fruit)
+	elevate()
+	if not ok or type(fruit) ~= "table" or (tonumber(fruit.XP) or 0) < NAV.zoneFruitXP() * 2 then
+		return nil
+	end
+	if NAV.gainTime < 6 or NAV.gained <= 0 then
+		-- Not measured yet: false, so a short bout of training comes first.
+		return false
+	end
+	return (need - force()) / (NAV.gained / NAV.gainTime * math.max(NAV.trainBoost(), 1))
+end
 function NAV.trainTurn()
 	local now = os.clock()
 	local passed = math.min(now - NAV.trainSeen, 120)
 	NAV.trainSeen = now
+	NAV.noteGain(passed)
 	local share = NAV.trainShare()
 	if share <= 0 or not on("autoTrain") then
 		NAV.trainOwed = 0
@@ -1608,7 +1668,7 @@ function NAV.trainTurn()
 	end
 	if NAV.trainOwed <= 0 then
 		NAV.trainNow = false
-	elseif NAV.trainOwed > 45 then
+	elseif NAV.trainOwed > (NAV.gainTime < 6 and 5 or 45) then
 		NAV.trainNow = true
 	end
 	return NAV.trainNow == true
@@ -1705,20 +1765,16 @@ function NAV.zoneFruitXP()
 	return ok and type(fruit) == "table" and tonumber(fruit.XP) or 0
 end
 
--- How many plain fruit from your zone the closest egg still needs.
+-- How many plain fruit from your zone the egg you feed still needs. The other
+-- eggs get none, so being close does not count for them.
 function NAV.fruitLeft()
 	local worth = NAV.zoneFruitXP()
 	if worth <= 0 or not on("autoChop") or not on("autoFeed") then
 		return nil
 	end
-	local least
-	for _, item in ipairs(incubators()) do
-		local need = eggNeeds(item)
-		if need then
-			least = math.min(least or math.huge, need / worth)
-		end
-	end
-	return least
+	local item = NAV.feedTarget(incubators())
+	local need = item and eggNeeds(item)
+	return need and need / worth or nil
 end
 
 NAV.FEED = { "Best egg", "Closest to its next level", "Lowest egg", "Share between them", "Incubator 1", "Incubator 2", "Incubator 3", "Incubator 4" }
@@ -1991,12 +2047,14 @@ local function stepPlaceEgg()
 end
 
 -- Eggs also gain XP on their own, faster with every training upgrade.
-local eggPace = setmetatable({}, { __mode = "k" })
+-- Kept by name: your base unloads while you are in the forest, and comes back
+-- as new parts.
+local eggPace = {}
 local function paceOf(item)
 	local tier, xp, now = item:GetAttribute("EggTier"), tonumber(item:GetAttribute("EggXP")) or 0, os.clock()
-	local seen = eggPace[item]
+	local seen = eggPace[item.Name]
 	if not seen or seen.tier ~= tier or xp < seen.xp then
-		eggPace[item] = { tier = tier, xp = xp, at = now }
+		eggPace[item.Name] = { tier = tier, xp = xp, at = now }
 		return nil
 	end
 	return now - seen.at > 12 and (xp - seen.xp) / (now - seen.at) or nil
@@ -2458,7 +2516,8 @@ end
 
 local lastEquip = 0
 local function stepEquip()
-	if os.clock() - lastEquip < 15 then
+	-- A pet on its way to the market would go straight back in the pen.
+	if os.clock() - lastEquip < 15 or os.clock() < (NAV.selling or 0) then
 		return
 	end
 	lastEquip = os.clock()
@@ -3683,15 +3742,85 @@ do
 		elevate()
 		return ids
 	end
+	-- The quest that wants a pet sold holds up the bigger rewards behind it, so
+	-- while the pen has room one plain pet that earns next to nothing goes.
+	function EXTRA.questPet()
+		local out = jsonList("PenPets")
+		local total = tonumber(LocalPlayer:GetAttribute("IncomePerSecond")) or 0
+		local top = table.find(EXTRA.SELL, STATE.sellTier) or 1
+		local pick, least
+		for _, pet in ipairs(#out >= 3 and out or {}) do
+			local tier, income = table.find(EXTRA.SELL, pet.Tier), tonumber(pet.Income)
+			local ok, special = pcall(function()
+				return SharedConfig.isGiantEggPet(pet.Species) or Registry.isGen2(pet.Species) or Registry.isTitan(pet.Species)
+			end)
+			if ok and not special and tier and tier <= top and income and income <= total * 0.05 and (pet.Mutation or "Normal") == "Normal" and type(pet.Id) == "string" and (not least or income < least) then
+				pick, least = pet, income
+			end
+		end
+		elevate()
+		return pick
+	end
+	local function sellQuest()
+		for _, entry in ipairs(jsonList("Quests")) do
+			if type(entry) == "table" and entry.id == "Sell" and entry.done ~= true then
+				return true
+			end
+		end
+		return false
+	end
+	local function sellFromPen(pad, pet)
+		rest("sell", 300)
+		STATE.detail = "Walking to sell a weak pet for your quest"
+		if not walkTo(pad, 8, 60, function()
+			return on("autoSell")
+		end) then
+			return
+		end
+		pause(0.5, 1)
+		NAV.selling = os.clock() + 12
+		-- Out of the pen a pet gets a new id, so look for the one that turned up.
+		local before = {}
+		for _, tool in ipairs(bagTools("PetId")) do
+			before[tool:GetAttribute("PetId")] = true
+		end
+		fire("TakePet", pet.Id)
+		local asked, held = os.clock(), nil
+		while running() and not held and os.clock() - asked < 5 do
+			task.wait(0.2)
+			for _, tool in ipairs(bagTools("PetId")) do
+				if not before[tool:GetAttribute("PetId")] and tool:GetAttribute("PetSpecies") == pet.Species and (tool:GetAttribute("PetMutation") or "Normal") == "Normal" then
+					held = tool
+				end
+			end
+		end
+		pause(0.6, 1.1)
+		if held and held:GetAttribute("Locked") ~= true and held:GetAttribute("Favorite") ~= true then
+			fire("SellPets", { held:GetAttribute("PetId") })
+			asked = os.clock()
+			while running() and held.Parent and os.clock() - asked < 4 do
+				task.wait(0.2)
+			end
+			if not held.Parent then
+				noteActivity("Sold a weak pet for your quest")
+			end
+		end
+		-- If it was not sold it goes back in the pen.
+		NAV.selling = 0
+	end
 	function EXTRA.stepSell()
 		local pad = lobbyPad("SellShop") or (GameConfig.SellShop and GameConfig.SellShop.Spot.Position)
 		if not pad or resting("sell") or LocalPlayer:GetAttribute("TutorialStep") ~= nil then
 			return false
 		end
 		local ids = EXTRA.weakPets()
-		local quest = false
-		for _, entry in ipairs(jsonList("Quests")) do
-			quest = quest or (type(entry) == "table" and entry.id == "Sell" and entry.done ~= true)
+		local quest = sellQuest()
+		if quest and #ids == 0 then
+			local pet = EXTRA.questPet()
+			if pet then
+				sellFromPen(pad, pet)
+				return true
+			end
 		end
 		-- Not worth the walk for one pet, unless a quest asks for it.
 		if #ids < (quest and 1 or 5) then
@@ -4218,9 +4347,25 @@ end
 task.spawn(function()
 	elevate()
 	while running() do
-		local ok, err = pcall(stepBody)
+		local ok, err
+		local started = os.clock()
+		local worker = task.spawn(function()
+			elevate()
+			local fine, why = pcall(stepBody)
+			ok, err = fine, why
+		end)
+		-- No single job takes five minutes. One that does is stuck: drop it.
+		while running() and ok == nil do
+			if os.clock() - started > 300 then
+				pcall(task.cancel, worker)
+				STATE.stalls = (STATE.stalls or 0) + 1
+				ok, err = false, "stuck: " .. tostring(STATE.detail)
+			else
+				task.wait()
+			end
+		end
 		elevate()
-		if not ok then
+		if ok == false then
 			STATE.lastError = tostring(err)
 			STATE.detail = "Something went wrong, trying again"
 			task.wait(2)
@@ -4768,7 +4913,7 @@ local function installHub()
 		pick(chopBox, "Trees To Chop", "Only chops trees with this mutation or a better one. It also looks in easier zones for them. When none are left it trains.", PICKS.KINDS, "treeKind")
 		pick(chopBox, "Skip Normal Trees", "Leave this on Any size to chop everything. Any other choice skips every normal tree and only chops giants of that size and up.", PICKS.GIANTS, "treeGiant")
 		toggle(chopBox, "Auto Train", "autoTrain", "Walks to your training log and trains. This raises your strength for the next zone.")
-		pick(chopBox, "Training Time", "How much of the time goes into training. Automatic trains about half the time while trees in your zone are still slow to chop, and more while a strength boost runs. When an egg is only a few fruit from its next level it chops first.", NAV.TRAIN_TIME, "trainTime")
+		pick(chopBox, "Training Time", "How much of the time goes into training. Automatic trains about half the time while trees in your zone are still slow to chop, and more while a strength boost runs. If training gets you a much better zone within 20 minutes, it does that first. When an egg is only a few fruit from its next level it chops first.", NAV.TRAIN_TIME, "trainTime")
 		toggle(chopBox, "Mutated Trees First", "mutatedFirst", "Goes for mutated and giant trees in your best zone. Their fruit is worth more. Uses older zones too when a quest asks for mutated fruit.")
 		toggle(chopBox, "Pop Training Bubbles", "autoPops", "Pops the free multiplier bubbles while you train. Never the ones that cost Robux.")
 		chopInfo = info(chopBox, "Right now", "Waiting for a tree.")
