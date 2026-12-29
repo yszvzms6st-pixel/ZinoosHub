@@ -107,7 +107,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.18.0",
+	version = "1.18.1",
 }
 genv.ZinoosEggState = STATE
 
@@ -4632,10 +4632,10 @@ do
 		Carrying = "Waiting until your fruit is home.",
 	}
 	-- Tries the best ones first. True when it bought one, nil when it has to stop.
-	local function buyFrom(found, tries)
+	local function buyFrom(found, tries, floor)
 		table.sort(found, better)
 		local list, before = pets()
-		local least = Market.more[STATE.marketGain] or 0.5
+		local least = math.max(Market.more[STATE.marketGain] or 0.5, floor or 0)
 		local tried = 0
 		for _, pet in ipairs(found) do
 			if not running() or not on("autoMarket") or tried >= tries or gainOf(list, pet.income) < least then
@@ -4707,14 +4707,18 @@ do
 		return false
 	end
 	-- Only the six top rarities have pets from the late zones.
-	local function deepAll(walk, keepGoing)
+	local function deepAll(walk, keepGoing, onTier)
 		local all = {}
 		for at, tier in ipairs(tiers()) do
 			if at > 6 or not keepGoing() then
 				break
 			end
-			for _, pet in ipairs(deep(tier, math.max(Market.purse(), 10), walk, keepGoing)) do
+			local found = deep(tier, math.max(Market.purse(), 10), walk, keepGoing)
+			for _, pet in ipairs(found) do
 				table.insert(all, pet)
+			end
+			if onTier and onTier(found) then
+				return all, true
 			end
 		end
 		return all
@@ -4784,8 +4788,8 @@ do
 			end
 		end
 		table.sort(prices)
-		-- Some ask silly prices, so never more than three times the cheapest.
-		return prices[1] and math.min(prices[2] or prices[1], prices[1] * 3), prices[1] and (prices[4] or math.huge) > 10
+		-- Some ask silly prices, so never more than twice the cheapest.
+		return prices[1] and math.min(prices[2] or prices[1], prices[1] * 2), prices[1] and (prices[4] or math.huge) > 10
 	end
 	function Market.learn(keepGoing)
 		if os.clock() - (Market.learned or -600) < 480 then
@@ -4963,16 +4967,24 @@ do
 				elseif Market.budget() < 10 then
 					STATE.marketText = "Pets start at 10 time points. Waiting until you have enough to spend."
 				elseif not carrying() then
-					STATE.marketText = STATE.marketText or "Looking through the market. The first full look takes a few minutes."
+					STATE.marketText = STATE.marketText or "Looking through the market. The first look takes about two minutes."
 					local fine, bought = pcall(function()
 						local got = sweep()
 						if got == false and os.clock() >= (Market.nextDeep or 0) then
-							local all = deepAll(40, function()
+							-- Mostly the dearest pages, every page now and then. Going
+							-- through all of them takes minutes and good pets sell in seconds.
+							Market.deeps = (Market.deeps or 0) + 1
+							local all, early = deepAll(Market.deeps % 4 == 0 and 40 or 3, function()
 								return ready() and not Market.looking
+							end, function(found)
+								-- One that makes you earn three times as much is not worth waiting with.
+								return buyFrom(found, 4, 2) ~= false
 							end)
-							Market.nextDeep = os.clock() + 240
-							noteOver(all)
-							got = buyFrom(all, 8)
+							Market.nextDeep = os.clock() + 45
+							if not early then
+								noteOver(all)
+							end
+							got = early or buyFrom(all, 8)
 							if got then
 								Market.nextDeep = os.clock() + 20
 							end
