@@ -70,6 +70,12 @@ local STATE = {
 	marketMost = "25 points",
 	marketKeep = "Nothing",
 	marketGain = "50% more income",
+	marketSell = false,
+	marketSellWhat = "Spare pets in my bag",
+	tradeAccept = false,
+	tradeReady = false,
+	tradeWith = "Nobody",
+	tradeFill = "Nothing",
 	gardenGoal = "Gold or better",
 	sellTier = "Common",
 	travelMode = "Walk",
@@ -101,7 +107,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.17.0",
+	version = "1.18.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -147,6 +153,9 @@ local FLAG_KEYS = {
 	AutoGarden = "autoGarden",
 	AutoSell = "autoSell",
 	AutoMarket = "autoMarket",
+	MarketSell = "marketSell",
+	TradeAccept = "tradeAccept",
+	TradeReady = "tradeReady",
 	AntiAfk = "antiAfk",
 	Notifications = "notifications",
 	HideOnStart = "hideOnStart",
@@ -179,6 +188,9 @@ local TEXT_KEYS = {
 	MarketMost = "marketMost",
 	MarketKeep = "marketKeep",
 	MarketGain = "marketGain",
+	MarketSellWhat = "marketSellWhat",
+	TradeWith = "tradeWith",
+	TradeFill = "tradeFill",
 }
 
 local function readConfig()
@@ -4433,6 +4445,9 @@ do
 	EXTRA.market = Market
 	-- Sold pets stay on the lists for a while. No point asking for them again.
 	local gone = {}
+	-- The lowest prices seen for each size of income, so it knows what yours are worth.
+	local seen = {}
+	Market.WHAT = { "Spare pets in my bag", "Weak pets in my pen too" }
 	-- When a rarity last had a pet worth buying. Those get looked at far more.
 	local hot, round = {}, 0
 	local function number(text)
@@ -4496,6 +4511,21 @@ do
 		local fine, income = pcall(GameConfig.petIncome, tier, entry.Mutation or "Normal", tonumber(entry.Giant) or 0, entry.Name)
 		if not fine or not tonumber(income) then
 			return nil
+		end
+		if income > 0 then
+			local slot = math.floor(math.log10(income) * 5)
+			local notes = seen[slot] or {}
+			seen[slot] = notes
+			for at = #notes, 1, -1 do
+				if notes[at].mark == mark or os.clock() - notes[at].at > 900 then
+					table.remove(notes, at)
+				end
+			end
+			table.insert(notes, { price = price, at = os.clock(), mark = mark })
+			table.sort(notes, function(a, b)
+				return a.price < b.price
+			end)
+			notes[5] = nil
 		end
 		return { tier = tier, id = id, key = key, mark = mark, name = tostring(entry.Name), price = price, income = income }
 	end
@@ -4573,6 +4603,10 @@ do
 			for id in pairs(ids) do
 				if not before[id] then
 					pause(0.4, 0.9)
+					-- Not while a pet is on its way to being sold.
+					while running() and os.clock() < (NAV.selling or 0) do
+						task.wait(0.2)
+					end
 					fire("EquipBestPets")
 					pause(1.5, 2.5)
 					return true
@@ -4648,7 +4682,7 @@ do
 		return false
 	end
 	local function ready()
-		return running() and on("autoMarket") and Market.budget() >= 10
+		return running() and on("autoMarket") and Market.budget() >= 10 and not EXTRA.trade.open()
 	end
 	local function sweep()
 		round += 1
@@ -4734,6 +4768,190 @@ do
 		end
 	end
 	STATE.marketLook = Market.look
+	-- What pets that earn at least this much go for. nil when it can't tell. The
+	-- cheapest one is skipped: it has often been sold already and is still listed.
+	function Market.worth(income)
+		income = tonumber(income) or 0
+		if income <= 0 then
+			return nil
+		end
+		local slot, prices = math.floor(math.log10(income) * 5), {}
+		for at, notes in pairs(seen) do
+			for _, note in ipairs(at >= slot and notes or {}) do
+				if os.clock() - note.at < 900 then
+					table.insert(prices, note.price)
+				end
+			end
+		end
+		table.sort(prices)
+		-- Some ask silly prices, so never more than three times the cheapest.
+		return prices[1] and math.min(prices[2] or prices[1], prices[1] * 3), prices[1] and (prices[4] or math.huge) > 10
+	end
+	function Market.learn(keepGoing)
+		if os.clock() - (Market.learned or -600) < 480 then
+			return
+		end
+		for _, tier in ipairs(tiers()) do
+			if not keepGoing() then
+				return
+			end
+			quick(tier)
+		end
+		Market.learned = os.clock()
+	end
+	function Market.special(species)
+		local fine, special = pcall(function()
+			return require(ReplicatedStorage.Shared.RobuxPets).isPetLocked(species) or require(ReplicatedStorage.EggGame.PetRegistry).isTitan(species)
+		end)
+		elevate()
+		return not fine or special == true
+	end
+	-- Just under the cheapest pet that is as good. Pets start at 10 points, and
+	-- there are plenty of weak ones for 10, so yours has to be among the best.
+	local function priceFor(income)
+		local worth, rare = Market.worth(income)
+		if not worth or worth <= 10 and not rare then
+			return nil
+		end
+		return math.max(10, math.min(worth - 1, math.floor(worth * 0.95)))
+	end
+	Market.priceFor = priceFor
+	-- What it last asked for a pet, so the price comes down if nobody wants it.
+	local asked = {}
+	local function nameTag(species, mutation, giant)
+		return tostring(species) .. "|" .. tostring(mutation or "Normal") .. "|" .. tostring(tonumber(giant) or 0)
+	end
+	local function sellable(tool)
+		return tool:GetAttribute("Locked") ~= true and tool:GetAttribute("Favorite") ~= true and type(tool:GetAttribute("PetId")) == "string" and not Market.special(tool:GetAttribute("PetSpecies"))
+	end
+	local function putUp(tool, price)
+		local name, income = tostring(tool:GetAttribute("PetSpecies")), tonumber(tool:GetAttribute("PetIncome")) or 0
+		local tag = nameTag(tool:GetAttribute("PetSpecies"), tool:GetAttribute("PetMutation"), tool:GetAttribute("PetGiant"))
+		if asked[tag] then
+			price = math.max(10, math.min(price, math.floor(asked[tag].price * 0.6)))
+		end
+		local reply = ask("sell", tool:GetAttribute("PetId"), "Pet", "Points", price)
+		STATE.sellReply = tostring(reply.code)
+		if reply.code == "Listed" then
+			asked[tag] = { price = price, at = os.clock() }
+			STATE.marketListed = (STATE.marketListed or 0) + 1
+			STATE.say("Put a pet on sale", string.format("%s  ·  %s/s  ·  %d points", name, money(income), price))
+			return true
+		end
+		return false
+	end
+	local function sellSpares()
+		local out = jsonList("PenPets")
+		local limit = tonumber(LocalPlayer:GetAttribute("PenLimit")) or math.huge
+		local mine = ask("mine", true)
+		if mine.ok ~= true then
+			return
+		end
+		local listings = type(mine.listings) == "table" and mine.listings or {}
+		-- Points from sales, and pets nobody bought.
+		for _, entry in ipairs(type(mine.inbox) == "table" and mine.inbox or {}) do
+			if type(entry) == "table" and entry.Index ~= nil then
+				local reply = ask("collect", entry.Index)
+				if reply.ok == true and entry.What == "Sold" then
+					local item = type(entry.Item) == "table" and entry.Item or entry
+					STATE.say("Sold a pet", string.format("%s  ·  %s points", tostring(item.Name), tostring(entry.Amount or entry.Price)))
+				end
+			end
+		end
+		local waiting = #listings
+		-- Nobody bought it in 20 minutes: take it back, it goes up cheaper.
+		for _, entry in ipairs(listings) do
+			local item = type(entry) == "table" and (type(entry.Item) == "table" and entry.Item or entry) or {}
+			local note = asked[nameTag(item.Name, item.Mutation, item.Giant)]
+			if not note and item.Name then
+				-- Put up before this hub started: count from now.
+				note = { price = tonumber(entry.Price) or 10, at = os.clock() }
+				asked[nameTag(item.Name, item.Mutation, item.Giant)] = note
+			end
+			if note and note.price > 10 and os.clock() - note.at > 1200 and entry.Id ~= nil then
+				ask("cancel", entry.Id)
+				return true
+			end
+		end
+		STATE.sellText = waiting > 0 and string.format("%d of your pets on sale.", waiting) or "None of your pets are on sale."
+		local total = tonumber(LocalPlayer:GetAttribute("IncomePerSecond")) or 0
+		local lowest = math.huge
+		for _, pet in ipairs(out) do
+			lowest = math.min(lowest, tonumber(pet.Income) or 0)
+		end
+		local pick, best
+		for _, tool in ipairs(#out >= limit and NAV.bagTools("PetId") or {}) do
+			local income = tonumber(tool:GetAttribute("PetIncome")) or 0
+			local price = (income <= lowest or asked[nameTag(tool:GetAttribute("PetSpecies"), tool:GetAttribute("PetMutation"), tool:GetAttribute("PetGiant"))] and income < total * 0.01) and priceFor(income)
+			if price and (not best or price > best) and sellable(tool) then
+				pick, best = tool, price
+			end
+		end
+		if not pick and STATE.marketSellWhat == Market.WHAT[2] and total > 0 and not carrying() then
+			local weak
+			for _, pet in ipairs(out) do
+				local income = tonumber(pet.Income) or 0
+				local price = income < total * 0.01 and type(pet.Id) == "string" and priceFor(income)
+				if price and (not best or price > best) and not Market.special(pet.Species) then
+					weak, best = pet, price
+				end
+			end
+			if weak and waiting < 10 and Market.purse() >= 1 then
+				-- Out of the pen a pet gets a new id, so look for the one that turned up.
+				local _, before = pets()
+				NAV.selling = os.clock() + 20
+				fire("TakePet", weak.Id)
+				local asked = os.clock()
+				while running() and not pick and os.clock() - asked < 5 do
+					task.wait(0.2)
+					for _, tool in ipairs(NAV.bagTools("PetId")) do
+						if not before[tostring(tool:GetAttribute("PetId"))] and tool:GetAttribute("PetSpecies") == weak.Species then
+							pick = tool
+						end
+					end
+				end
+			end
+		end
+		if pick and waiting < 10 then
+			pause(0.5, 1)
+			if sellable(pick) and putUp(pick, best) then
+				STATE.sellText = string.format("%d of your pets on sale.", waiting + 1)
+			end
+			if (NAV.selling or 0) > os.clock() then
+				NAV.selling = 0
+				fire("EquipBestPets")
+			end
+			return true
+		end
+		if not pick then
+			STATE.sellText = STATE.sellText .. " Your other spare pets are too weak to sell, there are plenty like them for 10 points."
+		end
+	end
+	Market.sellSpares = sellSpares
+	-- Selling has its own loop: a full look for pets to buy takes minutes.
+	task.spawn(function()
+		elevate()
+		pause(12, 18)
+		while running() do
+			if on("marketSell") and not Market.looking and not EXTRA.trade.open() and os.clock() >= (Market.nextSell or 0) and LocalPlayer:GetAttribute("TutorialStep") == nil and not carrying() then
+				Market.nextSell = os.clock() + 90
+				local fine, more = pcall(function()
+					Market.learn(function()
+						return running() and on("marketSell")
+					end)
+					return sellSpares()
+				end)
+				elevate()
+				if not fine then
+					NAV.selling = 0
+					STATE.lastError = tostring(more)
+				elseif more then
+					Market.nextSell = os.clock() + 8
+				end
+			end
+			task.wait(1)
+		end
+	end)
 	task.spawn(function()
 		elevate()
 		pause(4, 8)
@@ -4779,13 +4997,253 @@ do
 	end)
 end
 
+-- Trading with other players. It never gives anything away by itself: Ready is
+-- only pressed for you when you give nothing at all.
+do
+	local Trade = { FILL = { "Nothing", "Spare pets", "Eggs", "Fruit" } }
+	EXTRA.trade = Trade
+	function Trade.open()
+		return Trade.state ~= nil
+	end
+	function Trade.names()
+		local list = { "Nobody" }
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player ~= LocalPlayer then
+				table.insert(list, player.Name)
+			end
+		end
+		if not table.find(list, STATE.tradeWith) then
+			table.insert(list, STATE.tradeWith)
+		end
+		return list
+	end
+	local function chosen()
+		local player = STATE.tradeWith ~= "Nobody" and Players:FindFirstChild(STATE.tradeWith)
+		return player and player:IsA("Player") and player ~= LocalPlayer and player or nil
+	end
+	local function count(value)
+		return type(value) == "table" and #value or 0
+	end
+	-- What one side puts in.
+	local function sum(side)
+		side = type(side) == "table" and side or {}
+		local out = { pets = count(side.pets), eggs = count(side.eggs), fruits = count(side.fruits), points = tonumber(side.points) or 0, chocolate = tonumber(side.chocolate) or 0, income = 0, worth = 0 }
+		for _, pet in ipairs(out.pets > 0 and side.pets or {}) do
+			local fine, income = pcall(GameConfig.petIncome, pet.Tier, pet.Mutation or "Normal", tonumber(pet.Giant) or 0, pet.Species)
+			income = fine and tonumber(income) or 0
+			out.income += income
+			local worth = EXTRA.market.worth(income)
+			out.worth += worth and worth > 10 and worth or 0
+		end
+		elevate()
+		out.worth += out.points
+		out.items = out.pets + out.eggs + out.fruits
+		out.nothing = out.items == 0 and out.points <= 0 and out.chocolate <= 0
+		return out
+	end
+	Trade.sum = sum
+	local function words(side)
+		local parts = {}
+		if side.pets > 0 then
+			table.insert(parts, string.format("%d %s (%s/s)", side.pets, side.pets == 1 and "pet" or "pets", money(side.income)))
+		end
+		for _, note in ipairs({ { side.eggs, "egg", "eggs" }, { side.fruits, "fruit", "fruit" }, { side.points, "time point", "time points" }, { side.chocolate, "chocolate", "chocolate" } }) do
+			if note[1] > 0 then
+				table.insert(parts, note[1] .. " " .. (note[1] == 1 and note[2] or note[3]))
+			end
+		end
+		return #parts > 0 and table.concat(parts, ", ") or "nothing"
+	end
+	local function verdict(give, get)
+		if give.nothing then
+			return get.nothing and "Nothing in the trade yet." or "Free for you."
+		elseif get.nothing then
+			return "Careful: you get nothing back."
+		elseif give.eggs + give.fruits + get.eggs + get.fruits + give.chocolate + get.chocolate > 0 then
+			return "It can't put a price on eggs, fruit or chocolate. Check those yourself."
+		elseif get.worth >= give.worth * 1.2 and get.income + get.points > 0 and (get.income >= give.income or get.points > 0) then
+			return "Good for you."
+		elseif give.worth > get.worth * 1.2 or give.points == 0 and get.points == 0 and give.income > get.income * 1.2 then
+			return "Careful: you give more than you get."
+		end
+		return "About even."
+	end
+	Trade.verdict = verdict
+	local function describe()
+		local state = Trade.state
+		if not state then
+			return
+		end
+		local give, get = sum(state.mine), sum(state.theirs)
+		STATE.tradeText = string.format("You give: %s\nYou get: %s\n%s", words(give), words(get), verdict(give, get))
+	end
+	local function fill()
+		local ids = { pets = {}, eggs = {}, fruits = {}, points = 0, chocolate = 0 }
+		local kind = table.find(Trade.FILL, STATE.tradeFill) or 1
+		if kind == 1 then
+			return
+		end
+		local value = kind == 2 and "PetIncome" or kind == 3 and "EggXP" or "XP"
+		local tools = {}
+		for _, tool in ipairs(NAV.bagTools(kind == 2 and "PetId" or kind == 3 and "EggId" or "Fruit")) do
+			local fine = tool:GetAttribute("Locked") ~= true and tool:GetAttribute("Favorite") ~= true
+			if kind == 2 then
+				fine = fine and not EXTRA.market.special(tool:GetAttribute("PetSpecies"))
+			elseif kind == 4 then
+				fine = fine and tool:GetAttribute("Secured") == true and tool:GetAttribute("GiantEggId") == nil
+			end
+			if fine then
+				table.insert(tools, tool)
+			end
+		end
+		table.sort(tools, function(a, b)
+			return (tonumber(a:GetAttribute(value)) or 0) > (tonumber(b:GetAttribute(value)) or 0)
+		end)
+		for at = 1, math.min(#tools, 8) do
+			if kind == 2 then
+				table.insert(ids.pets, tools[at]:GetAttribute("PetId"))
+			elseif kind == 3 then
+				table.insert(ids.eggs, tools[at]:GetAttribute("EggId"))
+			else
+				table.insert(ids.fruits, tools[at])
+			end
+		end
+		if #tools > 0 then
+			fire("Trade", "offer", ids)
+		end
+	end
+	local function onState(state)
+		local fresh = Trade.state == nil
+		Trade.state = type(state) == "table" and state or nil
+		if not Trade.state then
+			return
+		end
+		Trade.serial = (Trade.serial or 0) + 1
+		describe()
+		local serial = Trade.serial
+		local friend = chosen()
+		local known = friend and friend.UserId == state.partner
+		if fresh and known and STATE.tradeFill ~= "Nothing" then
+			task.delay(dice:NextNumber(0.8, 1.6), function()
+				elevate()
+				if Trade.state and running() then
+					fill()
+				end
+			end)
+		elseif known and on("tradeReady") and STATE.tradeFill == "Nothing" and state.readyMine ~= true and state.countdown == nil then
+			task.delay(dice:NextNumber(1.5, 2.5), function()
+				elevate()
+				local now = Trade.state
+				-- Only if nothing changed while it waited.
+				if now and running() and Trade.serial == serial and sum(now.mine).nothing and not sum(now.theirs).nothing then
+					fire("Trade", "ready", true, { points = 0, chocolate = 0 })
+				end
+			end)
+		end
+	end
+	Trade.onState = onState
+	local item = remote("Trade")
+	if item then
+		local link
+		link = item.OnClientEvent:Connect(function(what, first)
+			if not running() then
+				link:Disconnect()
+				return
+			end
+			elevate()
+			local fine, err = pcall(function()
+				if what == "state" then
+					onState(first)
+				elseif what == "closed" then
+					Trade.state = nil
+					STATE.tradeText = "The last trade is closed."
+				elseif what == "requested" then
+					local friend = chosen()
+					if on("tradeAccept") and friend and first == friend.UserId then
+						STATE.tradeText = friend.Name .. " wants to trade. Saying yes."
+						pause(1, 2)
+						fire("Trade", "answer", first, true)
+					end
+				end
+			end)
+			if not fine then
+				STATE.lastError = tostring(err)
+			end
+		end)
+	end
+	function Trade.request()
+		local player = chosen()
+		if not player then
+			STATE.tradeText = STATE.tradeWith == "Nobody" and "Pick a player first." or STATE.tradeWith .. " is not in this server."
+			return
+		end
+		Trade.going, Trade.goingAt = player, os.clock()
+		STATE.tradeText = "Going to " .. player.Name .. "."
+	end
+	-- True while a trade needs your character to stay put or walk somewhere.
+	function Trade.step()
+		if Trade.open() then
+			STATE.detail = "Trading, so it stands still"
+			return true
+		end
+		local player = Trade.going
+		if not player then
+			return false
+		end
+		if os.clock() - Trade.goingAt > 90 or player.Parent ~= Players then
+			Trade.going = nil
+			STATE.tradeText = "Could not reach " .. player.Name .. "."
+			return false
+		end
+		-- The game does not let you trade with fruit in your arms.
+		if carrying() then
+			return false
+		end
+		local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+		local fine, forest = pcall(function()
+			return root and require(ReplicatedStorage.EggGame.Zones).isPvP(root.Position)
+		end)
+		elevate()
+		if not root or not fine or forest then
+			STATE.tradeText = "Waiting until " .. player.Name .. " is out of the forest. You can't trade in there."
+			return false
+		end
+		STATE.detail = "Walking to " .. player.Name .. " to trade"
+		local goal = root.Position
+		if walkTo(goal, 8, 40, function()
+			return Trade.going == player and root.Parent ~= nil and (root.Position - goal).Magnitude < 15
+		end) and (root.Position - rootPart().Position).Magnitude < 12 then
+			pause(0.4, 0.9)
+			fire("Trade", "request", player.UserId)
+			Trade.going = nil
+			STATE.tradeText = "Asked " .. player.Name .. " to trade. They have 15 seconds to say yes."
+			-- Stay close while they answer.
+			local asked = os.clock()
+			while running() and not Trade.open() and os.clock() - asked < 15 do
+				STATE.detail = "Waiting for " .. player.Name .. " to answer"
+				task.wait(0.3)
+			end
+			if not Trade.open() then
+				STATE.tradeText = player.Name .. " did not say yes."
+			end
+		end
+		return true
+	end
+end
+
 -- The one thing that moves your character. Each job returns true if it did
 -- something, so only one of them ever runs at a time.
 local function stepBody()
 	if not rootPart() or not humanoidOf() then
 		return
 	end
+	if EXTRA.trade.open() and EXTRA.trade.step() then
+		return
+	end
 	if NAV.wantsFruit() and stepCarry() then
+		return
+	end
+	if EXTRA.trade.step() then
 		return
 	end
 	-- Events come first: they are gone again in a few minutes.
@@ -5513,7 +5971,7 @@ local function installHub()
 		pick(boostBox, "Mounts To Buy", "Skips mounts below this rarity, so you can save up.", PICKS.MOUNTS, "mountTier")
 	end
 
-	local marketInfo
+	local marketInfo, sellInfo, tradeInfo
 	do
 		local marketBox = section(marketTab, "Pets from other players", "store")
 		toggle(marketBox, "Auto Buy Pets", "autoMarket", "Watches the player market and buys pets that earn a lot more than yours. Late players sell strong pets for a few time points. Good ones sell in seconds, so it can take a while. Never spends cash or Robux.")
@@ -5524,6 +5982,49 @@ local function installHub()
 		button(marketBox, "Look For Pets Now", "Shows the best pets you have the points for. Takes about a minute. This only looks, it buys nothing.", "search", function()
 			task.spawn(EXTRA.market.look)
 		end)
+		local sellBox = section(marketTab, "Sell your old pets", "tag")
+		toggle(sellBox, "Sell Pets For Points", "marketSell", "Puts pets you don't need up for sale, just under the cheapest pet that is as good. Collects your time points when they sell. Locked pets are never sold. The game takes a fee of 2% when it goes up for sale.")
+		pick(sellBox, "Pets To Sell", "Weak pen pets are ones that give you less than 1% of your income.", EXTRA.market.WHAT, "marketSellWhat")
+		sellInfo = info(sellBox, "Your sales", "Turn on Sell Pets For Points to start.")
+		local tradeBox = section(marketTab, "Trade with a player", "handshake")
+		if tradeBox then
+			local made, list = pcall(function()
+				return tradeBox:Dropdown({
+					Title = "Player",
+					Desc = "Who you want to trade with. Handy for sending things to your other account.",
+					Values = EXTRA.trade.names(),
+					Value = STATE.tradeWith,
+					Callback = function(value)
+						value = type(value) == "table" and (value.Title or value.Name) or value
+						if type(value) == "string" and value ~= STATE.tradeWith then
+							STATE.tradeWith = value
+							saveConfig()
+						end
+					end,
+				})
+			end)
+			local function refresh()
+				if made and type(list) == "table" and running() and not windowGone then
+					elevate()
+					pcall(list.Refresh, list, EXTRA.trade.names())
+				end
+			end
+			for _, signal in ipairs({ Players.PlayerAdded, Players.PlayerRemoving }) do
+				local link
+				link = signal:Connect(function()
+					if not running() or windowGone then
+						link:Disconnect()
+						return
+					end
+					task.delay(0.5, refresh)
+				end)
+			end
+		end
+		button(tradeBox, "Ask To Trade", "Walks to that player and asks them.", "send", EXTRA.trade.request)
+		toggle(tradeBox, "Accept Their Trades", "tradeAccept", "Says yes when the player you picked asks you. Everyone else still gets the normal question.")
+		pick(tradeBox, "Put In For Me", "Fills your side with up to 8 things from your bag, best first. Locked ones stay out. You press Ready yourself.", EXTRA.trade.FILL, "tradeFill")
+		toggle(tradeBox, "Take Free Stuff", "tradeReady", "Presses Ready for you, but only with the player you picked and only when you give nothing at all.")
+		tradeInfo = info(tradeBox, "Is it a good trade?", "Open a trade and it compares both sides here.")
 	end
 
 	local indexInfo
@@ -5728,6 +6229,8 @@ local function installHub()
 				setInfo(chopInfo, (board.detail or "Waiting") .. (STATE.zoneText and "\n" .. STATE.zoneText or ""))
 				setInfo(eggInfo, STATE.eggText or "Looking at your incubators.")
 				setInfo(marketInfo, STATE.marketText or "Turn on Auto Buy Pets, or press the button below to look.")
+				setInfo(sellInfo, on("marketSell") and (STATE.sellText or "Checking what your pets are worth.") or "Turn on Sell Pets For Points to start.")
+				setInfo(tradeInfo, STATE.tradeText or "Open a trade and it compares both sides here.")
 				setInfo(indexInfo, STATE.indexText or "Looking at your index.")
 				setInfo(gardenInfo, STATE.gardenText or "Looking at your garden.")
 				setInfo(upInfo, string.format("%s\nTraining is Lv %s, the next one costs %s.\nYou have %s and %s time points.", STATE.saveText or "Buying whatever you can afford", board.training or "1", board.trainPrice or "$0", board.cash or "$0", board.points or "0"))
