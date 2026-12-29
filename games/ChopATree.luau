@@ -66,6 +66,10 @@ local STATE = {
 	autoPrimal = false,
 	autoGarden = false,
 	autoSell = false,
+	autoMarket = false,
+	marketMost = "25 points",
+	marketKeep = "Nothing",
+	marketGain = "50% more income",
 	gardenGoal = "Gold or better",
 	sellTier = "Common",
 	travelMode = "Walk",
@@ -97,14 +101,14 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.16.0",
+	version = "1.17.0",
 }
 genv.ZinoosEggState = STATE
 
 -- Full Auto Farm runs all of these, whatever their own switches say. Anything
 -- that spends or sells something rare is left out on purpose.
 local FULL_AUTO = {}
-for _, key in ipairs({ "autoChop", "autoTrain", "autoFeed", "autoTake", "autoUpgrade", "autoHatch", "autoEquip", "autoDaily", "autoIndex", "autoQuests", "autoCodes", "autoAxes", "autoTrails", "autoMounts", "autoPops", "mutatedFirst", "autoSpin", "autoGifts", "autoTitan", "autoGiantTree", "autoHoliday", "autoGoblin", "autoGarden", "antiAfk" }) do
+for _, key in ipairs({ "autoChop", "autoTrain", "autoFeed", "autoTake", "autoUpgrade", "autoHatch", "autoEquip", "autoDaily", "autoIndex", "autoQuests", "autoCodes", "autoAxes", "autoTrails", "autoMounts", "autoPops", "mutatedFirst", "autoSpin", "autoGifts", "autoTitan", "autoGiantTree", "autoHoliday", "autoGoblin", "autoGarden", "autoMarket", "antiAfk" }) do
 	FULL_AUTO[key] = true
 end
 local function on(key)
@@ -142,6 +146,7 @@ local FLAG_KEYS = {
 	AutoPrimal = "autoPrimal",
 	AutoGarden = "autoGarden",
 	AutoSell = "autoSell",
+	AutoMarket = "autoMarket",
 	AntiAfk = "antiAfk",
 	Notifications = "notifications",
 	HideOnStart = "hideOnStart",
@@ -171,6 +176,9 @@ local TEXT_KEYS = {
 	TakeCount = "takeCount",
 	MountTier = "mountTier",
 	SpendFirst = "spendFirst",
+	MarketMost = "marketMost",
+	MarketKeep = "marketKeep",
+	MarketGain = "marketGain",
 }
 
 local function readConfig()
@@ -1764,7 +1772,7 @@ local function stepTrain()
 	end
 	local need, name = nextZoneNeed()
 	if need then
-		STATE.detail = string.format("Training for %s (%s / %s strength)", name, tostring(math.floor(force())), tostring(math.floor(need)))
+		STATE.detail = string.format("Training for %s (%s / %s strength)", name, GameConfig.formatNumber(force()), GameConfig.formatNumber(need))
 	else
 		STATE.detail = "Training, every zone is already open"
 	end
@@ -2218,10 +2226,8 @@ local function canSpend(key, price)
 	if price < 0 or cash() < price then
 		return false
 	end
-	if os.clock() - (boughtAt[key] or 0) < 6 then
-		return false
-	end
-	return true
+	-- With far more cash than it costs there is nothing to wait for.
+	return os.clock() - (boughtAt[key] or 0) >= (cash() > price * 5 and 1.5 or 6)
 end
 
 local function markBuy(key, text)
@@ -2232,20 +2238,20 @@ end
 local function stepUpgrade()
 	local plot = myPlot()
 	if not plot then
-		return
+		return false
 	end
 	if LocalPlayer:GetAttribute("TutorialStep") == "Upgrade" and os.clock() - (boughtAt.free or -10) > 8 then
 		boughtAt.free = os.clock()
 		fire("TrainUpgrade")
-		return
+		return false
 	end
 	local training = plot:FindFirstChild("TrainingSign", true)
 	if training and training:GetAttribute("Kind") == "Training" then
 		local price = training:GetAttribute("Price")
 		if canSpend("train", price) then
 			fire("TrainUpgrade")
-			markBuy("train", string.format("Upgraded training ($%s)", tostring(price)))
-			return
+			markBuy("train", "Upgraded training")
+			return true
 		end
 	end
 	for _, sign in ipairs(plot:GetDescendants()) do
@@ -2254,15 +2260,25 @@ local function stepUpgrade()
 		local kind = sign:GetAttribute("Kind")
 		if slot ~= nil and price ~= nil and kind ~= "Training" and kind ~= "Pen" and kind ~= "Speed" and kind ~= "Luck" and canSpend("slot" .. tostring(slot), price) and not NAV.saves("slot", price) then
 			fire("UpgradeIncubator", slot)
-			markBuy("slot" .. tostring(slot), string.format("Incubator %s ($%s)", tostring(slot), tostring(price)))
-			return
+			markBuy("slot" .. tostring(slot), "Upgraded incubator " .. tostring(slot))
+			return true
 		end
 	end
 	local pen = plot:FindFirstChild("PenSign", true)
 	if pen and pen:GetAttribute("Kind") == "Pen" and canSpend("pen", pen:GetAttribute("Price")) and not NAV.saves("pen", pen:GetAttribute("Price")) then
 		fire("UpgradePen")
 		markBuy("pen", "Upgraded the pen")
-		return
+		return true
+	end
+	return false
+end
+-- After a big jump in income there can be twenty upgrades to catch up on.
+function NAV.upgrades()
+	for _ = 1, 5 do
+		if not running() or not stepUpgrade() then
+			return
+		end
+		pause(0.3, 0.7)
 	end
 end
 
@@ -2614,20 +2630,12 @@ local function stepDaily()
 	invoke("Daily", "claim")
 end
 
+-- The same short names the game uses: Qa, Qi, Sx, Sp, Oc, No, Dc and on.
 local function money(amount)
 	local value = tonumber(amount) or 0
-	local suffixes = { "", "K", "M", "B", "T", "Qd", "Qn" }
-	local index = 1
-	local sign = value < 0 and "-" or ""
-	value = math.abs(value)
-	while value >= 1000 and index < #suffixes do
-		value /= 1000
-		index += 1
-	end
-	if index == 1 then
-		return sign .. "$" .. tostring(math.floor(value))
-	end
-	return string.format("%s$%.1f%s", sign, value, suffixes[index])
+	local fine, text = pcall(GameConfig.formatNumber, math.abs(value))
+	elevate()
+	return (value < 0 and "-$" or "$") .. (fine and tostring(text) or string.format("%.3g", math.abs(value)))
 end
 
 -- What to save up for: the training level or trail that adds the most strength
@@ -2675,7 +2683,7 @@ function NAV.saves(kind, price)
 		return false
 	end
 	local goal = NAV.saveGoal()
-	if not goal or price <= goal.price * 0.15 then
+	if not goal or price <= goal.price * 0.15 or cash() - price >= goal.price then
 		return false
 	end
 	if kind == "slot" then
@@ -2721,7 +2729,7 @@ local function refreshBoard()
 	STATE.board = {
 		cash = money(cash()),
 		income = money(LocalPlayer:GetAttribute("IncomePerSecond")),
-		force = tostring(math.floor(force())),
+		force = (string.gsub(money(force()), "%$", "")),
 		zone = def and def.Name or ("Zone " .. tostring(zone)),
 		fruit = def and def.Fruit or "",
 		training = tostring(level),
@@ -4410,6 +4418,367 @@ task.spawn(function()
 	EXTRA.applyCard()
 end)
 
+-- The player market. Late players sell pets for a few time points that earn
+-- millions of times more than a new pen. Works from anywhere, only ever pays
+-- in time points, and never more than the price it saw.
+-- There are two lists: "groups" is quick but only has the cheapest 200 of each
+-- rarity, "list" goes through all prices page by page.
+do
+	local Market = {
+		MOST = { "10 points", "15 points", "25 points", "50 points", "100 points", "250 points", "500 points", "1000 points", "5000 points" },
+		KEEP = { "Nothing", "25 points", "50 points", "100 points", "300 points", "600 points", "1200 points" },
+		GAIN = { "Anything more", "10% more income", "50% more income", "Double my income", "10x my income" },
+		more = { ["Anything more"] = 0.001, ["10% more income"] = 0.1, ["50% more income"] = 0.5, ["Double my income"] = 1, ["10x my income"] = 9 },
+	}
+	EXTRA.market = Market
+	-- Sold pets stay on the lists for a while. No point asking for them again.
+	local gone = {}
+	-- When a rarity last had a pet worth buying. Those get looked at far more.
+	local hot, round = {}, 0
+	local function number(text)
+		return tonumber(string.match(tostring(text), "%d+")) or 0
+	end
+	-- Points it may spend at all, and points it may pay for one pet.
+	function Market.purse()
+		return (tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0) - number(STATE.marketKeep)
+	end
+	function Market.budget()
+		return math.min(number(STATE.marketMost), Market.purse())
+	end
+	-- What your pets earn: the best ones that fit in the pen, bag included.
+	local function pets()
+		local list, ids = {}, {}
+		for _, pet in ipairs(jsonList("PenPets")) do
+			table.insert(list, tonumber(pet.Income) or 0)
+		end
+		for _, tool in ipairs(NAV.bagTools("PetId")) do
+			table.insert(list, tonumber(tool:GetAttribute("PetIncome")) or 0)
+			ids[tostring(tool:GetAttribute("PetId"))] = true
+		end
+		table.sort(list, function(a, b)
+			return a > b
+		end)
+		return list, ids
+	end
+	-- 1 means it doubles what you earn.
+	local function gainOf(list, income)
+		local room = math.max(tonumber(LocalPlayer:GetAttribute("PenLimit")) or 1, 1)
+		local total = 0
+		for at = 1, math.min(room, #list) do
+			total += list[at]
+		end
+		local out = #list >= room and list[room] or 0
+		return math.max(income - out, 0) / math.max(total, 1)
+	end
+	-- One question at a time: the market says "Later" when asked too fast.
+	local function ask(...)
+		while running() and (Market.busy or os.clock() < (Market.nextAsk or 0)) do
+			task.wait(0.1)
+		end
+		if not running() then
+			return {}
+		end
+		Market.busy = true
+		local reply = invoke("Market", ...)
+		Market.busy = false
+		Market.nextAsk = os.clock() + dice:NextNumber(1.5, 2)
+		return type(reply) == "table" and reply or {}
+	end
+	local function better(a, b)
+		return a.income > b.income or a.income == b.income and a.price < b.price
+	end
+	local function judge(tier, entry, price, id, key)
+		price = tonumber(price)
+		local mark = tostring(id or key) .. "@" .. tostring(price)
+		if not price or os.clock() < (gone[mark] or 0) then
+			return nil
+		end
+		local fine, income = pcall(GameConfig.petIncome, tier, entry.Mutation or "Normal", tonumber(entry.Giant) or 0, entry.Name)
+		if not fine or not tonumber(income) then
+			return nil
+		end
+		return { tier = tier, id = id, key = key, mark = mark, name = tostring(entry.Name), price = price, income = income }
+	end
+	local function quick(tier)
+		local reply = ask("groups", "Pet", "Points", tier, true)
+		local found = {}
+		for _, group in pairs(type(reply.groups) == "table" and reply.groups or {}) do
+			if (tonumber(group.Mine) or 0) < (tonumber(group.Count) or 1) then
+				table.insert(found, judge(tier, group, group.Lowest, nil, group.Key))
+			end
+		end
+		elevate()
+		return found
+	end
+	local function tiers()
+		local out = {}
+		for at = #GameConfig.Tiers, 1, -1 do
+			local tier = GameConfig.Tiers[at]
+			table.insert(out, type(tier) == "table" and (tier.Key or tier.Name) or tier)
+		end
+		return out
+	end
+	-- Goes through the full list of one rarity, dearest you can pay first.
+	local function deep(tier, most, walk, keepGoing)
+		local found, read = {}, {}
+		local pages = 1
+		local function page(at)
+			if read[at] then
+				return read[at]
+			end
+			local reply = ask("list", "Pet", "Points", tier, at)
+			if reply.code == "Later" then
+				reply = ask("list", "Pet", "Points", tier, at)
+			end
+			pages = math.max(pages, tonumber(reply.pages) or 1)
+			local first = math.huge
+			for _, entry in ipairs(type(reply.entries) == "table" and reply.entries or {}) do
+				first = math.min(first, tonumber(entry.Price) or math.huge)
+				if entry.Mine ~= true then
+					table.insert(found, judge(tier, entry, entry.Price, entry.Id))
+				end
+			end
+			elevate()
+			read[at] = first
+			return first
+		end
+		if page(1) > most then
+			return found
+		end
+		local low, high = 1, pages
+		while low < high and keepGoing() do
+			local middle = math.ceil((low + high) / 2)
+			if page(middle) <= most then
+				low = middle
+			else
+				high = middle - 1
+			end
+		end
+		for at = low, math.max(low - walk + 1, 1), -1 do
+			if not keepGoing() then
+				break
+			end
+			page(at)
+		end
+		return found
+	end
+	local function line(pet)
+		return string.format("%s  ·  +%s/s  ·  %d points", pet.name, money(pet.income), pet.price)
+	end
+	-- Puts it in the pen, or gets it out of the market box if your bag was full.
+	local function settle(before)
+		local asked = os.clock()
+		while running() and os.clock() - asked < 12 do
+			local _, ids = pets()
+			for id in pairs(ids) do
+				if not before[id] then
+					pause(0.4, 0.9)
+					fire("EquipBestPets")
+					pause(1.5, 2.5)
+					return true
+				end
+			end
+			task.wait(0.3)
+		end
+		local box = ask("mine", true).inbox
+		for _, entry in ipairs(type(box) == "table" and box or {}) do
+			if type(entry) == "table" and entry.Index ~= nil then
+				ask("collect", entry.Index)
+			end
+		end
+		pause(1, 2)
+		fire("EquipBestPets")
+		return false
+	end
+	local STOP = {
+		BagFull = "Your bag is full, so it can't buy pets. Sell or place a few.",
+		Tutorial = "The market opens when you finish the tutorial.",
+		Trading = "Waiting for your trade to finish.",
+		TradeCheck = "Waiting for your trade to finish.",
+		Carrying = "Waiting until your fruit is home.",
+	}
+	-- Tries the best ones first. True when it bought one, nil when it has to stop.
+	local function buyFrom(found, tries)
+		table.sort(found, better)
+		local list, before = pets()
+		local least = Market.more[STATE.marketGain] or 0.5
+		local tried = 0
+		for _, pet in ipairs(found) do
+			if not running() or not on("autoMarket") or tried >= tries or gainOf(list, pet.income) < least then
+				break
+			end
+			if pet.price <= Market.budget() then
+				tried += 1
+				hot[pet.tier] = os.clock()
+				Market.nextAsk = math.min(Market.nextAsk or 0, os.clock() + dice:NextNumber(0.3, 0.6))
+				local function buy()
+					if pet.id then
+						return ask("buy", pet.id, "Points", pet.price)
+					end
+					return ask("buyCheapest", "Pet", "Points", pet.tier, pet.key, pet.price)
+				end
+				local reply = buy()
+				if reply.code == "Later" then
+					reply = buy()
+				end
+				STATE.marketReply = tostring(reply.code)
+				if reply.ok == true then
+					STATE.marketBuys = (STATE.marketBuys or 0) + 1
+					STATE.marketText = "Bought " .. line(pet)
+					STATE.say("Bought a pet", line(pet))
+					settle(before)
+					return true
+				elseif reply.code == nil or reply.code == "Pending" then
+					-- The market is still working on it. See if the pet turns up.
+					STATE.marketText = "Buying " .. pet.name
+					settle(before)
+					return true
+				elseif STOP[reply.code] then
+					STATE.marketText = STOP[reply.code]
+					Market.rest = os.clock() + 15
+					return nil
+				end
+				-- Someone was faster. The game gives the points back.
+				gone[pet.mark] = os.clock() + 120
+				if not Market.missed or os.clock() - Market.missedAt > 60 or pet.income > Market.missed.income then
+					Market.missed, Market.missedAt = pet, os.clock()
+				end
+			end
+		end
+		return false
+	end
+	local function ready()
+		return running() and on("autoMarket") and Market.budget() >= 10
+	end
+	local function sweep()
+		round += 1
+		local order = {}
+		for _, tier in ipairs(tiers()) do
+			if round % 4 == 1 or os.clock() - (hot[tier] or -600) < 300 then
+				table.insert(order, tier)
+			end
+		end
+		table.sort(order, function(a, b)
+			return (hot[a] or -600) > (hot[b] or -600)
+		end)
+		for _, tier in ipairs(order) do
+			if not ready() then
+				return false
+			end
+			local bought = buyFrom(quick(tier), 4)
+			if bought ~= false then
+				return bought
+			end
+		end
+		return false
+	end
+	-- Only the six top rarities have pets from the late zones.
+	local function deepAll(walk, keepGoing)
+		local all = {}
+		for at, tier in ipairs(tiers()) do
+			if at > 6 or not keepGoing() then
+				break
+			end
+			for _, pet in ipairs(deep(tier, math.max(Market.purse(), 10), walk, keepGoing)) do
+				table.insert(all, pet)
+			end
+		end
+		return all
+	end
+	-- The best one you have the points for but told it not to pay.
+	local function noteOver(all)
+		local list = pets()
+		local limit, pick = Market.budget(), nil
+		local under = 0
+		for _, pet in ipairs(all) do
+			if pet.price <= limit then
+				under = math.max(under, pet.income)
+			end
+		end
+		for _, pet in ipairs(all) do
+			if pet.price > limit and pet.price <= Market.purse() and pet.income > under * 2 and gainOf(list, pet.income) >= 0.5 and (not pick or better(pet, pick)) then
+				pick = pet
+			end
+		end
+		STATE.marketOver = pick and "Over your limit: " .. line(pick) or nil
+	end
+	local function report()
+		local text = Market.missed and os.clock() - Market.missedAt < 90 and "Just missed " .. line(Market.missed) or string.format("Nothing for up to %d points gives you enough right now.", math.max(Market.budget(), 0))
+		STATE.marketText = text .. (STATE.marketOver and "\n" .. STATE.marketOver or "") .. "\nStill looking."
+	end
+	function Market.look()
+		if Market.looking then
+			return
+		end
+		Market.looking = true
+		local fine, err = pcall(function()
+			STATE.marketText = "Looking through the market. This takes about a minute."
+			local list = pets()
+			local all = {}
+			for _, pet in ipairs(Market.purse() >= 10 and deepAll(3, running) or {}) do
+				if pet.price <= Market.purse() and gainOf(list, pet.income) > 0.001 then
+					table.insert(all, pet)
+				end
+			end
+			table.sort(all, better)
+			local lines = {}
+			for at = 1, math.min(4, #all) do
+				table.insert(lines, line(all[at]))
+			end
+			STATE.marketText = #lines > 0 and table.concat(lines, "\n") or Market.purse() < 10 and "Pets start at 10 time points. Save up a few more, or change Points To Keep." or "Nothing you can afford beats your pets right now."
+		end)
+		Market.looking = false
+		Market.rest = os.clock() + 30
+		if not fine then
+			STATE.lastError = tostring(err)
+		end
+	end
+	STATE.marketLook = Market.look
+	task.spawn(function()
+		elevate()
+		pause(4, 8)
+		while running() do
+			local wait = 3
+			if on("autoMarket") and not Market.looking and os.clock() >= (Market.rest or 0) then
+				if LocalPlayer:GetAttribute("TutorialStep") ~= nil then
+					STATE.marketText = STOP.Tutorial
+				elseif Market.budget() < 10 then
+					STATE.marketText = "Pets start at 10 time points. Waiting until you have enough to spend."
+				elseif not carrying() then
+					STATE.marketText = STATE.marketText or "Looking through the market. The first full look takes a few minutes."
+					local fine, bought = pcall(function()
+						local got = sweep()
+						if got == false and os.clock() >= (Market.nextDeep or 0) then
+							local all = deepAll(40, function()
+								return ready() and not Market.looking
+							end)
+							Market.nextDeep = os.clock() + 240
+							noteOver(all)
+							got = buyFrom(all, 8)
+							if got then
+								Market.nextDeep = os.clock() + 20
+							end
+						end
+						if got == false and not Market.looking then
+							report()
+						end
+						return got
+					end)
+					elevate()
+					if not fine then
+						STATE.lastError = tostring(bought)
+					end
+					wait = dice:NextNumber(2, 5)
+				end
+			end
+			local started = os.clock()
+			while running() and os.clock() - started < wait do
+				task.wait(0.5)
+			end
+		end
+	end)
+end
+
 -- The one thing that moves your character. Each job returns true if it did
 -- something, so only one of them ever runs at a time.
 local function stepBody()
@@ -4524,7 +4893,7 @@ task.spawn(function()
 	elevate()
 	while running() do
 		for _, job in ipairs({
-			{ "autoUpgrade", stepUpgrade },
+			{ "autoUpgrade", NAV.upgrades },
 			{ "autoHatch", stepHatch },
 			{ "autoEquip", stepEquip },
 			{ "autoDaily", stepDaily },
@@ -4588,7 +4957,7 @@ local KEY_OPTIONS = { "RightControl", "RightShift", "LeftControl", "LeftAlt", "H
 local HIDE_KEYS = { "End", "Home", "Insert", "Delete", "PageDown", "F8", "F9" }
 local SIZE_OPTIONS = { "Compact", "Normal", "Large" }
 local SIZE_FACTORS = { Compact = 0.94, Normal = 1, Large = 1.08 }
-local RECOMMENDED = { autoSpin = true, autoGifts = true, autoTitan = true, autoGiantTree = true, autoHoliday = true, autoGoblin = true, autoAxes = true, autoTrails = true, autoMounts = true, autoPops = true, mutatedFirst = true, autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoIndex = true, autoQuests = true, autoCodes = true, antiAfk = true, notifications = true }
+local RECOMMENDED = { autoMarket = true, autoSpin = true, autoGifts = true, autoTitan = true, autoGiantTree = true, autoHoliday = true, autoGoblin = true, autoAxes = true, autoTrails = true, autoMounts = true, autoPops = true, mutatedFirst = true, autoChop = true, autoTrain = true, autoFeed = true, autoTake = true, autoUpgrade = true, autoHatch = true, autoEquip = true, autoDaily = true, autoIndex = true, autoQuests = true, autoCodes = true, antiAfk = true, notifications = true }
 
 local function installHub()
 	local WindUI = loadWindUI()
@@ -5018,6 +5387,7 @@ local function installHub()
 	local eggTab = Window:Tab({ Title = "Eggs", Icon = "egg" })
 	local eventTab = Window:Tab({ Title = "Events", Icon = "party-popper" })
 	local upTab = Window:Tab({ Title = "Upgrades", Icon = "trending-up" })
+	local marketTab = Window:Tab({ Title = "Market", Icon = "store" })
 	local rewardTab = Window:Tab({ Title = "Rewards", Icon = "gift" })
 	local playerTab = Window:Tab({ Title = "Player", Icon = "user" })
 	local settingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
@@ -5027,7 +5397,7 @@ local function installHub()
 			Title = "Recommended Settings",
 			Icon = "sparkles",
 			Callback = function()
-				confirm("Use the recommended settings?", "Turns on chopping, training, feeding, eggs, hatching, pets, upgrades, boosts, events, the daily, quests and Anti AFK. Your look settings stay as they are.", function()
+				confirm("Use the recommended settings?", "Turns on chopping, training, feeding, eggs, hatching, pets, upgrades, boosts, events, cheap market pets, the daily, quests and Anti AFK. Your look settings stay as they are.", function()
 					for key, value in pairs(RECOMMENDED) do
 						STATE[key] = value
 					end
@@ -5038,7 +5408,7 @@ local function installHub()
 			end,
 		},
 	})
-	toggle(homeTab, "Full Auto Farm", "fullAuto", "Turns on everything: events, eggs and fruit, shops, chopping and training. Switch off anything you don't want and it stays off. It never sells pets or spends chocolate.")
+	toggle(homeTab, "Full Auto Farm", "fullAuto", "Turns on everything: events, eggs and fruit, shops, market pets, chopping and training. Switch off anything you don't want and it stays off. It never sells pets or spends chocolate.")
 	button(homeTab, "Start / Stop Chopping", "Turns Auto Chop on or off", "power", function()
 		STATE.autoChop = not on("autoChop")
 		saveConfig()
@@ -5141,6 +5511,19 @@ local function installHub()
 		toggle(boostBox, "Buy Trails", "autoTrails", "Buys the best trail you can afford with cash. Trails speed up training.")
 		toggle(boostBox, "Buy Mounts", "autoMounts", "Buys and rides a better mount when the shop has one you can afford with cash.")
 		pick(boostBox, "Mounts To Buy", "Skips mounts below this rarity, so you can save up.", PICKS.MOUNTS, "mountTier")
+	end
+
+	local marketInfo
+	do
+		local marketBox = section(marketTab, "Pets from other players", "store")
+		toggle(marketBox, "Auto Buy Pets", "autoMarket", "Watches the player market and buys pets that earn a lot more than yours. Late players sell strong pets for a few time points. Good ones sell in seconds, so it can take a while. Never spends cash or Robux.")
+		pick(marketBox, "Most To Pay", "The most time points it pays for one pet. You get 1 point a minute. Dearer pets are often far better and stay up longer.", EXTRA.market.MOST, "marketMost")
+		pick(marketBox, "Points To Keep", "Never goes below this many time points, so you can save for an axe.", EXTRA.market.KEEP, "marketKeep")
+		pick(marketBox, "Only Buy If It Gives", "How much your income has to go up. It counts the pet it would push out of your pen.", EXTRA.market.GAIN, "marketGain")
+		marketInfo = info(marketBox, "Best pet for you", "Turn on Auto Buy Pets, or press the button below to look.")
+		button(marketBox, "Look For Pets Now", "Shows the best pets you have the points for. Takes about a minute. This only looks, it buys nothing.", "search", function()
+			task.spawn(EXTRA.market.look)
+		end)
 	end
 
 	local indexInfo
@@ -5344,6 +5727,7 @@ local function installHub()
 				setInfo(activityInfo, #STATE.activity > 0 and table.concat(STATE.activity, "\n") or "Waiting for the next thing the hub does.")
 				setInfo(chopInfo, (board.detail or "Waiting") .. (STATE.zoneText and "\n" .. STATE.zoneText or ""))
 				setInfo(eggInfo, STATE.eggText or "Looking at your incubators.")
+				setInfo(marketInfo, STATE.marketText or "Turn on Auto Buy Pets, or press the button below to look.")
 				setInfo(indexInfo, STATE.indexText or "Looking at your index.")
 				setInfo(gardenInfo, STATE.gardenText or "Looking at your garden.")
 				setInfo(upInfo, string.format("%s\nTraining is Lv %s, the next one costs %s.\nYou have %s and %s time points.", STATE.saveText or "Buying whatever you can afford", board.training or "1", board.trainPrice or "$0", board.cash or "$0", board.points or "0"))
