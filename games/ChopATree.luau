@@ -82,6 +82,7 @@ local STATE = {
 	takeMutated = "Same as plain eggs",
 	takeCount = "Any number",
 	mountTier = "Any",
+	spendFirst = "Strength first",
 	statusCard = false,
 	fpsBoost = false,
 	disable3d = false,
@@ -96,7 +97,7 @@ local STATE = {
 	status = "Running",
 	detail = "Starting",
 	board = {},
-	version = "1.15.1",
+	version = "1.16.0",
 }
 genv.ZinoosEggState = STATE
 
@@ -169,6 +170,7 @@ local TEXT_KEYS = {
 	TakeMutated = "takeMutated",
 	TakeCount = "takeCount",
 	MountTier = "mountTier",
+	SpendFirst = "spendFirst",
 }
 
 local function readConfig()
@@ -382,16 +384,42 @@ local function equipAxe()
 	return nil
 end
 
-local function bestZoneIndex()
-	local have = force()
-	local best = 1
-	local count = type(Trees.Zones) == "table" and #Trees.Zones or 0
-	for index = 1, count do
+-- Seconds one tree takes at this strength: a hit every 0.42s, one in ten doubled.
+local function treeSeconds(index, have)
+	local health = tonumber(Trees.Zones[index] and Trees.Zones[index].Health) or 0
+	return math.min(math.ceil(health / math.max(have * 1.1, 1)), tonumber(Trees.Zones[index] and Trees.Zones[index].MaxHits) or math.huge) * 0.42
+end
+-- The recommended strength fells a tree in half a minute. Some zones pay so
+-- much more that their fruit is worth it long before that, so this goes by the
+-- XP a second you really get. The forest shuts every five minutes, so a tree
+-- has to fall within one opening.
+local ZONE = { LONGEST = 220 }
+function ZONE.bestAt(have)
+	local best, top = 1, 0
+	for index, zone in ipairs(type(Trees.Zones) == "table" and Trees.Zones or {}) do
+		local seconds = treeSeconds(index, have)
+		local ok, fruit = pcall(ZONE.fruit, zone.Fruit)
+		local xp = ok and type(fruit) == "table" and tonumber(fruit.XP) or 0
 		if Trees.recommendedForce(index) <= have then
-			best = index
+			-- Easy enough by the game's own numbers: never worse than before.
+			best, top = index, xp / (30 + index * 1.6 + seconds)
+		elseif index > 2 and seconds <= ZONE.LONGEST then
+			-- Over two minutes only one tree fits in each opening.
+			local rate = xp / (seconds > 120 and 300 or 30 + index * 1.6 + seconds)
+			if rate > top * 1.1 then
+				best, top = index, rate
+			end
 		end
 	end
 	return best
+end
+local function bestZoneIndex()
+	local have = force()
+	if ZONE.have ~= have then
+		ZONE.have, ZONE.best = have, ZONE.bestAt(have)
+		elevate()
+	end
+	return ZONE.best
 end
 
 local function zoneFolder(index)
@@ -513,16 +541,26 @@ function NAV.wantsFruit()
 end
 
 local function nextZoneNeed()
-	local have = force()
-	local count = type(Trees.Zones) == "table" and #Trees.Zones or 0
-	for index = 1, count do
-		local need = Trees.recommendedForce(index)
-		if type(need) == "number" and need > have then
-			local def = Trees.Zones[index]
-			return need, def and def.Name or ("Zone " .. index)
-		end
+	local have, now = force(), bestZoneIndex()
+	if not Trees.Zones[now + 1] then
+		return nil, nil
 	end
-	return nil, nil
+	if not ZONE.need or ZONE.need <= have or ZONE.from ~= now then
+		-- The least strength that makes a better zone the best one to chop.
+		local low, high = have, math.max(Trees.recommendedForce(now + 1), have * 1.01)
+		for _ = 1, 24 do
+			local middle = (low + high) / 2
+			if ZONE.bestAt(middle) > now then
+				high = middle
+			else
+				low = middle
+			end
+		end
+		elevate()
+		ZONE.need, ZONE.from, ZONE.next = high, now, ZONE.bestAt(high)
+	end
+	local def = Trees.Zones[ZONE.next]
+	return ZONE.need, def and def.Name or ("Zone " .. ZONE.next)
 end
 
 -- Getting around ------------------------------------------------------------
@@ -531,6 +569,7 @@ end
 local PathfindingService = game:GetService("PathfindingService")
 local GameZones = require(ReplicatedStorage.EggGame.Zones)
 local GameConfig = require(ReplicatedStorage.EggGame.Config)
+ZONE.fruit = GameConfig.fruit
 local BaseLayout = require(ReplicatedStorage.Shared.BaseLayout)
 local CurtainRules
 pcall(function()
@@ -1529,6 +1568,14 @@ local function stepChop()
 	if not tree then
 		return false
 	end
+	-- What is left of this tree has to fall before the forest shuts.
+	local health = tonumber(tree:GetAttribute("Health")) or 0
+	local zone = Trees.Zones[tonumber(tree:GetAttribute("Zone")) or 1]
+	local takes = math.min(math.ceil(health / math.max(force() * 1.1, 1)), zone and tonumber(zone.MaxHits) or math.huge) * 0.42
+	local limit = math.clamp(takes * 1.5, 60, 240)
+	if closes and takes <= ZONE.LONGEST and closes - Workspace:GetServerTimeNow() < takes + 35 then
+		return false
+	end
 	local def = Trees.Zones[tonumber(tree:GetAttribute("Zone")) or 1]
 	local name = tostring(tree:GetAttribute("Fruit") or (def and def.Fruit) or "a")
 	local function wanted()
@@ -1546,7 +1593,7 @@ local function stepChop()
 	STATE.detail = string.format("Chopping %s (%s)", name, def and def.Name or "the forest")
 	STATE.tree = tree
 	local started = os.clock()
-	while running() and wanted() and os.clock() - started < 60 do
+	while running() and wanted() and os.clock() - started < limit do
 		local root = rootPart()
 		if not root or flat(root.Position, tree:GetPivot().Position) > 12 then
 			break
@@ -1561,7 +1608,7 @@ local function stepChop()
 		pause(0.29, 0.37)
 	end
 	STATE.tree = nil
-	if not isUp(tree) and os.clock() - started < 60 then
+	if not isUp(tree) and os.clock() - started < limit then
 		table.insert(felled, { at = spot, when = Workspace:GetServerTimeNow() })
 		if #felled > 12 then
 			table.remove(felled, 1)
@@ -1599,6 +1646,11 @@ function NAV.trainShare()
 	elseif wait == false and boost <= 1 then
 		return 0.5
 	end
+	-- Fruit worth ten times more is next. Nothing here grows you like getting
+	-- there, however close an egg is.
+	if boost < 4 and NAV.zoneJump() >= 10 then
+		return boost > 1 and 0.85 or 0.7
+	end
 	-- A few more fruit and an egg levels up. Better pets pay for far more
 	-- strength than the log gives in that time, so chop first.
 	local fruit = NAV.fruitLeft()
@@ -1632,13 +1684,23 @@ function NAV.noteGain(passed)
 		end
 	end
 end
+-- How many times better the fruit of the next zone is.
+function NAV.zoneJump()
+	if NAV.chosenZone() or not nextZoneNeed() then
+		return 0
+	end
+	local zone = Trees.Zones[ZONE.next]
+	local ok, fruit = pcall(GameConfig.fruit, zone and zone.Fruit)
+	elevate()
+	return (ok and type(fruit) == "table" and tonumber(fruit.XP) or 0) / math.max(NAV.zoneFruitXP(), 1)
+end
 -- Seconds of training until the next zone, if its fruit is at least twice as good.
 function NAV.zoneWait()
 	local need = nextZoneNeed()
 	if not need or NAV.chosenZone() then
 		return nil
 	end
-	local zone = Trees.Zones[bestZoneIndex() + 1]
+	local zone = Trees.Zones[ZONE.next or bestZoneIndex() + 1]
 	local ok, fruit = pcall(GameConfig.fruit, zone and zone.Fruit)
 	elevate()
 	if not ok or type(fruit) ~= "table" or (tonumber(fruit.XP) or 0) < NAV.zoneFruitXP() * 2 then
@@ -2190,14 +2252,14 @@ local function stepUpgrade()
 		local price = sign:GetAttribute("Price")
 		local slot = sign:GetAttribute("Slot")
 		local kind = sign:GetAttribute("Kind")
-		if slot ~= nil and price ~= nil and kind ~= "Training" and kind ~= "Pen" and kind ~= "Speed" and kind ~= "Luck" and canSpend("slot" .. tostring(slot), price) then
+		if slot ~= nil and price ~= nil and kind ~= "Training" and kind ~= "Pen" and kind ~= "Speed" and kind ~= "Luck" and canSpend("slot" .. tostring(slot), price) and not NAV.saves("slot", price) then
 			fire("UpgradeIncubator", slot)
 			markBuy("slot" .. tostring(slot), string.format("Incubator %s ($%s)", tostring(slot), tostring(price)))
 			return
 		end
 	end
 	local pen = plot:FindFirstChild("PenSign", true)
-	if pen and pen:GetAttribute("Kind") == "Pen" and canSpend("pen", pen:GetAttribute("Price")) then
+	if pen and pen:GetAttribute("Kind") == "Pen" and canSpend("pen", pen:GetAttribute("Price")) and not NAV.saves("pen", pen:GetAttribute("Price")) then
 		fire("UpgradePen")
 		markBuy("pen", "Upgraded the pen")
 		return
@@ -2568,9 +2630,92 @@ local function money(amount)
 	return string.format("%s$%.1f%s", sign, value, suffixes[index])
 end
 
+-- What to save up for: the training level or trail that adds the most strength
+-- for its price. Incubators and pen spots used to go first whenever they were a
+-- bit cheaper, and that kept the big ones out of reach for hours.
+NAV.SPEND = { "Strength first", "Cheapest first" }
+function NAV.trainNext()
+	local level = tonumber(LocalPlayer:GetAttribute("TrainingLevel")) or 1
+	local levels = GameConfig.Training.Levels
+	return level, levels[level], levels[level + 1]
+end
+function NAV.saveGoal()
+	local pick
+	local function offer(price, times, name)
+		if (tonumber(price) or 0) > 0 and times > 1.05 then
+			local score = price / math.log(times)
+			if not pick or score < pick.score then
+				pick = { price = price, score = score, name = name }
+			end
+		end
+	end
+	local level, now, after = NAV.trainNext()
+	if now and after then
+		offer(after.Price, after.Gain / math.max(now.Gain, 1), "Training Lv " .. (level + 1))
+	end
+	if on("autoTrails") then
+		local owned = jsonList("Trails")
+		local have = 1
+		for _, trail in ipairs(SharedConfig.Trails) do
+			if table.find(owned, trail.Key) then
+				have = math.max(have, tonumber(GameConfig.trailForce(trail.Key)) or 1)
+			end
+		end
+		for _, trail in ipairs(SharedConfig.Trails) do
+			offer(trail.Price, (tonumber(GameConfig.trailForce(trail.Key)) or 1) / have, trail.Key .. " trail")
+		end
+	end
+	elevate()
+	return pick
+end
+-- True when buying this now would only hold up something far better.
+function NAV.saves(kind, price)
+	price = tonumber(price) or 0
+	if STATE.spendFirst ~= "Strength first" then
+		return false
+	end
+	local goal = NAV.saveGoal()
+	if not goal or price <= goal.price * 0.15 then
+		return false
+	end
+	if kind == "slot" then
+		local level = table.find(GameConfig.IncubatorUpgradePrices, price)
+		if not level then
+			-- A whole new incubator.
+			return price > goal.price * 0.5
+		end
+		-- XP it adds in a minute, next to one fruit from your zone.
+		local xp = GameConfig.IncubatorXP
+		return ((xp[level + 1] or 0) - (xp[level] or 0)) * 60 < NAV.zoneFruitXP() * 0.05
+	end
+	-- Pen spots are worth what the pets waiting in your bag would earn.
+	local waiting, total = {}, 0
+	for _, tool in ipairs(NAV.bagTools("PetId")) do
+		table.insert(waiting, tonumber(tool:GetAttribute("PetIncome")) or 0)
+	end
+	for _, pet in ipairs(jsonList("PenPets")) do
+		total += tonumber(pet.Income) or 0
+	end
+	table.sort(waiting, function(a, b)
+		return a > b
+	end)
+	local adds = 0
+	for at = 1, tonumber(GameConfig.PenUpgradePets) or 1 do
+		adds += waiting[at] or 0
+	end
+	return adds < total * 0.05
+end
+
 local function refreshBoard()
-	local plot = myPlot()
-	local training = plot and plot:FindFirstChild("TrainingSign", true)
+	-- From your own stats: the signs are not loaded while you are in the forest.
+	local level, _, after = NAV.trainNext()
+	local fine, goal = pcall(NAV.saveGoal)
+	elevate()
+	STATE.saveText = nil
+	if on("autoUpgrade") and STATE.spendFirst == "Strength first" and fine and goal then
+		local left = (goal.price - cash()) / math.max(tonumber(LocalPlayer:GetAttribute("IncomePerSecond")) or 0, 1)
+		STATE.saveText = string.format("Saving for %s, %s%s", goal.name, money(goal.price), left <= 0 and "" or left < 5940 and string.format("  ·  about %d min", math.ceil(left / 60)) or left < 3600 * 100 and string.format("  ·  about %d hours", math.floor(left / 3600 + 0.5)) or "")
+	end
 	local zone = bestZoneIndex()
 	local def = type(Trees.Zones) == "table" and Trees.Zones[zone]
 	STATE.board = {
@@ -2579,8 +2724,8 @@ local function refreshBoard()
 		force = tostring(math.floor(force())),
 		zone = def and def.Name or ("Zone " .. tostring(zone)),
 		fruit = def and def.Fruit or "",
-		training = tostring(training and training:GetAttribute("Level") or 1),
-		trainPrice = money(training and training:GetAttribute("Price")),
+		training = tostring(level),
+		trainPrice = after and money(after.Price) or "maxed",
 		points = tostring(math.floor(tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0)),
 		detail = STATE.detail ~= "" and STATE.detail or "Running",
 	}
@@ -3415,6 +3560,7 @@ do
 		end
 		return list
 	end
+	NAV.bagTools = bagTools
 	function EXTRA.primalFruit(tools)
 		local slots = Registry and Registry.PrimalEgg and Registry.PrimalEgg.Mutations or {}
 		local options = {}
@@ -4354,9 +4500,9 @@ task.spawn(function()
 			local fine, why = pcall(stepBody)
 			ok, err = fine, why
 		end)
-		-- No single job takes five minutes. One that does is stuck: drop it.
+		-- No single job takes seven minutes. One that does is stuck: drop it.
 		while running() and ok == nil do
-			if os.clock() - started > 300 then
+			if os.clock() - started > 420 then
 				pcall(task.cancel, worker)
 				STATE.stalls = (STATE.stalls or 0) + 1
 				ok, err = false, "stuck: " .. tostring(STATE.detail)
@@ -4913,7 +5059,7 @@ local function installHub()
 		pick(chopBox, "Trees To Chop", "Only chops trees with this mutation or a better one. It also looks in easier zones for them. When none are left it trains.", PICKS.KINDS, "treeKind")
 		pick(chopBox, "Skip Normal Trees", "Leave this on Any size to chop everything. Any other choice skips every normal tree and only chops giants of that size and up.", PICKS.GIANTS, "treeGiant")
 		toggle(chopBox, "Auto Train", "autoTrain", "Walks to your training log and trains. This raises your strength for the next zone.")
-		pick(chopBox, "Training Time", "How much of the time goes into training. Automatic trains about half the time while trees in your zone are still slow to chop, and more while a strength boost runs. If training gets you a much better zone within 20 minutes, it does that first. When an egg is only a few fruit from its next level it chops first.", NAV.TRAIN_TIME, "trainTime")
+		pick(chopBox, "Training Time", "How much of the time goes into training. Automatic trains about half the time while trees in your zone are still slow to chop, and more while a strength boost runs. If training gets you a much better zone within 20 minutes, it does that first, and if the next fruit is worth 10x more it trains most of the time. Otherwise, when an egg is only a few fruit from its next level it chops first.", NAV.TRAIN_TIME, "trainTime")
 		toggle(chopBox, "Mutated Trees First", "mutatedFirst", "Goes for mutated and giant trees in your best zone. Their fruit is worth more. Uses older zones too when a quest asks for mutated fruit.")
 		toggle(chopBox, "Pop Training Bubbles", "autoPops", "Pops the free multiplier bubbles while you train. Never the ones that cost Robux.")
 		chopInfo = info(chopBox, "Right now", "Waiting for a tree.")
@@ -4985,6 +5131,7 @@ local function installHub()
 	do
 		local upBox = section(upTab, "Cash and points", "dumbbell")
 		toggle(upBox, "Auto Upgrades", "autoUpgrade", "Buys training, the next incubator and the pen with cash, and garden signs with time points.")
+		pick(upBox, "Spend Cash On", "Strength first saves for the training level or trail that helps most, and only buys incubators and pen spots that are cheap next to it or really speed you up. Cheapest first buys anything you can afford.", NAV.SPEND, "spendFirst")
 		upInfo = info(upBox, "Next buy", "Checking the signs on your plot.")
 	end
 
@@ -5199,7 +5346,7 @@ local function installHub()
 				setInfo(eggInfo, STATE.eggText or "Looking at your incubators.")
 				setInfo(indexInfo, STATE.indexText or "Looking at your index.")
 				setInfo(gardenInfo, STATE.gardenText or "Looking at your garden.")
-				setInfo(upInfo, string.format("Training Lv %s is next at %s.\nYou have %s and %s time points.", board.training or "1", board.trainPrice or "$0", board.cash or "$0", board.points or "0"))
+				setInfo(upInfo, string.format("%s\nTraining is Lv %s, the next one costs %s.\nYou have %s and %s time points.", STATE.saveText or "Buying whatever you can afford", board.training or "1", board.trainPrice or "$0", board.cash or "$0", board.points or "0"))
 			end)
 			task.wait(1)
 		end
